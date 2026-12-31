@@ -20,7 +20,7 @@ use crate::line::{Line, Pool, accepted, ask, surprise};
 use crate::need::{Gauge, Memory, Need, Spent, spare};
 use crate::pair::{self, Pair, Then};
 use crate::process::{self, Group};
-use crate::programs::{Programs, SOBRAS, VERSION};
+use crate::programs::{Programs, SOBRAS, VERSION, variable};
 use crate::protocol::{Machine, Outcome, PORT, Piece, PieceId, Printed, Reply, Request};
 use crate::share::{self, LARGE, Share};
 use crate::store::{Blob, Named, Store, blob_of, inside, matches, walk};
@@ -698,7 +698,7 @@ impl Agent {
                 let pipes = [Stdio::null(), output, errors];
                 let command = self.command(piece)?;
                 let running =
-                    process::start(&command, &folder, &piece.env, piece.threads, pipes)
+                    process::start(&command, &folder, &self.env(piece), piece.threads, pipes)
                         .map_err(|error| format!("cannot run {}: {error}", piece.command[0]))?;
                 self.grip(turn, Some(running.group()));
                 self.begin(turn, 0.0, false);
@@ -783,7 +783,7 @@ impl Agent {
                 let place = scratch.0.join("piece");
                 fs::create_dir_all(&place)?;
                 self.furnish(turn, piece, &place)?;
-                let (job, command, env) = (piece.id.job, self.command(piece)?, piece.env.clone());
+                let (job, command, env) = (piece.id.job, self.command(piece)?, self.env(piece));
                 let warm = Warm::start(job, command, place, env, piece.threads, scratch);
                 (warm.map_err(|error| format!("cannot run {}: {error}", piece.command[0]))?, true)
             }
@@ -859,6 +859,14 @@ impl Agent {
             *first = path.ok_or("it is not the version that was asked for")?.into();
         }
         Ok(command)
+    }
+
+    /// The variables of a piece, and where the programs are that have a name here.
+    fn env(&self, piece: &Piece) -> Vec<(String, String)> {
+        let named = self.programs.iter().filter_map(|(name, versions)| {
+            Some((variable(name), versions.get("")?.to_str()?.to_owned()))
+        });
+        named.chain(piece.env.iter().cloned()).collect()
     }
 
     /// Puts the files of a piece where its command will look for them.

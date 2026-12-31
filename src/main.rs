@@ -13,6 +13,7 @@ use sobras::items::{Items, WORDS, words};
 use sobras::join::Join;
 use sobras::kernel::{self, Search};
 use sobras::line::{Line, Pool, surprise};
+use sobras::model::{self, Questions};
 use sobras::pair;
 use sobras::programs::{self, BLENDER, Programs, SOBRAS};
 use sobras::protocol::{PORT, Program, Reply, Request, Role};
@@ -87,6 +88,8 @@ enum Command {
     Run(Run),
     /// Do a function for every number of a range, on the graphics cards and processors of the pool
     Compute(Compute),
+    /// Ask a language model many things, on every machine that has llama.cpp
+    Ask(Ask),
     /// Render a Blender scene on every machine that has the same Blender
     Render(Render),
     /// Measure this machine and write a report
@@ -112,6 +115,9 @@ enum Command {
     /// Do the pieces of a kernel, told one by one
     #[command(name = kernel::WORK, hide = true)]
     Kernel { kernel: PathBuf, join: Join },
+    /// Answer the questions of a range, told one by one
+    #[command(name = model::WORK, hide = true)]
+    Model { model: PathBuf, file: PathBuf, tokens: u32, at_once: usize },
     /// Wait for other machines to measure the network to this one
     Listen {
         /// The address and port to listen on
@@ -197,6 +203,26 @@ struct Compute {
     /// Do this part of the work, from 0 to 100, on two machines, and compare what they give
     #[arg(long, value_name = "PERCENT", value_parser = part, default_value = "0", hide_default_value = true)]
     check: f64,
+}
+
+#[derive(Args)]
+struct Ask {
+    /// The model, in GGUF
+    model: PathBuf,
+    /// A question in each line: its text, or a chat request of the OpenAI API
+    questions: PathBuf,
+    /// The most tokens of an answer, if the question does not say it
+    #[arg(long, default_value_t = 1024)]
+    tokens: u32,
+    /// Questions that each machine answers at once
+    #[arg(long, default_value_t = 16)]
+    at_once: usize,
+    /// Only on these machines, by the names that `sobras machines` gives: one,other
+    #[arg(long, value_delimiter = ',', value_name = "MACHINE")]
+    on: Vec<String>,
+    /// How many more times to try a piece that fails
+    #[arg(long, default_value_t = 2)]
+    retries: u32,
 }
 
 /// Reads a percentage.
@@ -299,7 +325,11 @@ fn machines() -> Result<()> {
 fn run(cli: Cli) -> Result<bool> {
     if !matches!(
         cli.command,
-        Command::Compare { .. } | Command::Machines | Command::Cards | Command::Kernel { .. }
+        Command::Compare { .. }
+            | Command::Machines
+            | Command::Cards
+            | Command::Kernel { .. }
+            | Command::Model { .. }
     ) && !awake::stay()
     {
         eprintln!("this machine may go to sleep in the middle: keep it unlocked");
@@ -363,6 +393,15 @@ fn run(cli: Cli) -> Result<bool> {
         Command::Compute(Compute { kernel, range, join, on, retries, check }) => {
             let search = Search { kernel, range, join, hosts: on, retries, check };
             return kernel::run(Arc::new(line()?), search);
+        }
+        Command::Ask(Ask { model, questions, tokens, at_once, on, retries }) => {
+            let at_once = at_once.max(1);
+            let questions =
+                Questions { model, file: questions, tokens, at_once, hosts: on, retries };
+            return model::run(Arc::new(line()?), questions);
+        }
+        Command::Model { model, file, tokens, at_once } => {
+            model::work(&model, &file, tokens, at_once)?;
         }
         Command::Kernel { kernel, join } => kernel::work(&kernel, join)?,
         Command::Render(shot) => {

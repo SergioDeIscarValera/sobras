@@ -839,8 +839,16 @@ impl<'a, 'b> Translator<'a, 'b> {
             Binary::Subtract if float => self.to.ins().fsub(x, y),
             Binary::Subtract => self.to.ins().isub(x, y),
             Binary::Multiply if float => self.to.ins().fmul(x, y),
-            Binary::Multiply => self.to.ins().imul(x, y),
-            Binary::Divide if float => self.to.ins().fdiv(x, y),
+            // By 3, 5 and 9 with an addition, which takes a third of the time.
+            Binary::Multiply => match (self.known(x), self.known(y)) {
+                (Some(times @ (3 | 5 | 9)), _) => self.few_times(y, times),
+                (_, Some(times @ (3 | 5 | 9))) => self.few_times(x, times),
+                _ => self.to.ins().imul(x, y),
+            },
+            Binary::Divide if float => match self.inverse(y) {
+                Some(inverse) => self.to.ins().fmul(x, inverse),
+                None => self.to.ins().fdiv(x, y),
+            },
             Binary::Modulo if float => {
                 let times = self.to.ins().fdiv(x, y);
                 let times = self.to.ins().trunc(times);
@@ -864,6 +872,32 @@ impl<'a, 'b> Translator<'a, 'b> {
             Binary::ShiftRight => self.to.ins().ushr(x, y),
             _ => unreachable!("the comparisons are above"),
         }
+    }
+
+    /// One divided by a power of two, which is exact: multiplying by it gives
+    /// the same as dividing, and sooner.
+    fn inverse(&mut self, value: Value) -> Option<Value> {
+        use cranelift_codegen::ir::InstructionData::{UnaryIeee32, UnaryIeee64};
+        let ValueDef::Result(from, _) = self.to.func.dfg.value_def(value) else { return None };
+        let (kind, value) = match self.to.func.dfg.insts[from] {
+            UnaryIeee32 { imm, .. } => (F32, f64::from(f32::from_bits(imm.bits()))),
+            UnaryIeee64 { imm, .. } => (F64, f64::from_bits(imm.bits())),
+            _ => return None,
+        };
+        let power = value.is_normal() && value.to_bits().trailing_zeros() >= 52;
+        // Far from the ends, where the inverse could lose something.
+        if !power || !(1e-30..1e30).contains(&value.abs()) {
+            return None;
+        }
+        let inverse = value.recip();
+        let bits = if kind == F32 { (inverse as f32).to_bits().into() } else { inverse.to_bits() };
+        Some(self.number(kind, bits))
+    }
+
+    fn few_times(&mut self, x: Value, times: i64) -> Value {
+        let by = self.number(I32, u64::from((times - 1).trailing_zeros()));
+        let more = self.to.ins().ishl(x, by);
+        self.to.ins().iadd(x, more)
     }
 
     /// A processor stops at a division that has no result. WGSL divides by one.

@@ -49,3 +49,15 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# They only run for a moment, before the kernels they compile.
+[profile.release.package.cranelift-codegen]
+opt-level = "z"
+[profile.release.package.cranelift-frontend]
+opt-level = "z"
+[profile.release.package.cranelift-assembler-x64]
+opt-level = "z"
+[profile.release.package.regalloc2]
+opt-level = "z"
+[profile.release.package.naga]
+opt-level = "z"

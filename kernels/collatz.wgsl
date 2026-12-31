@@ -4,8 +4,7 @@ fn value(n: u64) -> u32 {
     var steps = 0u;
     while x > 1lu {
         if (x & 1lu) == 1lu { x = 3lu * x + 1lu; steps++; }
-        let low = u32(x);
-        let zeros = select(countTrailingZeros(low), 32u, low == 0u);
+        let zeros = countTrailingZeros(u32(x));
         x = x >> zeros;
         steps += zeros;
     }

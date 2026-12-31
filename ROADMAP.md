@@ -116,13 +116,13 @@ Parameter sweeps, simulations and searches, on CPU and GPU.
 
 - [x] Split a range or a list, and combine the results
 - [x] One kernel for every graphics card. The plan was a CUDA version and a Vulkan one.
-      Written once and run with Vulkan, on an NVIDIA card it does 1.60e9 numbers a
-      second of `kernels/collatz.wgsl`, and the same function by hand in CUDA 1.50e9;
+      Written once and run with Vulkan, on an NVIDIA card it does 1.78e9 numbers a
+      second of `kernels/collatz.wgsl`, and the same function by hand in CUDA 1.60e9;
       3.92e10 and 3.83e10 of an integral in `f32`. So there is no CUDA version
 - [x] The same kernel on the processor, as machine code made on the spot. In
-      `kernels/collatz.wgsl` it does 70 % of the same function in C with `gcc -O3`, and
-      in a short function in `f32` 25 %, because gcc does several numbers at once and
-      this does not. Next to a card of its own it is used only if it adds something:
+      `kernels/collatz.wgsl` it does as many as the same function in C with `gcc -O3`
+      (94 % on one thread, 98 % on 16). In a short function in `f32` it does 25 %, because
+      gcc does several numbers at once and this does not. Next to a card of its own it is used only if it adds something:
       in `f64`, 40 % more on a laptop and 23 % on a desktop. WebAssembly was in the
       plan for portable kernels, and one in WGSL already goes to every machine
 - [x] The same piece run on two machines, to catch wrong results. With 5 % of the work
@@ -131,8 +131,9 @@ Parameter sweeps, simulations and searches, on CPU and GPU.
 
 **Closes at** 85 % efficiency, with each kernel within 10 % of a hand-tuned
 program on the same single machine. Measured with `kernels/collatz.wgsl` on two Linux
-and one Windows machine, one of them ten times slower: 2.98e9 numbers a second
-together, and 3.00e9 adding up what each one does alone: 99 %.
+and one Windows machine, one of them ten times slower: 3.44e9 numbers a second
+together, and 3.46e9 adding up what each one does alone: 99 %. **Closed**, except for
+short functions of floats on a machine without a card, that are far from that 10 %.
 
 Other programs share out a range too. Lean proved that every number up to 400000
 reaches 1 by the rule of Collatz, in 290 theorems made on the three machines and

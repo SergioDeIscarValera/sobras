@@ -20,6 +20,8 @@ const STARTS: f64 = 50.0;
 /// each has to be asked for and told.
 const FEWEST_STARTS: f64 = 2.0;
 const LEAST: f64 = 0.02;
+/// Those of a piece while somebody is with its first ones.
+const EARLY: f64 = 0.2;
 /// Until a piece of another size is done, nobody knows if a number takes long or
 /// the command does. One this many times larger tells, if it does not take too long.
 const TRY: u64 = 2;
@@ -103,6 +105,8 @@ struct Pace {
     /// The smallest and the largest piece it has done, and what the first took.
     least: (u64, f64),
     most: u64,
+    /// The seconds of the longest one.
+    longest: f64,
 }
 
 /// The part of the range that nobody has yet, and how fast each machine goes.
@@ -121,7 +125,8 @@ impl Slicer {
         let seconds = seconds.max(1e-6);
         let Some(pace) = self.paces.get_mut(&key) else {
             let speed = count as f64 / seconds;
-            let pace = Pace { speed, start: 0.0, least: (count, seconds), most: count };
+            let pace =
+                Pace { speed, start: 0.0, least: (count, seconds), most: count, longest: seconds };
             self.paces.insert(key, pace);
             return;
         };
@@ -142,6 +147,7 @@ impl Slicer {
             pace.speed = pace.speed.max(count as f64 / seconds);
         }
         pace.most = pace.most.max(count);
+        pace.longest = pace.longest.max(seconds);
     }
 
     /// How many numbers to give to a machine, of the `left` that nobody has. `all` are those that may work in
@@ -155,10 +161,13 @@ impl Slicer {
         all: impl Iterator<Item = (Key, usize, bool)>,
     ) -> Option<u64> {
         let Some(pace) = self.paces.get(key) else { return Some(1) };
-        let (mut total, mut others) = (0.0, 0.0);
+        let (mut total, mut others, mut unknown) = (0.0, 0.0, false);
         for (other, pieces, busy) in all {
             let speed = self.paces.get(&other).map_or(0.0, |pace| pace.speed) * pieces as f64;
             total += speed;
+            // What took nothing says nothing.
+            let known = self.paces.get(&other).is_some_and(|pace| pace.longest > LEAST / 2.0);
+            unknown |= busy && !known;
             others += if other == *key || !busy { 0.0 } else { speed };
         }
         let rest = left as f64;
@@ -176,7 +185,11 @@ impl Slicer {
         let enough = pace.speed * (pace.start * STARTS).clamp(SECONDS[0], SECONDS[1]);
         // Half of what is its part, because nobody knows how the others will go on.
         let part = rest * pace.speed / total.max(pace.speed) / 2.0;
-        let count = enough.min(part.max(pace.speed * least)).min(pace.most as f64 * GROWTH);
+        // Who answers first may be the slowest, and would take most of the range.
+        let early = if unknown { pace.speed * EARLY } else { f64::INFINITY };
+        let part = part.min(early);
+        let count =
+            enough.min(early).min(part.max(pace.speed * least)).min(pace.most as f64 * GROWTH);
         Some((count.max(1.0) as u64).min(left.max(1)))
     }
 
@@ -203,6 +216,21 @@ mod tests {
 
     const FAST: Key = Id([1; 32]);
     const SLOW: Key = Id([2; 32]);
+
+    #[test]
+    fn nobody_takes_much_until_the_others_are_known() {
+        let mut slicer = Slicer::new(Span { from: 0, to: 1 << 30 });
+        for count in [1, 64, 4096, 1 << 18] {
+            slicer.note(SLOW, count, count as f64 / 1e8);
+        }
+        let count = |slicer: &Slicer, busy| {
+            let all = [(SLOW, 1, true), (FAST, 1, busy)];
+            slicer.count(&SLOW, 1 << 30, all.into_iter()).unwrap()
+        };
+        assert!(count(&slicer, true) <= 20_000_000);
+        // One that does nothing may never do.
+        assert_eq!(count(&slicer, false), 1 << 24);
+    }
 
     #[test]
     fn reads_the_ways_to_write_a_range() {

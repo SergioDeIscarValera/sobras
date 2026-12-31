@@ -1,6 +1,7 @@
 mod cpu;
 mod disk;
 mod memory;
+pub mod net;
 
 use std::path::Path;
 use std::sync::Barrier;
@@ -12,7 +13,7 @@ use sysinfo::System;
 use crate::Result;
 use crate::report::{Machine, Report};
 
-pub fn run(folder: &Path) -> Result<Report> {
+pub fn run(folder: &Path, peer: Option<&str>) -> Result<Report> {
     let mut system = System::new()?;
     system.refresh_memory();
     system.refresh_cpu_all();
@@ -28,6 +29,10 @@ pub fn run(folder: &Path) -> Result<Report> {
     eprintln!("measuring the disk");
     let mut missing = Vec::new();
     let disk = keep("disk", disk::measure(folder), &mut missing);
+    let link = peer.and_then(|peer| {
+        eprintln!("measuring the network to {peer}");
+        keep("network", net::measure(peer), &mut missing)
+    });
 
     Ok(Report {
         version: env!("CARGO_PKG_VERSION").into(),
@@ -40,6 +45,7 @@ pub fn run(folder: &Path) -> Result<Report> {
         cpu,
         memory,
         disk,
+        link,
         missing,
     })
 }

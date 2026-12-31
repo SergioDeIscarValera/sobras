@@ -146,7 +146,7 @@ same one with several seeds. Their weights never cross the network while they le
 
 - [x] Each machine says where its own Python is, and jobs ask for it by name
 - [x] Each run with its own options, and only the files that are wanted come back
-- [ ] See how a long run goes before it ends
+- [x] See how a long run goes before it ends
 - [ ] A run that is cut goes on from its last checkpoint, on any machine
 - [ ] Warn when runs to be compared go to cards that calculate in a different precision
 - [ ] The rows of a dataset labelled by a large model on every machine

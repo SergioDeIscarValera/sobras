@@ -8,7 +8,7 @@ use crate::check::{Answer, agreed, judge, may};
 use crate::id::{Hash, Key};
 use crate::items::{WORDS, words};
 use crate::need::Need;
-use crate::protocol::{Finished, Job, Machine, Outcome, Piece, PieceId, Printed, Program};
+use crate::protocol::{Finished, Job, Machine, Outcome, Piece, PieceId, Printed, Program, Said};
 use crate::span::{Slicer, Span};
 use crate::store::Named;
 
@@ -115,6 +115,8 @@ struct Work {
     shares: HashMap<Key, (u64, u64)>,
     /// Machines that cannot do this job, and why.
     unable: HashMap<Key, String>,
+    /// What its pieces say, if they are followed and nobody was told yet.
+    lines: BTreeMap<usize, Said>,
     watched: Instant,
 }
 
@@ -393,6 +395,7 @@ impl Board {
             answers: HashMap::new(),
             shares: HashMap::new(),
             unable: HashMap::new(),
+            lines: BTreeMap::new(),
             watched: now,
             job,
         };
@@ -446,6 +449,23 @@ impl Board {
             }
             self.resize(key, number);
         }
+    }
+
+    /// Notes the last line that a piece has printed.
+    pub fn say(&mut self, key: Key, id: PieceId, line: String) {
+        let Some(seat) = self.seats.get(&key).filter(|seat| seat.holding.contains_key(&id)) else {
+            return;
+        };
+        if let Some(work) = self.jobs.get_mut(&id.job) {
+            let said = Said { index: id.index, host: seat.machine.host.clone(), line };
+            work.lines.insert(id.index, said);
+        }
+    }
+
+    /// What the pieces of a job have said since the last time.
+    pub fn lines(&mut self, job: u64) -> Vec<Said> {
+        let lines = self.jobs.get_mut(&job).map(|work| std::mem::take(&mut work.lines));
+        lines.into_iter().flat_map(BTreeMap::into_values).collect()
     }
 
     /// Notes what the pieces of a job were seen to use in a machine.
@@ -629,6 +649,7 @@ impl Board {
                 memory: work.memory,
                 env: work.job.env.clone(),
                 skip: work.job.skip.clone(),
+                follow: work.job.follow,
             };
             let seat = self.seats.get_mut(&key)?;
             seat.holding.insert(id, Held { order: seat.given, threads });
@@ -952,6 +973,7 @@ mod tests {
             check: 0.0,
             env: Vec::new(),
             skip: Vec::new(),
+            follow: false,
         }
     }
 

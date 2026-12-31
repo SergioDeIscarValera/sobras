@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
-use std::io::{Seek, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -27,6 +27,11 @@ use crate::store::{Blob, Named, Store, blob_of, inside, matches, walk};
 use crate::swarm::Neighbour;
 use crate::warm::Warm;
 
+/// Where what a piece prints is kept, in its folder.
+const OUTPUT: &str = "output";
+const ERRORS: &str = "errors";
+/// The most of its end that is read to follow it.
+const LINE: u64 = 400;
 /// Text up to this long goes inside the message.
 const SHORT: u64 = 16 * 1024;
 /// How many times to try what the network may have broken.
@@ -157,6 +162,8 @@ struct Run {
     loading: bool,
     looked: Option<Instant>,
     need: Need,
+    /// The last line it was heard to print, if somebody follows it.
+    heard: Option<String>,
 }
 
 impl Run {
@@ -202,7 +209,22 @@ impl Drop for Busy {
 enum News {
     Exited,
     Uses(Need),
+    Says(String),
     Done(Outcome),
+}
+
+/// The last line with something in it. A bar that is drawn again and again in the same
+/// place is many lines, and what gives it colour is left out.
+fn last_line(path: &Path) -> Result<String> {
+    let mut file = File::open(path)?;
+    let size = file.metadata()?.len();
+    file.seek(SeekFrom::Start(size.saturating_sub(LINE)))?;
+    let mut end = Vec::new();
+    file.read_to_end(&mut end)?;
+    let text = String::from_utf8_lossy(&end);
+    let mut lines = text.split(['\n', '\r']).map(str::trim);
+    let line = lines.rfind(|line| !line.is_empty()).ok_or("it has printed nothing")?;
+    Ok(line.chars().filter(|letter| !letter.is_control()).collect())
 }
 
 /// Removes the folder of a piece however it ends.
@@ -416,6 +438,7 @@ impl Agent {
                 loading: false,
                 looked: None,
                 need: Need::default(),
+                heard: piece.follow.then(String::new),
             };
             hands.running.insert(turn, run);
             if let Some(watcher) = self.watcher.get() {
@@ -452,9 +475,25 @@ impl Agent {
                 let taken = self.hands().taken();
                 self.room.store(left + taken, Ordering::Relaxed);
                 self.start_waiting();
+                self.listen();
             }
             thread::sleep(Duration::from_secs_f64(left as f64 / FILL).clamp(WATCH[0], WATCH[1]));
         }
+    }
+
+    /// Tells the last line that each piece has printed, if somebody follows it.
+    fn listen(&self) {
+        let mut news = Vec::new();
+        for (turn, run) in &mut self.hands().running {
+            let Some(heard) = &mut run.heard else { continue };
+            let folder = self.work.join(turn.to_string());
+            let mut lines = [OUTPUT, ERRORS].into_iter().map(|name| last_line(&folder.join(name)));
+            if let Some(line) = lines.find_map(Result::ok).filter(|line| line != heard) {
+                heard.clone_from(&line);
+                news.push((Turn { id: run.id, turn: *turn }, News::Says(line)));
+            }
+        }
+        news.into_iter().for_each(|(turn, news)| self.tell(turn, news));
     }
 
     /// The commands that run, with their turn. The last one to start goes last.
@@ -584,21 +623,22 @@ impl Agent {
             let news: Vec<_> = untold.drain(..count).collect();
             drop(untold);
             let (mut exited, mut needs) = (Vec::new(), Vec::new());
-            let (mut done, mut ended) = (Vec::new(), Vec::new());
+            let (mut done, mut ended, mut lines) = (Vec::new(), Vec::new(), Vec::new());
             for (turn, news) in news.into_iter().filter(|(turn, _)| self.holds(*turn)) {
                 match news {
                     News::Exited => exited.push(turn.id),
                     News::Uses(need) => needs.push((turn.id, need)),
+                    News::Says(line) => lines.push((turn.id, line)),
                     News::Done(outcome) => {
                         done.push((turn.id, outcome));
                         ended.push(turn);
                     }
                 }
             }
-            if exited.is_empty() && needs.is_empty() && done.is_empty() {
+            if exited.is_empty() && needs.is_empty() && lines.is_empty() && done.is_empty() {
                 continue;
             }
-            let report = Request::Report { exited, needs, done };
+            let report = Request::Report { exited, needs, lines, done };
             // If it does not get there, the coordinator gives the pieces to others.
             let _ = self.persist(&ended, || self.timed(|| self.line.ask(&report)));
             let mut held = self.held();
@@ -628,7 +668,7 @@ impl Agent {
         let scratch = Scratch(self.work.join(turn.turn.to_string()));
         let folder = scratch.0.join("piece");
         fs::create_dir_all(&folder)?;
-        let printed = [scratch.0.join("output"), scratch.0.join("errors")];
+        let printed = [scratch.0.join(OUTPUT), scratch.0.join(ERRORS)];
         let files = [File::create(&printed[0])?, File::create(&printed[1])?];
         // What another job left open takes memory that this one may need.
         self.cool(|warm| warm.job == piece.id.job);

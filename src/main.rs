@@ -170,6 +170,9 @@ struct Run {
     /// Do not bring back the files whose name is like this, with * for any text
     #[arg(long, value_name = "PATTERN")]
     skip: Vec<String>,
+    /// Show the last line that each piece has printed, every few seconds, before it ends
+    #[arg(long, conflicts_with = "warm")]
+    follow: bool,
     /// The command, with {} where the item goes, or {words} for an item that is
     /// several arguments
     #[arg(last = true, required = true)]
@@ -353,6 +356,7 @@ fn run(cli: Cli) -> Result<bool> {
                 check: run.check,
                 env: run.env,
                 skip: run.skip,
+                follow: run.follow,
             };
             return submit::run(Arc::new(line()?), order);
         }

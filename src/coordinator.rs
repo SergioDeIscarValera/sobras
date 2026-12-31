@@ -269,9 +269,10 @@ impl Coordinator {
                 self.board().tune(peer, paired, room);
                 self.next(peer, &holding, paused, trip)
             }
-            Request::Report { exited, needs, done } => {
+            Request::Report { exited, needs, lines, done } => {
                 let mut board = self.board();
                 needs.into_iter().for_each(|(id, need)| board.need(peer, id.job, need));
+                lines.into_iter().for_each(|(id, line)| board.say(peer, id, line));
                 exited.into_iter().for_each(|id| board.exited(peer, id));
                 done.into_iter().for_each(|(id, outcome)| board.done(peer, id, outcome));
                 drop(board);
@@ -359,8 +360,8 @@ impl Coordinator {
             if ready || left.is_zero() {
                 let (finished, running, total) =
                     board.watch(job, seen, Instant::now()).ok_or(NO_JOB)?;
-                let machines = board.machines().count();
-                return Ok(Reply::Progress { finished, running, machines, total });
+                let (machines, lines) = (board.machines().count(), board.lines(job));
+                return Ok(Reply::Progress { finished, lines, running, machines, total });
             }
             board = self.news.wait_timeout(board, left).expect("the board is never left broken").0;
         }

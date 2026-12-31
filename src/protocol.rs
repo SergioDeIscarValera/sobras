@@ -72,6 +72,8 @@ pub struct Job {
     pub env: Vec<(String, String)>,
     /// Which of the files it makes are not wanted, with `*` for any text.
     pub skip: Vec<String>,
+    /// Whether to tell what the pieces print before they end.
+    pub follow: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -97,6 +99,7 @@ pub struct Piece {
     pub memory: u64,
     pub env: Vec<(String, String)>,
     pub skip: Vec<String>,
+    pub follow: bool,
 }
 
 /// What a command printed. Short text travels inside the message.
@@ -142,6 +145,14 @@ pub struct Checked {
     pub by: Option<String>,
     /// Those that gave something else.
     pub wrong: Vec<String>,
+}
+
+/// The last line that a piece has printed, while it runs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Said {
+    pub index: usize,
+    pub host: String,
+    pub line: String,
 }
 
 impl Finished {
@@ -191,6 +202,8 @@ pub enum Request {
         exited: Vec<PieceId>,
         /// What pieces that go on were seen to use.
         needs: Vec<(PieceId, Need)>,
+        /// The last line that those that are followed have printed.
+        lines: Vec<(PieceId, String)>,
         done: Vec<(PieceId, Outcome)>,
     },
     Leave,
@@ -254,6 +267,7 @@ pub enum Reply {
     Job(u64),
     Progress {
         finished: Vec<Finished>,
+        lines: Vec<Said>,
         running: usize,
         machines: usize,
         /// The pieces known until now, and one more if there is something to cut.

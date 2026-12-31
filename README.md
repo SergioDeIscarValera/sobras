@@ -85,8 +85,10 @@ sobras run --program torch --each @runs.txt --input train.py --input data \
 
 `{words}` are the options of the line, `--program` leaves out the machines that have no
 `torch`, and `--skip` the files that are not worth bringing back. `--env NAME=VALUE` gives the
-command a variable. What a training downloads stays on each machine if it goes to a
-folder of its own, as Hugging Face does.
+command a variable. `--follow` shows the last line that each one has printed, every few
+seconds: Python keeps it for a while unless it has `--env PYTHONUNBUFFERED=1`. What a
+training downloads stays on each machine if it goes to a folder of its own, as Hugging
+Face does.
 
 Two cards never give the same model to the last digit. Before you compare trainings of
 different machines, do the same one on both and see how much they differ.

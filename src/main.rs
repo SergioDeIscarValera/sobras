@@ -1,14 +1,9 @@
-mod awake;
-mod bench;
-mod compare;
-mod report;
-
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+use sobras::{Result, awake, bench, compare};
 
 /// One place to send heavy work, made of the computers you already have.
 #[derive(Parser)]

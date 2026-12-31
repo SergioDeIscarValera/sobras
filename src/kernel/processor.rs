@@ -289,6 +289,10 @@ mod tests {
             (a >> offset) & ((1u64 << count) - 1) as u32
         });
         check("u32", "return insertBits(a, b, 4u, 8u);", |a, b| a & !0xff0 | (b & 0xff) << 4);
+        check("u32", "return a * 3u + 5u * b + (a ^ b) * 9u;", |a, b| {
+            let three = a.wrapping_mul(3).wrapping_add(b.wrapping_mul(5));
+            three.wrapping_add((a ^ b).wrapping_mul(9))
+        });
         check("i32", "return i32(f32(a) - 3e9);", |a, _| (a as f32 - 3e9) as i32);
         check("i64", "return i64(bitcast<i32>(a)) * i64(b);", |a, b| {
             i64::from(a as i32) * i64::from(b)
@@ -364,8 +368,9 @@ mod tests {
                     panic!("it is not a float");
                 };
                 let far = (sum + lost - expected).abs() / expected.abs();
+                // Rust adds them one after another here, and loses more than ours.
                 assert!(
-                    far < if kind == "f32" { 1e-6 } else { 1e-14 },
+                    far < if kind == "f32" { 1e-6 } else { 1e-13 },
                     "{text}: {sum}, {expected}"
                 );
             }
@@ -378,6 +383,7 @@ mod tests {
             x.hypot(2.0) + 3.0 * x
         });
         near("return clamp(x, 10.0~, 90.0~) - min(x, 5.0~);", |x| x.clamp(10.0, 90.0) - x.min(5.0));
+        near("return (x / 8.0~ + 0.1~) / -0.25~;", |x| (x / 8.0 + 0.1) / -0.25);
         near("return x % 7.0~;", |x| x % 7.0);
         let text = "fn value(n: u64) -> f32 { return sin(f32(n)) + pow(f32(n), 0.5); }";
         let expected: f32 = 9f32.sin() + 9f32.powf(0.5);

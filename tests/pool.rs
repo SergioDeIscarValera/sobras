@@ -176,6 +176,26 @@ fn finishes_when_a_machine_dies_in_the_middle() {
     assert_eq!(fs::read_dir(pool.folder.join("here/out")).unwrap().count(), 12);
 }
 
+/// Short pieces are sent before there is room for them, and die waiting too.
+#[test]
+fn loses_no_piece_that_was_waiting_in_a_machine_that_dies() {
+    let mut pool = Pool::with(&["a", "b"]);
+    let run = ["run", "--each", "1..400", "--threads", "1", "--"];
+    let job = pool
+        .command("owner", &[&run[..], &shell("echo {}")].concat())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    pool.wait_for(2, "in hand");
+    pool.kill("b");
+    let output = job.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let numbers: Vec<String> =
+        text(&output.stdout).lines().map(|line| line.trim().into()).collect();
+    assert_eq!(numbers, (1..=400).map(|item| item.to_string()).collect::<Vec<_>>());
+}
+
 /// A machine that says goodbye takes what its commands started with it.
 #[cfg(unix)]
 #[test]

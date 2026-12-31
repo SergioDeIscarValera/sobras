@@ -15,6 +15,13 @@ pub const GONE: Duration = Duration::from_secs(10);
 const RETURN: Duration = Duration::from_secs(3);
 /// A piece that takes down this many machines is not given to one more.
 const MOST_LOSSES: u8 = 5;
+/// While a result travels, others wait for its message, and so does the question
+/// for more work: a machine may need what comes next this many trips before.
+const TRIPS: f64 = 3.0;
+/// Hiding the distance is not worth less than this part of the time of a piece.
+const WORTH: f64 = 0.005;
+/// Pieces that a machine may have waiting.
+const MOST_WAITING: f64 = 1000.0;
 /// As many results as fit well in one message.
 const BATCH: usize = 1000;
 
@@ -22,15 +29,24 @@ struct Seat {
     machine: Machine,
     /// When it will be given up for lost.
     until: Instant,
-    /// The pieces it has, and the threads that each still takes.
-    holding: HashMap<PieceId, usize>,
+    holding: HashMap<PieceId, Held>,
+    /// How many it has been given.
+    given: u64,
     /// Pieces it has just ended, and may still name until it knows we know.
     ended: HashSet<PieceId>,
 }
 
+/// A piece in the hands of a machine, which starts them in the order it got them.
+struct Held {
+    order: u64,
+    /// None once its command ended.
+    threads: usize,
+}
+
 impl Seat {
-    fn free(&self) -> usize {
-        self.machine.threads.saturating_sub(self.holding.values().sum())
+    /// The threads that its pieces need. More than it has, if some wait.
+    fn load(&self) -> usize {
+        self.holding.values().map(|held| held.threads).sum()
     }
 }
 
@@ -55,6 +71,8 @@ struct Work {
     seen: usize,
     made: Vec<Hash>,
     hosts: Vec<String>,
+    /// Seconds that a piece takes in each machine, lately.
+    pace: HashMap<Key, f64>,
     /// The machines where each piece failed.
     failed_on: HashMap<usize, HashSet<Key>>,
     /// Machines that cannot do this job, and why.
@@ -76,6 +94,11 @@ fn made(finished: &Finished) -> impl Iterator<Item = Hash> {
 }
 
 impl Work {
+    /// The threads that a piece takes in a machine.
+    fn threads_in(&self, machine: &Machine) -> usize {
+        self.job.threads.unwrap_or(machine.threads).clamp(1, machine.threads)
+    }
+
     fn ran_on(&mut self, index: usize, host: &str) {
         let place = self.hosts.iter().position(|known| known == host).unwrap_or_else(|| {
             self.hosts.push(host.into());
@@ -145,6 +168,7 @@ impl Board {
             machine,
             until: now + GONE,
             holding: HashMap::new(),
+            given: 0,
             ended: HashSet::new(),
         });
     }
@@ -159,16 +183,23 @@ impl Board {
     /// Takes a machine off, and puts what it was doing back in the queue.
     pub fn leave(&mut self, key: Key) {
         let Some(seat) = self.seats.remove(&key) else { return };
-        for id in seat.holding.into_keys() {
-            self.lose(id);
-        }
-    }
-
-    fn lose(&mut self, id: PieceId) {
-        if let Some(work) = self.jobs.get_mut(&id.job)
-            && !work.pieces[id.index].finished
-        {
-            work.lose(id.index);
+        let mut held: Vec<_> = seat.holding.into_iter().collect();
+        held.sort_unstable_by_key(|(_, held)| held.order);
+        let mut load = 0;
+        let fits = |(_, held): &&(PieceId, Held)| {
+            load += held.threads;
+            load <= seat.machine.threads
+        };
+        let started = held.iter().take_while(fits).count();
+        // Backwards, because each one goes to the front of the queue.
+        for (position, (id, _)) in held.into_iter().enumerate().rev() {
+            match self.jobs.get_mut(&id.job) {
+                Some(work) if work.pieces[id.index].finished => {}
+                Some(work) if position < started => work.lose(id.index),
+                // It was waiting: whatever took the machine down, it was not this.
+                Some(work) => work.enqueue(id.index, true),
+                None => {}
+            }
         }
     }
 
@@ -182,6 +213,7 @@ impl Board {
             seen: 0,
             made: Vec::new(),
             hosts: Vec::new(),
+            pace: HashMap::new(),
             failed_on: HashMap::new(),
             unable: HashMap::new(),
             watched: now,
@@ -206,6 +238,7 @@ impl Board {
     pub fn hear(&mut self, key: Key, holding: &[PieceId], now: Instant) -> bool {
         let Some(seat) = self.seats.get_mut(&key) else { return false };
         seat.until = now + GONE;
+        let holding: HashSet<&PieceId> = holding.iter().collect();
         seat.ended.retain(|id| holding.contains(id));
         // It was given these and does not have them: the answer never arrived.
         let missing: Vec<PieceId> =
@@ -231,21 +264,58 @@ impl Board {
 
     /// The command of a piece ended, and its threads can take another.
     pub fn exited(&mut self, key: Key, id: PieceId) {
-        if let Some(threads) = self.seats.get_mut(&key).and_then(|seat| seat.holding.get_mut(&id)) {
-            *threads = 0;
+        if let Some(held) = self.seats.get_mut(&key).and_then(|seat| seat.holding.get_mut(&id)) {
+            held.threads = 0;
         }
     }
 
-    /// The next piece for a machine, if it has room for one.
-    pub fn next(&mut self, key: Key) -> Option<Piece> {
+    /// What a machine can start now, and what it will need before an answer
+    /// can reach it again.
+    pub fn fill(&mut self, key: Key, trip: f64) -> Vec<Piece> {
+        let mut pieces: Vec<_> = std::iter::from_fn(|| self.next(key, false)).collect();
+        for _ in 0..self.ahead(key, trip) {
+            pieces.extend(self.next(key, true));
+        }
+        pieces
+    }
+
+    /// How many pieces to send to a machine that has no room for them yet.
+    fn ahead(&self, key: Key, trip: f64) -> usize {
+        let Some(seat) = self.seats.get(&key) else { return 0 };
+        let mut jobs = self.jobs.values();
+        let open = |work: &&Work| !work.queue.is_empty() && fits(work, &key, &seat.machine);
+        let Some(work) = jobs.find(open) else { return 0 };
+        // Until one has ended, nobody knows how long they take.
+        let Some(&pace) = work.pace.get(&key) else { return 0 };
+        let threads = work.threads_in(&seat.machine);
+        let at_once = |machine: &Machine| (machine.threads / work.threads_in(machine)) as f64;
+        let mine = at_once(&seat.machine) / pace;
+        let able = self.seats.iter().filter(|(other, seat)| fits(work, other, &seat.machine));
+        let all: f64 = able
+            .map(|(other, seat)| at_once(&seat.machine) / work.pace.get(other).unwrap_or(&pace))
+            .sum();
+        let queue = work.queue.len() as f64;
+        // Near the end, what waits here would be done sooner by another.
+        if trip < pace * WORTH || queue / all < pace {
+            return 0;
+        }
+        let wanted =
+            (TRIPS * trip * mine).ceil().min(queue * mine / all).min(MOST_WAITING) as usize;
+        let waiting = seat.load().saturating_sub(seat.machine.threads).div_ceil(threads);
+        // By handfuls: one at a time, each would need its own message.
+        if waiting * 2 > wanted { 0 } else { wanted - waiting }
+    }
+
+    /// The next piece for a machine, if it has room for one or takes it `early`.
+    fn next(&mut self, key: Key, early: bool) -> Option<Piece> {
         let seat = self.seats.get(&key)?;
-        let (all, free) = (seat.machine.threads, seat.free());
+        let free = seat.machine.threads.saturating_sub(seat.load());
         for (&number, work) in &mut self.jobs {
             if work.queue.is_empty() || !fits(work, &key, &seat.machine) {
                 continue;
             }
-            let threads = work.job.threads.unwrap_or(all).clamp(1, all);
-            if threads > free {
+            let threads = work.threads_in(&seat.machine);
+            if threads > free && !early {
                 // Later jobs wait too, or small ones would keep this one out for ever.
                 return None;
             }
@@ -273,7 +343,8 @@ impl Board {
                 threads,
             };
             let seat = self.seats.get_mut(&key)?;
-            seat.holding.insert(id, threads);
+            seat.holding.insert(id, Held { order: seat.given, threads });
+            seat.given += 1;
             seat.ended.remove(&id);
             return Some(piece);
         }
@@ -300,7 +371,10 @@ impl Board {
                     work.enqueue(id.index, true);
                 }
             }
-            Outcome::Ended { code, .. } => {
+            Outcome::Ended { code, seconds, .. } => {
+                let seconds = seconds.max(1e-4);
+                let pace = work.pace.entry(key).or_insert(seconds);
+                *pace += (seconds - *pace) / 8.0;
                 if let Some(host) = host {
                     work.ran_on(id.index, &host);
                 }
@@ -454,6 +528,10 @@ mod tests {
         (board, now)
     }
 
+    fn next(board: &mut Board, key: Key) -> Option<Piece> {
+        board.next(key, false)
+    }
+
     fn results(board: &mut Board, job: u64, now: Instant) -> Vec<Finished> {
         board.watch(job, 0, now).unwrap().0
     }
@@ -462,32 +540,32 @@ mod tests {
     fn gives_each_machine_as_much_as_it_has_room_for() {
         let (mut board, now) = pair();
         let number = board.submit(job(4, Some(4)), now);
-        let first = board.next(A).unwrap();
+        let first = next(&mut board, A).unwrap();
         assert_eq!(first.command, ["work", "--on=1"]);
         assert_eq!(first.id, PieceId { job: number, index: 0 });
-        assert_eq!(board.next(A).unwrap().id.index, 1);
-        assert!(board.next(A).is_none());
+        assert_eq!(next(&mut board, A).unwrap().id.index, 1);
+        assert!(next(&mut board, A).is_none());
         // One that needs a whole machine waits for both halves.
         board.submit(job(1, None), now);
-        let halves = [board.next(B).unwrap().id, board.next(B).unwrap().id];
+        let halves = [next(&mut board, B).unwrap().id, next(&mut board, B).unwrap().id];
         board.exited(B, halves[0]);
-        assert!(board.next(B).is_none());
+        assert!(next(&mut board, B).is_none());
         board.exited(B, halves[1]);
-        assert_eq!(board.next(B).unwrap().threads, 8);
+        assert_eq!(next(&mut board, B).unwrap().threads, 8);
     }
 
     #[test]
     fn work_of_a_machine_that_goes_silent_is_done_by_another() {
         let (mut board, now) = pair();
         let number = board.submit(job(2, None), now);
-        let lost = board.next(A).unwrap().id;
-        let kept = board.next(B).unwrap().id;
+        let lost = next(&mut board, A).unwrap().id;
+        let kept = next(&mut board, B).unwrap().id;
         let later = now + GONE + Duration::from_secs(1);
         assert!(board.hear(B, &[kept], later));
         board.watch(number, 0, later).unwrap();
         assert_eq!(board.sweep(later)[0].1.host, "a");
         board.done(B, kept, ended(0));
-        let again = board.next(B).unwrap().id;
+        let again = next(&mut board, B).unwrap().id;
         assert_eq!(again, lost);
         board.done(B, again, ended(0));
         assert_eq!(results(&mut board, number, later).len(), 2);
@@ -508,9 +586,9 @@ mod tests {
     fn a_result_counts_once_even_if_the_lost_machine_comes_back_with_it() {
         let (mut board, now) = pair();
         let number = board.submit(job(1, None), now);
-        let id = board.next(A).unwrap().id;
+        let id = next(&mut board, A).unwrap().id;
         board.leave(A);
-        assert_eq!(board.next(B).unwrap().id, id);
+        assert_eq!(next(&mut board, B).unwrap().id, id);
         board.join(A, machine("a", "linux"), now);
         board.done(A, id, ended(0));
         // Whoever still does it is told to stop.
@@ -523,7 +601,7 @@ mod tests {
     fn a_machine_is_not_told_to_drop_what_it_has_just_ended() {
         let (mut board, now) = pair();
         board.submit(job(2, Some(1)), now);
-        let id = board.next(A).unwrap().id;
+        let id = next(&mut board, A).unwrap().id;
         board.done(A, id, ended(0));
         assert_eq!(board.unwanted(A, &[id]), []);
         // Once it has forgotten the piece, so does the board.
@@ -535,10 +613,10 @@ mod tests {
     fn a_failure_is_tried_again_on_another_machine() {
         let (mut board, now) = pair();
         let number = board.submit(job(1, None), now);
-        let id = board.next(A).unwrap().id;
+        let id = next(&mut board, A).unwrap().id;
         board.done(A, id, ended(1));
-        assert!(board.next(A).is_none());
-        assert_eq!(board.next(B).unwrap().id, id);
+        assert!(next(&mut board, A).is_none());
+        assert_eq!(next(&mut board, B).unwrap().id, id);
         board.done(B, id, ended(1));
         let finished = &results(&mut board, number, now)[0];
         assert_eq!((finished.tries, finished.host.as_deref()), (2, Some("b")));
@@ -549,9 +627,9 @@ mod tests {
         let (mut board, now) = pair();
         board.leave(B);
         board.submit(job(1, None), now);
-        let id = board.next(A).unwrap().id;
+        let id = next(&mut board, A).unwrap().id;
         board.done(A, id, ended(1));
-        assert_eq!(board.next(A).unwrap().id, id);
+        assert_eq!(next(&mut board, A).unwrap().id, id);
     }
 
     #[test]
@@ -560,8 +638,8 @@ mod tests {
         let mut linux = job(3, Some(1));
         linux.os = Some("linux".into());
         let number = board.submit(linux, now);
-        assert!(board.next(B).is_none());
-        let id = board.next(A).unwrap().id;
+        assert!(next(&mut board, B).is_none());
+        let id = next(&mut board, A).unwrap().id;
         board.done(A, id, Outcome::Unable("there is no blender".into()));
         let finished = results(&mut board, number, now);
         assert_eq!(finished.len(), 3);
@@ -576,11 +654,11 @@ mod tests {
         let number = board.submit(job(1, None), now);
         for _ in 0..MOST_LOSSES {
             board.join(A, machine("a", "linux"), now);
-            board.next(A).unwrap();
+            next(&mut board, A).unwrap();
             board.leave(A);
         }
         assert!(results(&mut board, number, now)[0].result.is_err());
-        assert!(board.next(B).is_none());
+        assert!(next(&mut board, B).is_none());
     }
 
     #[test]
@@ -588,9 +666,9 @@ mod tests {
         let (mut board, now) = pair();
         board.submit(job(1, None), now);
         for _ in 0..MOST_LOSSES * 2 {
-            let id = board.next(A).unwrap().id;
+            let id = next(&mut board, A).unwrap().id;
             assert!(board.hear(A, &[], now));
-            assert_eq!(board.next(B).unwrap().id, id);
+            assert_eq!(next(&mut board, B).unwrap().id, id);
             assert!(board.hear(B, &[], now));
         }
     }
@@ -599,11 +677,63 @@ mod tests {
     fn a_restart_gives_its_work_back_and_a_new_connection_does_not() {
         let (mut board, now) = pair();
         board.submit(job(1, None), now);
-        let id = board.next(A).unwrap().id;
+        let id = next(&mut board, A).unwrap().id;
         board.join(A, machine("a", "linux"), now);
-        assert!(board.next(B).is_none());
+        assert!(next(&mut board, B).is_none());
         board.join(A, Machine { run: 2, ..machine("a", "linux") }, now);
-        assert_eq!(board.next(B).unwrap().id, id);
+        assert_eq!(next(&mut board, B).unwrap().id, id);
+    }
+
+    /// A board where each machine has done one piece, in these seconds.
+    fn paced(items: usize, seconds: [f64; 2]) -> (Board, Instant, u64) {
+        let (mut board, now) = pair();
+        let number = board.submit(job(items + 2, Some(1)), now);
+        for (key, seconds) in [A, B].into_iter().zip(seconds) {
+            let id = next(&mut board, key).unwrap().id;
+            let Outcome::Ended { code, output, errors, files, .. } = ended(0) else { panic!() };
+            board.done(key, id, Outcome::Ended { code, output, errors, files, seconds });
+        }
+        (board, now, number)
+    }
+
+    #[test]
+    fn a_far_machine_gets_short_pieces_before_it_needs_them() {
+        let (mut board, ..) = paced(10_000, [0.01, 0.01]);
+        // In three trips of 20 ms, each of its 8 threads does 6.
+        assert_eq!(board.fill(A, 0.02).len(), 8 + 48);
+        // It has enough until half of them are gone.
+        assert_eq!(board.fill(A, 0.02).len(), 0);
+        // One that is near only needs what hides its trip.
+        assert_eq!(board.fill(B, 0.0001).len(), 8 + 1);
+        let (mut board, ..) = paced(10_000, [10.0, 10.0]);
+        assert_eq!(board.fill(A, 0.02).len(), 8);
+    }
+
+    #[test]
+    fn the_last_pieces_wait_for_nobody_slow() {
+        // The fast one does the 40 in 5 turns of 0.1 s. The slow one needs 10 s for one.
+        let (mut board, ..) = paced(40, [10.0, 0.1]);
+        assert_eq!(board.fill(A, 0.1).len(), 8);
+        // Nobody takes more than its part of what is left.
+        let (mut board, ..) = paced(480, [0.01, 0.01]);
+        assert_eq!(board.fill(A, 1.0).len(), 8 + 236);
+        assert_eq!(board.fill(B, 1.0).len(), 8 + 114);
+    }
+
+    #[test]
+    fn what_was_only_waiting_is_not_to_blame() {
+        let (mut board, now, number) = paced(100, [0.01, 0.01]);
+        board.leave(B);
+        for _ in 0..MOST_LOSSES {
+            board.join(A, machine("a", "linux"), now);
+            let pieces = board.fill(A, 0.02);
+            assert_eq!((pieces.len(), pieces[0].id.index), (8 + 48, 2));
+            board.leave(A);
+        }
+        // Only those that had started, each time.
+        let lost: Vec<_> =
+            results(&mut board, number, now)[2..].iter().map(|one| one.index).collect();
+        assert_eq!(lost, (2..10).rev().collect::<Vec<_>>());
     }
 
     #[test]
@@ -611,7 +741,7 @@ mod tests {
         let (mut board, now) = pair();
         let number = board.submit(job(3, Some(1)), now);
         for byte in 1..=3 {
-            let id = board.next(A).unwrap().id;
+            let id = next(&mut board, A).unwrap().id;
             let blob = Blob { hash: Id([byte; 32]), size: 1 };
             let nothing = || Printed::Text(String::new());
             let output = if byte == 1 { Printed::Stored(blob.clone()) } else { nothing() };
@@ -632,7 +762,7 @@ mod tests {
     fn a_hundred_thousand_pieces_cost_nothing() {
         let (mut board, now) = pair();
         let number = board.submit(job(100_000, Some(1)), now);
-        while let Some(piece) = board.next(A) {
+        while let Some(piece) = next(&mut board, A) {
             board.done(A, piece.id, ended(0));
         }
         assert_eq!(board.jobs[&number].finished.len(), 100_000);
@@ -643,13 +773,13 @@ mod tests {
     fn a_job_nobody_waits_for_ends() {
         let (mut board, now) = pair();
         let number = board.submit(job(2, None), now);
-        let id = board.next(A).unwrap().id;
+        let id = next(&mut board, A).unwrap().id;
         let later = now + GONE + Duration::from_secs(1);
         assert!(board.hear(A, &[id], later) && board.hear(B, &[], later));
         assert_eq!(board.unwanted(A, &[id]), []);
         board.sweep(later);
         assert!(board.watch(number, 0, later).is_none());
         assert_eq!(board.unwanted(A, &[id]), [id]);
-        assert!(board.next(B).is_none());
+        assert!(next(&mut board, B).is_none());
     }
 }

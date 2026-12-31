@@ -114,7 +114,7 @@ the next frame, and now a second Blender uses it then.
 
 Parameter sweeps, simulations and searches, on CPU and GPU.
 
-- [ ] Split a range or a list, and combine the results
+- [x] Split a range or a list, and combine the results
 - [ ] CUDA and Vulkan versions of the same kernel
 - [ ] Native CPU kernels, and WebAssembly for portable ones
 - [ ] The same piece run on two machines, to catch wrong results

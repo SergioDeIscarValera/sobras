@@ -11,8 +11,10 @@ use std::time::{Duration, Instant};
 
 use crate::Result;
 use crate::items::Items;
+use crate::join::{Join, Total};
 use crate::line::{Line, surprise};
 use crate::protocol::{Finished, Job, Outcome, Printed, Program, Reply, Request};
+use crate::span::Span;
 use crate::store::{Blob, Named, blob_of, inside, receive, walk};
 
 /// How many pieces have their files brought together.
@@ -21,6 +23,10 @@ const BATCH: usize = 100;
 pub struct Order {
     pub command: Vec<String>,
     pub items: Items,
+    /// Numbers to do in place of the items, and how to put together what each
+    /// piece prints.
+    pub split: Option<Span>,
+    pub join: Option<Join>,
     pub inputs: Vec<PathBuf>,
     /// One more file, with its name and what is in it.
     pub script: Option<(&'static str, &'static str)>,
@@ -111,12 +117,12 @@ enum News {
 }
 
 /// Asks for news without a pause, because asking is also what keeps the job alive.
-fn follow(line: &Line, job: u64, total: usize, news: &Sender<News>) -> Result<()> {
-    let (mut seen, mut last) = (0, Instant::now());
+fn follow(line: &Line, job: u64, news: &Sender<News>) -> Result<()> {
+    let (mut seen, mut total, mut last) = (0, usize::MAX, Instant::now());
     while seen < total {
         match line.ask(&Request::Watch { job, seen }) {
-            Ok(Reply::Progress { finished, running, machines }) => {
-                last = Instant::now();
+            Ok(Reply::Progress { finished, running, machines, total: known }) => {
+                (last, total) = (Instant::now(), known);
                 seen += finished.len();
                 news.send(News::Finished(finished))?;
                 news.send(News::Status { running, machines })?;
@@ -134,7 +140,9 @@ struct Desk<'a> {
     line: &'a Line,
     to: PathBuf,
     items: Items,
+    total: Option<Total>,
     names: HashSet<String>,
+    taken: usize,
     failed: usize,
     again: u32,
     /// Pieces and seconds of work of each machine.
@@ -152,7 +160,8 @@ impl Desk<'_> {
                 let name = if self.names.insert(file.name.clone()) {
                     file.name.clone()
                 } else {
-                    format!("piece-{}/{}", finished.index + 1, file.name)
+                    let number = finished.span.map_or(finished.index as u64 + 1, |span| span.from);
+                    format!("piece-{number}/{}", file.name)
                 };
                 blobs.push(&file.blob);
                 targets.push(inside(&self.to, &name)?);
@@ -178,15 +187,33 @@ impl Desk<'_> {
     }
 
     fn take(&mut self, finished: &Finished) -> Result<()> {
-        let item = self.items.get(finished.index);
+        let item = match finished.span {
+            Some(span) => span.to_string(),
+            None => self.items.get(finished.index).into(),
+        };
         let name = if item.is_empty() { "it".into() } else { format!("piece {item}") };
+        self.taken += 1;
         self.again += finished.tries.saturating_sub(1);
         match &finished.result {
             Ok(Outcome::Ended { code, output, errors, seconds, .. }) => {
                 let host = finished.host.clone().unwrap_or_default();
                 let share = self.hosts.entry(host.clone()).or_default();
                 *share = (share.0 + 1, share.1 + seconds);
-                self.print(output, &mut std::io::stdout().lock())?;
+                if *code == 0
+                    && let Some(total) = &mut self.total
+                {
+                    let text = match output {
+                        Printed::Text(text) => text.clone(),
+                        Printed::Stored(blob) => {
+                            let mut bytes = Vec::new();
+                            self.line.get(&[blob], |_, from| from(&mut bytes))?;
+                            String::from_utf8(bytes)?
+                        }
+                    };
+                    total.add(&text).map_err(|error| format!("{name}, on {host}: {error}"))?;
+                } else {
+                    self.print(output, &mut std::io::stdout().lock())?;
+                }
                 self.print(errors, &mut std::io::stderr().lock())?;
                 if *code != 0 {
                     self.failed += 1;
@@ -217,6 +244,7 @@ fn send(line: &Line, order: Order) -> Result<(u64, Items)> {
     let job = Job {
         command: order.command,
         items: order.items,
+        split: order.split,
         inputs,
         threads: order.threads,
         measured: order.measured,
@@ -236,7 +264,7 @@ fn send(line: &Line, order: Order) -> Result<(u64, Items)> {
 pub fn ask(line: &Line, order: Order) -> Result<Finished> {
     let (number, _) = send(line, order)?;
     let (sender, news) = channel();
-    follow(line, number, 1, &sender)?;
+    follow(line, number, &sender)?;
     line.ask(&Request::Cancel(number))?;
     drop(sender);
     let finished = news.into_iter().find_map(|news| match news {
@@ -249,13 +277,15 @@ pub fn ask(line: &Line, order: Order) -> Result<Finished> {
 /// Runs a job to its end. Returns whether every piece went well.
 pub fn run(line: Arc<Line>, order: Order) -> Result<bool> {
     let (start, to) = (Instant::now(), order.to.clone());
-    let total = order.items.len();
+    let (split, join) = (order.split, order.join);
+    // Of a range it is told how many numbers are done, because nobody knows the pieces.
+    let total = split.map_or(order.items.len() as u64, |split| split.count());
     let (number, items) = send(&line, order)?;
 
     let (sender, news) = channel();
     let follower = line.clone();
     thread::spawn(move || {
-        if let Err(error) = follow(&follower, number, total, &sender) {
+        if let Err(error) = follow(&follower, number, &sender) {
             // If nobody listens any more, there is nobody to tell.
             let _ = sender.send(News::Broken(error));
         }
@@ -265,21 +295,30 @@ pub fn run(line: Arc<Line>, order: Order) -> Result<bool> {
         line: &line,
         to,
         items,
+        total: join.map(Total::new),
         names: HashSet::new(),
+        taken: 0,
         failed: 0,
         again: 0,
         hosts: BTreeMap::new(),
     };
     let terminal = std::io::stderr().is_terminal();
     // What is printed comes in the order of the items, not in that of the machines.
-    let (mut early, mut shown, mut idle) = (BTreeMap::new(), 0, false);
+    let first = split.map_or(0, |split| split.from);
+    let (mut early, mut next, mut idle) = (BTreeMap::new(), first, false);
     for news in news {
         match news {
             News::Finished(finished) => {
-                early.extend(finished.into_iter().map(|finished| (finished.index, finished)));
+                early
+                    .extend(finished.into_iter().map(|finished| (finished.place().from, finished)));
                 loop {
-                    let ready = (shown..shown + BATCH).map_while(|index| early.remove(&index));
-                    let batch: Vec<Finished> = ready.collect();
+                    let mut batch: Vec<Finished> = Vec::new();
+                    while batch.len() < BATCH
+                        && let Some(finished) = early.remove(&next)
+                    {
+                        next = finished.place().to;
+                        batch.push(finished);
+                    }
                     if batch.is_empty() {
                         break;
                     }
@@ -288,7 +327,10 @@ pub fn run(line: Arc<Line>, order: Order) -> Result<bool> {
                         eprint!("\r\x1b[K");
                     }
                     batch.iter().try_for_each(|finished| desk.take(finished))?;
-                    shown += batch.len();
+                    if split.is_some() && desk.failed > 0 {
+                        line.ask(&Request::Cancel(number))?;
+                        return Err("a piece of the range failed, so there is no result".into());
+                    }
                 }
             }
             News::Status { machines: 0, .. } if !idle => {
@@ -297,8 +339,9 @@ pub fn run(line: Arc<Line>, order: Order) -> Result<bool> {
             }
             News::Status { running, machines } => {
                 idle &= machines == 0;
-                if terminal && shown < total {
-                    let done = shown + early.len();
+                if terminal {
+                    let early: u64 = early.values().map(|finished| finished.place().count()).sum();
+                    let done = next - first + early;
                     eprint!(
                         "\r\x1b[K{done} of {total} done, {running} running on {machines} machines"
                     );
@@ -308,13 +351,21 @@ pub fn run(line: Arc<Line>, order: Order) -> Result<bool> {
         }
     }
     line.ask(&Request::Cancel(number))?;
+    if let Some(total) = &desk.total {
+        print!("{total}");
+    }
     if total > 1 {
-        summary(&desk, total, start.elapsed().as_secs_f64());
+        summary(&desk, split, start.elapsed().as_secs_f64());
     }
     Ok(desk.failed == 0)
 }
 
-fn summary(desk: &Desk, total: usize, seconds: f64) {
+fn summary(desk: &Desk, split: Option<Span>, seconds: f64) {
+    let total = desk.taken;
+    if let Some(split) = split {
+        let count = split.count() as f64;
+        eprintln!("{count:.4e} numbers, {:.3e} a second", count / seconds);
+    }
     let work: f64 = desk.hosts.values().map(|(_, seconds)| seconds).sum();
     eprintln!("{total} pieces in {seconds:.1} s, for {work:.1} s of work");
     for (host, (pieces, seconds)) in &desk.hosts {

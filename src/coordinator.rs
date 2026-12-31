@@ -357,9 +357,10 @@ impl Coordinator {
             let patience = if some { GATHERING } else { PATIENCE };
             let left = patience.saturating_sub(start.elapsed());
             if ready || left.is_zero() {
-                let (finished, running) = board.watch(job, seen, Instant::now()).ok_or(NO_JOB)?;
+                let (finished, running, total) =
+                    board.watch(job, seen, Instant::now()).ok_or(NO_JOB)?;
                 let machines = board.machines().count();
-                return Ok(Reply::Progress { finished, running, machines });
+                return Ok(Reply::Progress { finished, running, machines, total });
             }
             board = self.news.wait_timeout(board, left).expect("the board is never left broken").0;
         }

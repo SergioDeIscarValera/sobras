@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use crate::id::{Hash, Key};
 use crate::need::Need;
 use crate::protocol::{Finished, Job, Machine, Outcome, Piece, PieceId, Printed, Program};
+use crate::span::{Slicer, Span};
 use crate::store::Named;
 
 /// After this long without a word, a machine is gone, and so is whoever
@@ -77,6 +78,11 @@ struct Work {
     job: Job,
     queue: VecDeque<usize>,
     pieces: Vec<Progress>,
+    /// If it is a range: what each piece does, how many were cut again and so
+    /// are nothing now, and what is left to cut.
+    spans: Vec<Span>,
+    void: usize,
+    slicer: Option<Slicer>,
     /// What whoever waits for the job has not seen yet.
     finished: VecDeque<Finished>,
     /// How many it has seen before those, and the files they made.
@@ -136,6 +142,59 @@ impl Work {
         threads.min(memory).min(most).max(1)
     }
 
+    /// The command of a piece, and what it is about.
+    fn words(&self, index: usize) -> (Vec<String>, String) {
+        let command = self.job.command.iter();
+        let Some(span) = self.spans.get(index) else {
+            let item = self.job.items.get(index);
+            return (command.map(|word| word.replace("{}", item)).collect(), item.into());
+        };
+        let (from, to) = (span.from.to_string(), (span.to - 1).to_string());
+        let fill = |word: &String| word.replace("{from}", &from).replace("{to}", &to);
+        (command.map(fill).collect(), span.to_string())
+    }
+
+    /// Whether there is something to give.
+    fn is_open(&self) -> bool {
+        !self.queue.is_empty() || self.rest() > 0
+    }
+
+    /// Numbers of the range that are in no piece yet.
+    fn rest(&self) -> u64 {
+        self.slicer.as_ref().map_or(0, |slicer| slicer.rest.count())
+    }
+
+    /// The pieces it will have, or one more than now if nobody knows.
+    fn total(&self) -> usize {
+        self.pieces.len() - self.void + usize::from(self.rest() > 0)
+    }
+
+    fn has_failed(&self, index: usize) -> bool {
+        self.pieces[index].tries > 0 || self.doubts.contains_key(&index)
+    }
+
+    /// Makes a piece of a range, which nobody has yet.
+    fn add(&mut self, span: Span, like: Progress) -> usize {
+        self.spans.push(span);
+        self.pieces.push(Progress { queued: false, ..like });
+        self.pieces.len() - 1
+    }
+
+    /// Takes a piece from the queue to give no more than `count` numbers of it.
+    /// The rest waits for another. Both are new, because a machine given up for
+    /// lost may still come back with the whole.
+    fn shorten(&mut self, position: usize, count: u64) -> Option<usize> {
+        let index = self.take(position)?;
+        let (first, Some(rest)) = self.spans[index].halves(count) else { return Some(index) };
+        let like = self.pieces[index].clone();
+        self.pieces[index].finished = true;
+        self.void += 1;
+        let first = self.add(first, like.clone());
+        let rest = self.add(rest, like);
+        self.enqueue(rest, true);
+        Some(first)
+    }
+
     fn ran_on(&mut self, index: usize, host: &str) {
         let place = self.hosts.iter().position(|known| known == host).unwrap_or_else(|| {
             self.hosts.push(host.into());
@@ -168,7 +227,8 @@ impl Work {
         let piece = &mut self.pieces[index];
         piece.finished = true;
         let host = piece.last_host.map(|place| self.hosts[place as usize].clone());
-        self.finished.push_back(Finished { index, host, tries: piece.tries, result });
+        let span = self.spans.get(index).copied();
+        self.finished.push_back(Finished { index, span, host, tries: piece.tries, result });
         self.failed_on.remove(&index);
     }
 
@@ -244,10 +304,14 @@ impl Board {
 
     pub fn submit(&mut self, job: Job, now: Instant) -> u64 {
         self.last_job += 1;
-        let count = job.items.len();
+        // A range has pieces once they are cut.
+        let count = if job.split.is_some() { 0 } else { job.items.len() };
         let work = Work {
             queue: (0..count).collect(),
             pieces: vec![Progress { queued: true, ..Default::default() }; count],
+            spans: Vec::new(),
+            void: 0,
+            slicer: job.split.map(Slicer::new),
             finished: VecDeque::new(),
             seen: 0,
             made: Vec::new(),
@@ -366,19 +430,22 @@ impl Board {
     fn ahead(&self, key: Key, trip: f64) -> usize {
         let Some(seat) = self.seats.get(&key) else { return 0 };
         let mut jobs = self.jobs.iter();
-        let open =
-            |(_, work): &(&u64, &Work)| !work.queue.is_empty() && fits(work, &key, &seat.machine);
+        let open = |(_, work): &(&u64, &Work)| work.is_open() && fits(work, &key, &seat.machine);
         let Some((&number, work)) = jobs.find(open) else { return 0 };
         // Until one has ended, nobody knows how long they take.
         let Some(&pace) = work.pace.get(&key) else { return 0 };
         let at_once = |key: &Key, seat: &Seat| work.at_once(number, key, seat) as f64;
         let threads = work.threads_in(number, &key, seat);
+        let next = self.cut(&key, number, work).flatten();
+        let next = next.and_then(|count| work.slicer.as_ref()?.seconds(&key, count));
+        let pace = next.unwrap_or(pace);
         let mine = at_once(&key, seat) / pace;
         let able = self.seats.iter().filter(|(other, seat)| fits(work, other, &seat.machine));
         let all: f64 = able
             .map(|(other, seat)| at_once(other, seat) / work.pace.get(other).unwrap_or(&pace))
             .sum();
-        let queue = work.queue.len() as f64;
+        // A range is cut as it is given: what is left always gives for all.
+        let queue = if work.rest() > 0 { f64::INFINITY } else { work.queue.len() as f64 };
         // Near the end, what waits here would be done sooner by another.
         if trip < pace * WORTH || queue / all < pace {
             return 0;
@@ -391,6 +458,18 @@ impl Board {
         let waiting = waiting.max(short);
         // By handfuls: one at a time, each would need its own message.
         if waiting * 2 > wanted { 0 } else { wanted - waiting }
+    }
+
+    /// The numbers to give to a machine of what is left of a range. Of an inner
+    /// None there is no limit, and an outer one is that it should have no more.
+    fn cut(&self, key: &Key, number: u64, work: &Work) -> Option<Option<u64>> {
+        let Some(slicer) = &work.slicer else { return Some(None) };
+        let able = self.seats.iter().filter(|(other, seat)| fits(work, other, &seat.machine));
+        let all = able.map(|(other, seat)| {
+            (*other, work.at_once(number, other, seat), seat.active(number) > 0)
+        });
+        let returned: u64 = work.queue.iter().map(|&index| work.spans[index].count()).sum();
+        slicer.count(key, slicer.rest.count() + returned, all).map(Some)
     }
 
     /// Whether those already in a job would end all that is left before this
@@ -416,10 +495,11 @@ impl Board {
         let seat = self.seats.get(&key)?;
         let free = seat.machine.threads.saturating_sub(seat.load());
         for (&number, work) in &self.jobs {
-            if work.queue.is_empty() || !fits(work, &key, &seat.machine) {
+            if !work.is_open() || !fits(work, &key, &seat.machine) {
                 continue;
             }
-            if self.late(&key, number, work) {
+            let Some(count) = self.cut(&key, number, work) else { continue };
+            if work.slicer.is_none() && self.late(&key, number, work) {
                 continue;
             }
             let threads = work.threads_in(number, &key, seat);
@@ -440,17 +520,30 @@ impl Board {
                     !failed.contains(&key) || others().all(|other| failed.contains(other))
                 })
             };
-            let Some(position) = work.queue.iter().position(suits) else { continue };
+            let position = work.queue.iter().position(suits);
+            if position.is_none() && (work.rest() == 0 || count.is_none()) {
+                continue;
+            }
             let host = seat.machine.host.clone();
             let work = self.jobs.get_mut(&number)?;
-            let index = work.take(position)?;
+            let index = match (position, count) {
+                // One that failed stays as it is, or nobody would see it fail again.
+                (Some(position), Some(count)) if !work.has_failed(work.queue[position]) => {
+                    work.shorten(position, count)?
+                }
+                (Some(position), _) => work.take(position)?,
+                (None, count) => {
+                    let span = work.slicer.as_mut()?.take(count?);
+                    work.add(span, Progress::default())
+                }
+            };
             let id = PieceId { job: number, index };
             work.ran_on(index, &host);
-            let item = work.job.items.get(index);
+            let (command, item) = work.words(index);
             let piece = Piece {
                 id,
-                command: work.job.command.iter().map(|word| word.replace("{}", item)).collect(),
-                item: work.job.warm.then(|| item.into()),
+                command,
+                item: work.job.warm.then_some(item),
                 program: work.job.program.clone(),
                 inputs: !work.job.inputs.is_empty(),
                 pairs: work.job.pairs && work.job.threads.is_none(),
@@ -530,6 +623,11 @@ impl Board {
                         (*most, *well) = (*most + 1, 0);
                     }
                 }
+                if code == 0
+                    && let (Some(slicer), Some(span)) = (&mut work.slicer, work.spans.get(id.index))
+                {
+                    slicer.note(key, span.count(), seconds);
+                }
                 let seconds = seconds.max(1e-4);
                 let pace = work.pace.entry(key).or_insert(seconds);
                 *pace += (seconds - *pace) / 8.0;
@@ -563,7 +661,7 @@ impl Board {
         for work in self.jobs.values_mut() {
             let nobody = !self.seats.is_empty()
                 && !self.seats.iter().any(|(key, seat)| fits(work, key, &seat.machine));
-            if nobody && !work.queue.is_empty() {
+            if nobody && work.is_open() {
                 let mut reasons: Vec<String> = self
                     .seats
                     .iter()
@@ -575,6 +673,12 @@ impl Board {
                     .collect();
                 reasons.sort();
                 let reason = format!("no machine can do it ({})", reasons.join("; "));
+                if let Some(slicer) = work.slicer.as_mut().filter(|slicer| slicer.rest.count() > 0)
+                {
+                    let rest = slicer.take(u64::MAX);
+                    let index = work.add(rest, Progress::default());
+                    work.enqueue(index, false);
+                }
                 while let Some(index) = work.take(0) {
                     work.finish(index, Err(reason.clone()));
                 }
@@ -613,11 +717,17 @@ impl Board {
         work.watched = now;
         let known = work.seen + work.finished.len();
         let new = known.saturating_sub(seen);
-        Some((new > 0, new >= BATCH || known == work.pieces.len()))
+        Some((new > 0, new >= BATCH || known == work.total()))
     }
 
-    /// What finished in a job after the first `seen`, and how many run now.
-    pub fn watch(&mut self, job: u64, seen: usize, now: Instant) -> Option<(Vec<Finished>, usize)> {
+    /// What finished in a job after the first `seen`, how many run now, and how
+    /// many there will be.
+    pub fn watch(
+        &mut self,
+        job: u64,
+        seen: usize,
+        now: Instant,
+    ) -> Option<(Vec<Finished>, usize, usize)> {
         let work = self.jobs.get_mut(&job)?;
         work.watched = now;
         while work.seen < seen
@@ -626,9 +736,10 @@ impl Board {
             work.seen += 1;
             work.made.extend(made(&old));
         }
+        let total = work.total();
         let news = work.finished.iter().take(BATCH).cloned().collect();
         let mine = |seat: &Seat| seat.holding.keys().filter(|id| id.job == job).count();
-        Some((news, self.seats.values().map(mine).sum()))
+        Some((news, self.seats.values().map(mine).sum(), total))
     }
 
     pub fn machines(&self) -> impl Iterator<Item = (Key, &Machine, usize)> {
@@ -698,6 +809,7 @@ mod tests {
         Job {
             command: vec!["work".into(), "--on={}".into()],
             items: (1..=items).map(|item| item.to_string()).collect(),
+            split: None,
             inputs: Vec::new(),
             threads,
             measured: false,
@@ -914,6 +1026,118 @@ mod tests {
             load(&mut board, A);
         }
         assert!(board.jobs[&number].most[&A].0 >= 8);
+    }
+
+    /// A board with a range to share out, whose pieces take one thread.
+    fn range(count: u64) -> (Board, Instant, u64) {
+        let (mut board, now) = pair();
+        let command = ["work", "{from}", "{to}"].map(Into::into).to_vec();
+        let split = Some(Span { from: 0, to: count });
+        let number = board.submit(Job { command, split, ..job(0, Some(1)) }, now);
+        (board, now, number)
+    }
+
+    fn took(seconds: f64) -> Outcome {
+        let Outcome::Ended { code, output, errors, files, need, .. } = ended(0) else { panic!() };
+        Outcome::Ended { code, output, errors, files, seconds, need }
+    }
+
+    /// The numbers that a piece was told to do.
+    fn numbers(piece: &Piece) -> Span {
+        let [from, to] = [1, 2].map(|at| piece.command[at].parse::<u64>().unwrap());
+        Span { from, to: to + 1 }
+    }
+
+    #[test]
+    fn a_range_is_done_whole_and_once_even_if_a_machine_dies() {
+        let count = 1_000_000;
+        let (mut board, now, number) = range(count);
+        // B is a hundred times slower, and goes away with its pieces in the middle.
+        let speeds = [(A, 1e4), (B, 1e2)];
+        let mut late = Vec::new();
+        for turn in 0.. {
+            assert!(turn < 1000);
+            let mut given = 0;
+            for (key, speed) in speeds {
+                let pieces = if key == B && turn == 6 { Vec::new() } else { load(&mut board, key) };
+                given += pieces.len();
+                if key == B && turn == 5 {
+                    board.leave(B);
+                    late = pieces;
+                    continue;
+                }
+                for piece in pieces {
+                    let seconds = numbers(&piece).count() as f64 / speed;
+                    assert!(seconds < 40.0, "{seconds}");
+                    board.done(key, piece.id, took(seconds));
+                }
+            }
+            if turn == 8 {
+                // It comes back with what others have done since then, in other pieces.
+                late.drain(..).for_each(|piece| board.done(B, piece.id, took(1.0)));
+            }
+            if given == 0 {
+                break;
+            }
+        }
+        let mut finished = results(&mut board, number, now);
+        assert_eq!(board.watch(number, 0, now).unwrap().2, finished.len());
+        finished.sort_by_key(|one| one.place().from);
+        let end = finished.iter().fold(0, |next, one| {
+            assert_eq!(one.place().from, next);
+            one.place().to
+        });
+        assert_eq!(end, count);
+    }
+
+    #[test]
+    fn what_a_fast_machine_leaves_is_cut_for_a_slow_one() {
+        let (mut board, ..) = range(1 << 40);
+        for turn in 0..8 {
+            for (key, speed) in [(A, 1e6), (B, 1e3)] {
+                for piece in load(&mut board, key) {
+                    let count = numbers(&piece).count();
+                    assert!(turn < 7 || key == B || count > 1_000_000);
+                    board.done(key, piece.id, took(count as f64 / speed));
+                }
+            }
+        }
+        let lost = load(&mut board, A);
+        board.leave(A);
+        let first = numbers(&load(&mut board, B)[0]);
+        assert_eq!(first.from, numbers(&lost[0]).from);
+        assert!(first.count() < 10_000, "{first}");
+    }
+
+    #[test]
+    fn the_last_piece_that_came_back_is_not_crumbled() {
+        let (mut board, now, number) = range(1000);
+        let held = load(&mut board, A);
+        held[1..].iter().for_each(|piece| board.done(A, piece.id, took(0.001)));
+        let work = board.jobs.get_mut(&number).unwrap();
+        work.slicer.as_mut().unwrap().rest.from = 1000;
+        work.spans[held[0].id.index] = Span { from: 0, to: 993 };
+        board.leave(B);
+        board.hear(A, &[], now);
+        let mut pieces = 0;
+        while let Some(piece) = next(&mut board, A) {
+            board.done(A, piece.id, took(numbers(&piece).count() as f64 / 1000.0));
+            pieces += 1;
+        }
+        assert!(pieces < 60, "{pieces}");
+    }
+
+    #[test]
+    fn a_range_that_nobody_can_do_ends() {
+        let (mut board, now, number) = range(100);
+        for key in [A, B] {
+            for piece in load(&mut board, key) {
+                board.done(key, piece.id, Outcome::Unable("no".into()));
+            }
+        }
+        let finished = results(&mut board, number, now);
+        assert_eq!(finished.iter().map(|one| one.place().count()).sum::<u64>(), 100);
+        assert!(finished.iter().all(|one| one.result.is_err()));
     }
 
     #[test]

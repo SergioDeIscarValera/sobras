@@ -265,12 +265,13 @@ impl Coordinator {
                 self.news.notify_all();
                 Reply::Ok
             }
-            Request::Next { holding, paused, paired, trip } => {
-                self.board().pair(peer, paired);
+            Request::Next { holding, paused, paired, room, trip } => {
+                self.board().tune(peer, paired, room);
                 self.next(peer, &holding, paused, trip)
             }
-            Request::Report { exited, done } => {
+            Request::Report { exited, needs, done } => {
                 let mut board = self.board();
+                needs.into_iter().for_each(|(id, need)| board.need(peer, id.job, need));
                 exited.into_iter().for_each(|id| board.exited(peer, id));
                 done.into_iter().for_each(|(id, outcome)| board.done(peer, id, outcome));
                 drop(board);

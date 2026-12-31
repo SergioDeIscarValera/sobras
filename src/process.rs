@@ -4,6 +4,8 @@ use std::io;
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
+use crate::need::Spent;
+
 pub struct Running {
     child: Child,
     group: Group,
@@ -37,26 +39,48 @@ impl Running {
         self.group.clone()
     }
 
-    pub fn number(&self) -> u32 {
-        self.child.id()
-    }
-
     /// Its two ends, if it was started with pipes. They can be taken once.
     pub fn pipes(&mut self) -> (ChildStdin, ChildStdout) {
         let pipes = self.child.stdin.take().zip(self.child.stdout.take());
         pipes.expect("it was started with pipes")
     }
 
-    /// Waits for the command, ends what it left behind and returns its code.
-    pub fn wait(mut self) -> io::Result<i32> {
-        let status = self.child.wait()?;
+    /// Waits for the command, ends what it left behind and returns its code and
+    /// what it used.
+    #[cfg(unix)]
+    pub fn wait(self) -> io::Result<(i32, Spent)> {
+        let (mut status, number) = (0, self.child.id() as i32);
+        // SAFETY: a structure of numbers, where zeros are good.
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        // SAFETY: both live while the call writes in them, and nobody else waits
+        // for this child.
+        while unsafe { libc::wait4(number, &mut status, 0, &mut usage) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
         self.group.end();
-        let code = status.code();
+        let status: std::process::ExitStatus =
+            std::os::unix::process::ExitStatusExt::from_raw(status);
         // As a shell says it: 137 is a program that was killed.
-        #[cfg(unix)]
-        let code =
-            code.or_else(|| Some(128 + std::os::unix::process::ExitStatusExt::signal(&status)?));
-        Ok(code.unwrap_or(1))
+        let killed = || Some(128 + std::os::unix::process::ExitStatusExt::signal(&status)?);
+        let code = status.code().or_else(killed).unwrap_or(1);
+        let seconds = |time: libc::timeval| time.tv_sec as f64 + time.tv_usec as f64 / 1e6;
+        // Linux counts it in KiB.
+        let unit = if cfg!(target_os = "linux") { 1024 } else { 1 };
+        let cpu = seconds(usage.ru_utime) + seconds(usage.ru_stime);
+        Ok((code, Spent { cpu, memory: usage.ru_maxrss as u64 * unit, card: false }))
+    }
+
+    /// Waits for the command, ends what it left behind and returns its code and
+    /// what it used.
+    #[cfg(windows)]
+    pub fn wait(mut self) -> io::Result<(i32, Spent)> {
+        let status = self.child.wait()?;
+        let spent = self.group.spent();
+        self.group.end();
+        Ok((status.code().unwrap_or(1), spent))
     }
 }
 
@@ -76,13 +100,32 @@ impl Group {
                 libc::setpriority(libc::PRIO_PROCESS, 0, 19);
                 // If Sobras is killed, the command does not stay behind.
                 #[cfg(target_os = "linux")]
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                {
+                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                    // Without memory, the system ends this before what the user has open.
+                    let file = libc::open(c"/proc/self/oom_score_adj".as_ptr(), libc::O_WRONLY);
+                    libc::write(file, c"500".as_ptr().cast(), 3);
+                    libc::close(file);
+                }
                 Ok(())
             });
         }
         let child = command.spawn()?;
         let group = Self(child.id() as i32);
         Ok((child, group))
+    }
+
+    /// What its processes have used until now.
+    pub fn spent(&self) -> Spent {
+        Self::spent_by(std::slice::from_ref(self))[0]
+    }
+
+    /// The same of several, in one look.
+    pub fn spent_by(groups: &[Self]) -> Vec<Spent> {
+        #[cfg(target_os = "linux")]
+        return crate::need::spent(&groups.iter().map(|group| group.0).collect::<Vec<_>>());
+        #[cfg(not(target_os = "linux"))]
+        vec![Spent::default(); groups.len()]
     }
 
     pub fn end(&self) {
@@ -146,6 +189,110 @@ impl Group {
         Ok((child, Self(std::sync::Arc::new(job))))
     }
 
+    /// What its processes have used until now, with those that already ended.
+    pub fn spent(&self) -> Spent {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+            QueryInformationJobObject,
+        };
+        let job = self.0.as_raw_handle();
+        let mut times = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        // SAFETY: the job is alive, and each size is the one of what is written.
+        // If a call fails, its zeros stay.
+        unsafe {
+            QueryInformationJobObject(
+                job,
+                JobObjectBasicAccountingInformation,
+                (&raw mut times).cast(),
+                size_of_val(&times) as u32,
+                std::ptr::null_mut(),
+            );
+            QueryInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&raw mut limits).cast(),
+                size_of_val(&limits) as u32,
+                std::ptr::null_mut(),
+            );
+        }
+        Spent {
+            // In tenths of a microsecond.
+            cpu: (times.TotalUserTime + times.TotalKernelTime) as f64 / 1e7,
+            memory: limits.PeakJobMemoryUsed as u64,
+            card: self.uses_card(),
+        }
+    }
+
+    /// The same of several.
+    pub fn spent_by(groups: &[Self]) -> Vec<Spent> {
+        groups.iter().map(Self::spent).collect()
+    }
+
+    /// Whether any of its processes loaded what programs use to reach a card.
+    fn uses_card(&self) -> bool {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::JobObjects::{
+            JobObjectBasicProcessIdList, QueryInformationJobObject,
+        };
+        use windows_sys::Win32::System::ProcessStatus::{
+            K32EnumProcessModules, K32GetModuleBaseNameW,
+        };
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+        };
+        const CARDS: [&str; 6] =
+            ["nvcuda", "nvoptix", "vulkan-1", "opencl", "amdhip64", "nvoglv64"];
+        // Two counts, that take the room of one number, and the numbers after them.
+        let mut list = [0usize; 65];
+        // SAFETY: the job is alive, and the list lives while the call writes in it.
+        let known = unsafe {
+            QueryInformationJobObject(
+                self.0.as_raw_handle(),
+                JobObjectBasicProcessIdList,
+                (&raw mut list).cast(),
+                size_of_val(&list) as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        let count = if known == 0 { 0 } else { (list[0] >> 32).min(64) };
+        list[1..=count].iter().any(|&process| {
+            // SAFETY: it returns a handle that nobody else has, or none.
+            let process = unsafe {
+                let access = PROCESS_QUERY_INFORMATION | PROCESS_VM_READ;
+                let process = OpenProcess(access, 0, process as u32);
+                if process.is_null() {
+                    return false;
+                }
+                OwnedHandle::from_raw_handle(process)
+            };
+            let mut modules = [std::ptr::null_mut(); 1024];
+            let mut bytes = 0;
+            // SAFETY: the process is alive as a handle, and the list fits its size.
+            let known = unsafe {
+                let size = size_of_val(&modules) as u32;
+                K32EnumProcessModules(
+                    process.as_raw_handle(),
+                    modules.as_mut_ptr(),
+                    size,
+                    &mut bytes,
+                )
+            };
+            let count = if known == 0 { 0 } else { bytes as usize / size_of::<usize>() };
+            modules.iter().take(count).any(|&module| {
+                let mut name = [0u16; 64];
+                // SAFETY: the name lives while the call writes in it, and says its size.
+                let length = unsafe {
+                    K32GetModuleBaseNameW(process.as_raw_handle(), module, name.as_mut_ptr(), 64)
+                };
+                let name = String::from_utf16_lossy(&name[..length as usize]).to_lowercase();
+                CARDS.iter().any(|card| name.starts_with(card))
+            })
+        })
+    }
+
     pub fn end(&self) {
         use std::os::windows::io::AsRawHandle;
         // SAFETY: the job is alive, and only holds what this program started.
@@ -203,7 +350,7 @@ mod tests {
     #[test]
     fn returns_what_the_command_said_and_its_code() {
         let folder = Folder::new();
-        let code = run(&folder, &shell("echo hello&& exit 3")).unwrap().wait().unwrap();
+        let code = run(&folder, &shell("echo hello&& exit 3")).unwrap().wait().unwrap().0;
         assert_eq!(code, 3);
         assert_eq!(std::fs::read_to_string(folder.0.join("out")).unwrap().trim(), "hello");
     }
@@ -239,7 +386,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(300));
             group.end();
         });
-        assert_ne!(running.wait().unwrap(), 0);
+        assert_ne!(running.wait().unwrap().0, 0);
         assert!(start.elapsed() < Duration::from_secs(10));
         assert!(!folder.0.join("late").exists());
     }

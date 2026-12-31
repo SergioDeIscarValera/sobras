@@ -26,6 +26,12 @@ milestone waits for it.
   the rest back.
 - **A file travels once.** Files are addressed by hash, and a machine never
   fetches one twice. The large ones also go between machines.
+- **Nobody says what a piece takes.** The first one in each machine is measured, and
+  then as many run at once as fit. Pieces of one thread, given without a word: 160 of
+  them on two Linux machines went from 128 to 14 s, and 60 on a Windows one from 126
+  to 25. Saying the threads by hand takes 13 and 23. Pieces that grew without warning
+  up to 2.5 GB, sixteen at once with a limit of 7 GB, all ended well, and the system
+  had to end none. The memory of a graphics card is not watched yet.
 - **Any machine can vanish.** A laptop lid closes, its pieces go to another.
 - **Every machine has its own key.** This software runs code remotely, so
   nothing joins without approval and all traffic is encrypted.

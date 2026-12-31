@@ -109,7 +109,7 @@ fn look_here(blender: &Path, order: Order) -> Result<Scene> {
     let [output, errors] = files.map(Stdio::from);
     let threads = std::thread::available_parallelism()?.get();
     let code =
-        process::start(&command, &folder, threads, [Stdio::null(), output, errors])?.wait()?;
+        process::start(&command, &folder, threads, [Stdio::null(), output, errors])?.wait()?.0;
     let text =
         |path| Ok::<_, std::io::Error>(String::from_utf8_lossy(&fs::read(path)?).into_owned());
     read_scene(code, &text(&printed[0])?, &text(&printed[1])?)
@@ -186,6 +186,7 @@ pub fn run(line: Arc<Line>, shot: Shot) -> Result<bool> {
         script: Some(("sobras-render.py", SCRIPT)),
         to: shot.to.clone(),
         threads: None,
+        measured: false,
         os: None,
         program: Some(Program { name: BLENDER.into(), version: version.clone() }),
         warm: false,
@@ -250,6 +251,7 @@ mod tests {
             run: 1,
             programs: BTreeMap::from([(BLENDER.into(), versions)]),
             port: 0,
+            memory: 0,
         };
         Listed { key: Id([1; 32]), role: None, machine: Some(machine), working: Some(0) }
     }

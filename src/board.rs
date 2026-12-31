@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::id::{Hash, Key};
+use crate::need::Need;
 use crate::protocol::{Finished, Job, Machine, Outcome, Piece, PieceId, Printed, Program};
 use crate::store::Named;
 
@@ -22,6 +23,8 @@ const TRIPS: f64 = 3.0;
 const WORTH: f64 = 0.005;
 /// Pieces that a machine may have waiting.
 const MOST_WAITING: f64 = 1000.0;
+/// After a failure for being too many, this many turns go well before one more is tried.
+const MOST_CARE: usize = 4;
 /// As many results as fit well in one message.
 const BATCH: usize = 1000;
 
@@ -34,6 +37,8 @@ struct Seat {
     given: u64,
     /// The job of which it does two pieces at once.
     paired: Option<u64>,
+    /// Memory that it has for pieces.
+    room: u64,
     /// Pieces it has just ended, and may still name until it knows we know.
     ended: HashSet<PieceId>,
 }
@@ -49,6 +54,11 @@ impl Seat {
     /// The threads that its pieces need. More than it has, if some wait.
     fn load(&self) -> usize {
         self.holding.values().map(|held| held.threads).sum()
+    }
+
+    /// The pieces of these that have not ended, waiting or not.
+    fn active(&self, job: u64) -> usize {
+        self.holding.iter().filter(|(id, held)| id.job == job && held.threads > 0).count()
     }
 }
 
@@ -75,6 +85,15 @@ struct Work {
     hosts: Vec<String>,
     /// Seconds that a piece takes in each machine, lately.
     pace: HashMap<Key, f64>,
+    /// What its pieces were seen to use in each machine, and the most memory in any.
+    needs: HashMap<Key, Need>,
+    memory: u64,
+    /// The most pieces at once for the machines where more went wrong, and how
+    /// many went well since then.
+    most: HashMap<Key, (usize, usize)>,
+    /// Pieces that failed with others at their side, and what `most` was there.
+    /// If they fail again it was not for the company.
+    doubts: HashMap<usize, (Key, Option<usize>)>,
     /// The machines where each piece failed.
     failed_on: HashMap<usize, HashSet<Key>>,
     /// Machines that cannot do this job, and why.
@@ -97,15 +116,24 @@ fn made(finished: &Finished) -> impl Iterator<Item = Hash> {
 
 impl Work {
     /// The threads that a piece takes in a machine.
-    fn threads_in(&self, number: u64, seat: &Seat) -> usize {
+    fn threads_in(&self, number: u64, key: &Key, seat: &Seat) -> usize {
         let all = seat.machine.threads;
-        let whole = if seat.paired == Some(number) { all / 2 } else { all };
-        self.job.threads.unwrap_or(whole).clamp(1, all)
+        if let Some(threads) = self.job.threads {
+            return threads.clamp(1, all);
+        }
+        if seat.paired == Some(number) {
+            return (all / 2).max(1);
+        }
+        let need = self.needs.get(key).filter(|_| self.job.measured);
+        need.map_or(all, |need| need.threads(all))
     }
 
-    /// The pieces that a machine does at once.
-    fn at_once(&self, number: u64, seat: &Seat) -> f64 {
-        (seat.machine.threads / self.threads_in(number, seat)) as f64
+    /// The pieces that a machine can do at once.
+    fn at_once(&self, number: u64, key: &Key, seat: &Seat) -> usize {
+        let threads = seat.machine.threads / self.threads_in(number, key, seat);
+        let memory = seat.room.checked_div(self.memory).unwrap_or(u64::MAX) as usize;
+        let most = self.most.get(key).map_or(usize::MAX, |(most, _)| *most);
+        threads.min(memory).min(most).max(1)
     }
 
     fn ran_on(&mut self, index: usize, host: &str) {
@@ -179,6 +207,7 @@ impl Board {
             holding: HashMap::new(),
             given: 0,
             paired: None,
+            room: u64::MAX,
             ended: HashSet::new(),
         });
     }
@@ -224,6 +253,10 @@ impl Board {
             made: Vec::new(),
             hosts: Vec::new(),
             pace: HashMap::new(),
+            needs: HashMap::new(),
+            memory: 0,
+            most: HashMap::new(),
+            doubts: HashMap::new(),
             failed_on: HashMap::new(),
             unable: HashMap::new(),
             watched: now,
@@ -263,9 +296,10 @@ impl Board {
         true
     }
 
-    /// Notes the job of which a machine does two pieces at once.
-    pub fn pair(&mut self, key: Key, paired: Option<u64>) {
+    /// Notes the job of which a machine does two pieces at once, and the memory it has.
+    pub fn tune(&mut self, key: Key, paired: Option<u64>, room: u64) {
         let Some(seat) = self.seats.get_mut(&key) else { return };
+        seat.room = room;
         if seat.paired == paired {
             return;
         }
@@ -273,12 +307,33 @@ impl Board {
         // Each piece takes about twice as long, until its own time says better.
         for (number, slower) in [(before, 0.5), (paired, 2.0)] {
             let Some(number) = number else { continue };
-            let Some(work) = self.jobs.get_mut(&number) else { continue };
-            work.pace.entry(key).and_modify(|pace| *pace *= slower);
-            let threads = work.threads_in(number, seat);
-            let held = seat.holding.iter_mut().filter(|(id, _)| id.job == number);
-            held.filter(|(_, held)| held.threads > 0).for_each(|(_, held)| held.threads = threads);
+            if let Some(work) = self.jobs.get_mut(&number) {
+                work.pace.entry(key).and_modify(|pace| *pace *= slower);
+            }
+            self.resize(key, number);
         }
+    }
+
+    /// Notes what the pieces of a job were seen to use in a machine.
+    pub fn need(&mut self, key: Key, number: u64, need: Need) {
+        let Some(work) = self.jobs.get_mut(&number) else { return };
+        work.memory = work.memory.max(need.memory);
+        let before = work.needs.get(&key).copied();
+        let known = before.unwrap_or_default().with(need);
+        if before != Some(known) {
+            work.needs.insert(key, known);
+            self.resize(key, number);
+        }
+    }
+
+    /// Counts again the threads of what a machine has in hand.
+    fn resize(&mut self, key: Key, number: u64) {
+        let (Some(seat), Some(work)) = (self.seats.get_mut(&key), self.jobs.get(&number)) else {
+            return;
+        };
+        let threads = work.threads_in(number, &key, seat);
+        let held = seat.holding.iter_mut().filter(|(id, _)| id.job == number);
+        held.filter(|(_, held)| held.threads > 0).for_each(|(_, held)| held.threads = threads);
     }
 
     /// Which of the pieces a machine holds are no longer wanted from it.
@@ -316,11 +371,12 @@ impl Board {
         let Some((&number, work)) = jobs.find(open) else { return 0 };
         // Until one has ended, nobody knows how long they take.
         let Some(&pace) = work.pace.get(&key) else { return 0 };
-        let threads = work.threads_in(number, seat);
-        let mine = work.at_once(number, seat) / pace;
+        let at_once = |key: &Key, seat: &Seat| work.at_once(number, key, seat) as f64;
+        let threads = work.threads_in(number, &key, seat);
+        let mine = at_once(&key, seat) / pace;
         let able = self.seats.iter().filter(|(other, seat)| fits(work, other, &seat.machine));
         let all: f64 = able
-            .map(|(other, seat)| work.at_once(number, seat) / work.pace.get(other).unwrap_or(&pace))
+            .map(|(other, seat)| at_once(other, seat) / work.pace.get(other).unwrap_or(&pace))
             .sum();
         let queue = work.queue.len() as f64;
         // Near the end, what waits here would be done sooner by another.
@@ -330,6 +386,9 @@ impl Board {
         let wanted =
             (TRIPS * trip * mine).ceil().min(queue * mine / all).min(MOST_WAITING) as usize;
         let waiting = seat.load().saturating_sub(seat.machine.threads).div_ceil(threads);
+        // Or for memory, with threads to spare.
+        let short = seat.active(number).saturating_sub(work.at_once(number, &key, seat));
+        let waiting = waiting.max(short);
         // By handfuls: one at a time, each would need its own message.
         if waiting * 2 > wanted { 0 } else { wanted - waiting }
     }
@@ -343,7 +402,7 @@ impl Board {
             if let Some(pace) = work.pace.get(other)
                 && seat.holding.keys().any(|id| id.job == number)
             {
-                let at_once = work.at_once(number, seat);
+                let at_once = work.at_once(number, other, seat) as f64;
                 hands += at_once;
                 speed += at_once / pace;
             }
@@ -363,8 +422,9 @@ impl Board {
             if self.late(&key, number, work) {
                 continue;
             }
-            let threads = work.threads_in(number, seat);
-            if threads > free && !early {
+            let threads = work.threads_in(number, &key, seat);
+            let full = || seat.active(number) >= work.at_once(number, &key, seat);
+            if !early && (threads > free || full()) {
                 // Later jobs wait too, or small ones would keep this one out for ever.
                 return None;
             }
@@ -395,6 +455,8 @@ impl Board {
                 inputs: !work.job.inputs.is_empty(),
                 pairs: work.job.pairs && work.job.threads.is_none(),
                 threads,
+                measured: work.job.measured && !work.needs.contains_key(&key),
+                memory: work.memory,
             };
             let seat = self.seats.get_mut(&key)?;
             seat.holding.insert(id, Held { order: seat.given, threads });
@@ -418,14 +480,56 @@ impl Board {
             return;
         }
         let elsewhere = self.seats.values().any(|seat| seat.holding.contains_key(&id));
+        let beside = self.seats.get(&key).map_or(0, |seat| seat.active(id.job));
         match outcome {
+            Outcome::Squeezed { memory, alone } => {
+                work.memory = work.memory.max(memory);
+                if alone {
+                    let reason = "it runs out of memory with what it has open";
+                    work.unable.insert(key, format!("{reason}: a piece took {}", gib(memory)));
+                }
+                // With others at its side, knowing how much it takes is enough.
+                if !elsewhere {
+                    work.enqueue(id.index, true);
+                }
+            }
             Outcome::Unable(reason) => {
                 work.unable.insert(key, reason);
                 if !elsewhere {
                     work.enqueue(id.index, true);
                 }
             }
-            Outcome::Ended { code, seconds, .. } => {
+            Outcome::Ended { code, seconds, need, .. } => {
+                let crowded = work.job.measured && beside > 0;
+                if code != 0 && crowded && !work.doubts.contains_key(&id.index) {
+                    // Maybe they did not fit together: it gets another chance for free.
+                    let most = work.most.get(&key).map(|(most, _)| *most);
+                    work.doubts.insert(id.index, (key, most));
+                    // If there are more than that, they are from before it was known.
+                    if most.is_none_or(|most| beside < most) {
+                        work.most.insert(key, (beside.div_ceil(2), 0));
+                    }
+                    if !elsewhere {
+                        work.enqueue(id.index, true);
+                    }
+                    return;
+                }
+                if let Some((there, most)) = work.doubts.remove(&id.index)
+                    && code != 0
+                {
+                    match most {
+                        Some(most) => work.most.insert(there, (most, 0)),
+                        None => work.most.remove(&there),
+                    };
+                }
+                if code == 0
+                    && let Some((most, well)) = work.most.get_mut(&key)
+                {
+                    *well += 1;
+                    if *well > *most * MOST_CARE {
+                        (*most, *well) = (*most + 1, 0);
+                    }
+                }
                 let seconds = seconds.max(1e-4);
                 let pace = work.pace.entry(key).or_insert(seconds);
                 *pace += (seconds - *pace) / 8.0;
@@ -446,6 +550,9 @@ impl Board {
                         work.enqueue(id.index, false);
                     }
                 }
+                if let Some(need) = need {
+                    self.need(key, id.job, need);
+                }
             }
         }
         self.give_up_impossible();
@@ -462,7 +569,7 @@ impl Board {
                     .iter()
                     .map(|(key, seat)| {
                         let reason = work.unable.get(key).cloned();
-                        let reason = reason.unwrap_or_else(|| lack(&work.job, &seat.machine));
+                        let reason = reason.unwrap_or_else(|| lack(work, &seat.machine));
                         format!("{}: {reason}", seat.machine.host)
                     })
                     .collect();
@@ -544,6 +651,7 @@ fn fits(work: &Work, key: &Key, machine: &Machine) -> bool {
     let program = work.job.program.as_ref();
     work.job.os.as_ref().is_none_or(|os| *os == machine.os)
         && program.is_none_or(|program| has(machine, program))
+        && (work.memory <= machine.memory || work.pace.contains_key(key))
         && !work.unable.contains_key(key)
 }
 
@@ -551,9 +659,13 @@ fn has(machine: &Machine, program: &Program) -> bool {
     machine.programs.get(&program.name).is_some_and(|versions| versions.contains(&program.version))
 }
 
+fn gib(bytes: u64) -> String {
+    format!("{:.1} GiB of memory", bytes as f64 / (1u64 << 30) as f64)
+}
+
 /// What a machine lacks to do a job.
-fn lack(job: &Job, machine: &Machine) -> String {
-    match &job.program {
+fn lack(work: &Work, machine: &Machine) -> String {
+    match &work.job.program {
         Some(program) if !has(machine, program) => match machine.programs.get(&program.name) {
             Some(versions) if !versions.is_empty() => {
                 let versions: Vec<_> = versions.iter().map(String::as_str).collect();
@@ -561,7 +673,10 @@ fn lack(job: &Job, machine: &Machine) -> String {
             }
             _ => format!("it has no {}", program.name),
         },
-        _ => format!("it runs {}", machine.os),
+        _ if work.job.os.as_ref().is_some_and(|os| *os != machine.os) => {
+            format!("it runs {}", machine.os)
+        }
+        _ => format!("it takes {}, and it can lend {}", gib(work.memory), gib(machine.memory)),
     }
 }
 
@@ -576,7 +691,7 @@ mod tests {
 
     fn machine(host: &str, os: &str) -> Machine {
         let (host, os, programs) = (host.into(), os.into(), BTreeMap::new());
-        Machine { host, os, threads: 8, run: 1, programs, port: 0 }
+        Machine { host, os, threads: 8, run: 1, programs, port: 0, memory: 16 << 30 }
     }
 
     fn job(items: usize, threads: Option<usize>) -> Job {
@@ -585,6 +700,7 @@ mod tests {
             items: (1..=items).map(|item| item.to_string()).collect(),
             inputs: Vec::new(),
             threads,
+            measured: false,
             os: None,
             program: None,
             warm: false,
@@ -595,7 +711,14 @@ mod tests {
 
     fn ended(code: i32) -> Outcome {
         let nothing = || Printed::Text(String::new());
-        Outcome::Ended { code, output: nothing(), errors: nothing(), files: vec![], seconds: 1.0 }
+        Outcome::Ended {
+            code,
+            output: nothing(),
+            errors: nothing(),
+            files: vec![],
+            seconds: 1.0,
+            need: None,
+        }
     }
 
     /// A board with two machines, `a` and `b`.
@@ -638,17 +761,159 @@ mod tests {
         let number = board.submit(job(6, None), now);
         assert_eq!(next(&mut board, A).unwrap().threads, 8);
         assert!(next(&mut board, A).is_none());
-        board.pair(A, Some(number));
+        board.tune(A, Some(number), u64::MAX);
         assert_eq!(next(&mut board, A).unwrap().threads, 4);
         assert!(next(&mut board, A).is_none());
         assert_eq!(next(&mut board, B).unwrap().threads, 8);
         // Back to one: both have to end before the next.
-        board.pair(A, None);
+        board.tune(A, None, u64::MAX);
         let held: Vec<_> = board.seats[&A].holding.keys().copied().collect();
         board.exited(A, held[0]);
         assert!(next(&mut board, A).is_none());
         board.exited(A, held[1]);
         assert_eq!(next(&mut board, A).unwrap().threads, 8);
+    }
+
+    const GIB: u64 = 1 << 30;
+
+    /// A board with one job, of pieces to be measured.
+    fn measured(items: usize) -> (Board, Instant, u64) {
+        let (mut board, now) = pair();
+        let number = board.submit(Job { measured: true, ..job(items, None) }, now);
+        (board, now, number)
+    }
+
+    fn using(cores: f64, memory: u64, code: i32) -> Outcome {
+        let Outcome::Ended { output, errors, files, seconds, .. } = ended(code) else { panic!() };
+        let need = Some(Need { cores, memory, card: false });
+        Outcome::Ended { code, output, errors, files, seconds, need }
+    }
+
+    /// Gives a machine all that it can start, and returns it.
+    fn load(board: &mut Board, key: Key) -> Vec<Piece> {
+        std::iter::from_fn(|| next(board, key)).collect()
+    }
+
+    #[test]
+    fn the_first_piece_says_how_many_fit() {
+        let (mut board, _, number) = measured(100);
+        let first = load(&mut board, A);
+        assert_eq!((first.len(), first[0].threads, first[0].measured), (1, 8, true));
+        // One that says nothing is no reason to start more.
+        board.done(A, first[0].id, ended(0));
+        let second = load(&mut board, A);
+        assert_eq!((second.len(), second[0].threads, second[0].measured), (1, 8, true));
+        // It goes on, and what it uses is already known.
+        board.need(A, number, Need { cores: 2.1, memory: GIB, card: false });
+        let others = load(&mut board, A);
+        assert_eq!((others.len(), others[0].threads, others[0].measured), (3, 2, false));
+        assert_eq!(others[0].memory, GIB);
+        // Another machine sees it for itself.
+        assert_eq!(load(&mut board, B).len(), 1);
+    }
+
+    #[test]
+    fn no_more_pieces_than_the_memory_or_the_card_can_take() {
+        let (mut board, _, number) = measured(100);
+        board.tune(A, None, 7 * GIB);
+        let first = load(&mut board, A)[0].id;
+        board.done(A, first, using(1.0, 2 * GIB, 0));
+        assert_eq!(load(&mut board, A).len(), 3);
+        // Somebody opened something, and then closed it.
+        board.tune(A, None, GIB);
+        assert_eq!(load(&mut board, A).len(), 0);
+        board.tune(A, None, 11 * GIB);
+        assert_eq!(load(&mut board, A).len(), 2);
+        let first = load(&mut board, B)[0].id;
+        board.need(B, number, Need { cores: 1.0, memory: GIB, card: true });
+        assert_eq!(load(&mut board, B).len(), 0);
+        board.done(B, first, using(1.0, GIB, 0));
+        assert_eq!(load(&mut board, B).len(), 1);
+    }
+
+    #[test]
+    fn a_piece_does_not_go_where_it_does_not_fit() {
+        let (mut board, now) = pair();
+        let small = Machine { run: 2, memory: 4 * GIB, ..machine("b", "linux") };
+        board.join(B, small, now);
+        let number = board.submit(Job { measured: true, ..job(3, None) }, now);
+        let first = load(&mut board, A)[0].id;
+        board.done(A, first, using(8.0, 6 * GIB, 0));
+        assert_eq!(load(&mut board, B).len(), 0);
+        board.leave(A);
+        board.sweep(now);
+        let finished = results(&mut board, number, now);
+        let reason = finished.last().unwrap().result.as_ref().unwrap_err();
+        assert!(reason.contains("it takes 6.0 GiB of memory, and it can lend 4.0"), "{reason}");
+    }
+
+    #[test]
+    fn a_piece_without_memory_is_not_to_blame() {
+        let (mut board, now, number) = measured(9);
+        let first = load(&mut board, A)[0].id;
+        board.done(A, first, using(1.0, GIB, 0));
+        board.tune(A, None, 8 * GIB);
+        let held = load(&mut board, A);
+        assert_eq!(held.len(), 8);
+        // They grew. As many as fit now go on, and the one that was stopped waits.
+        let last = held[7].id;
+        board.done(A, last, Outcome::Squeezed { memory: 2 * GIB, alone: false });
+        for piece in &held[..4] {
+            assert_eq!(load(&mut board, A).len(), 0);
+            board.done(A, piece.id, using(1.0, 2 * GIB, 0));
+        }
+        assert_eq!(load(&mut board, A)[0].id, last);
+        // Not even alone: another machine does it, and it is still its first try.
+        board.done(A, last, Outcome::Squeezed { memory: 9 * GIB, alone: true });
+        assert_eq!(load(&mut board, A).len(), 0);
+        let again = load(&mut board, B)[0].id;
+        assert_eq!(again, last);
+        board.done(B, again, ended(0));
+        let finished = results(&mut board, number, now);
+        assert_eq!((finished.last().unwrap().index, finished.last().unwrap().tries), (8, 1));
+    }
+
+    #[test]
+    fn a_failure_in_company_is_tried_again_for_free_with_less_of_it() {
+        let (mut board, now, number) = measured(30);
+        board.leave(B);
+        let first = load(&mut board, A)[0].id;
+        board.done(A, first, using(1.0, GIB, 0));
+        let held = load(&mut board, A);
+        board.done(A, held[0].id, using(1.0, GIB, 1));
+        for (position, piece) in held[1..].iter().enumerate() {
+            board.done(A, piece.id, using(1.0, GIB, 0));
+            let given = load(&mut board, A);
+            // Half of the eight, and the one that failed is the first.
+            assert_eq!(given.len(), usize::from(position >= 3), "{position}");
+            if position == 3 {
+                assert_eq!(given[0].id, held[0].id);
+                break;
+            }
+        }
+        // It fails again: it was the piece, and the machine may do eight as before.
+        board.done(A, held[0].id, using(1.0, GIB, 1));
+        assert_eq!(load(&mut board, A).len(), 5);
+        let finished = results(&mut board, number, now);
+        assert!(finished.iter().all(|one| one.index != held[0].id.index));
+    }
+
+    #[test]
+    fn many_failures_of_one_moment_count_as_one_and_are_forgotten() {
+        let (mut board, _, number) = measured(200);
+        board.leave(B);
+        let first = load(&mut board, A)[0].id;
+        board.done(A, first, using(1.0, 0, 0));
+        for piece in &load(&mut board, A)[..4] {
+            board.done(A, piece.id, using(1.0, 0, 1));
+        }
+        assert_eq!(board.jobs[&number].most[&A], (4, 0));
+        for _ in 0..200 {
+            let held = board.seats[&A].holding.keys().next().copied();
+            held.into_iter().for_each(|id| board.done(A, id, using(1.0, 0, 0)));
+            load(&mut board, A);
+        }
+        assert!(board.jobs[&number].most[&A].0 >= 8);
     }
 
     #[test]
@@ -809,8 +1074,10 @@ mod tests {
         let number = board.submit(job(items + 2, Some(1)), now);
         for (key, seconds) in [A, B].into_iter().zip(seconds) {
             let id = next(&mut board, key).unwrap().id;
-            let Outcome::Ended { code, output, errors, files, .. } = ended(0) else { panic!() };
-            board.done(key, id, Outcome::Ended { code, output, errors, files, seconds });
+            let Outcome::Ended { code, output, errors, files, need, .. } = ended(0) else {
+                panic!()
+            };
+            board.done(key, id, Outcome::Ended { code, output, errors, files, seconds, need });
         }
         (board, now, number)
     }
@@ -883,8 +1150,14 @@ mod tests {
             let nothing = || Printed::Text(String::new());
             let output = if byte == 1 { Printed::Stored(blob.clone()) } else { nothing() };
             let files = if byte == 1 { vec![] } else { vec![Named { name: "a".into(), blob }] };
-            let outcome =
-                Outcome::Ended { code: 0, output, errors: nothing(), files, seconds: 1.0 };
+            let outcome = Outcome::Ended {
+                code: 0,
+                output,
+                errors: nothing(),
+                files,
+                seconds: 1.0,
+                need: None,
+            };
             board.done(A, id, outcome);
         }
         assert_eq!(board.watch(number, 0, now).unwrap().0.len(), 3);

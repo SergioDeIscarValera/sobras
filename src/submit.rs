@@ -26,6 +26,8 @@ pub struct Order {
     pub script: Option<(&'static str, &'static str)>,
     pub to: PathBuf,
     pub threads: Option<usize>,
+    /// Whether to see what the pieces use, and do as many at once as fit.
+    pub measured: bool,
     pub os: Option<String>,
     pub program: Option<Program>,
     pub warm: bool,
@@ -192,6 +194,7 @@ impl Desk<'_> {
                     eprintln!("{name} failed on {host} with code {code}, after {tries} tries");
                 }
             }
+            Ok(Outcome::Squeezed { .. }) => return Err(surprise()),
             Ok(Outcome::Unable(reason)) | Err(reason) => {
                 self.failed += 1;
                 eprintln!("{name} was not done: {reason}");
@@ -216,6 +219,7 @@ fn send(line: &Line, order: Order) -> Result<(u64, Items)> {
         items: order.items,
         inputs,
         threads: order.threads,
+        measured: order.measured,
         os: order.os,
         program: order.program,
         warm: order.warm,

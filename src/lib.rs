@@ -10,6 +10,7 @@ pub mod identity;
 pub mod items;
 pub mod limits;
 pub mod line;
+pub mod need;
 pub mod pair;
 pub mod process;
 pub mod programs;

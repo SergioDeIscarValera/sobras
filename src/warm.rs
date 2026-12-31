@@ -17,6 +17,7 @@ use std::time::Instant;
 use serde::Serialize;
 
 use crate::agent::Scratch;
+use crate::need::{Gauge, Need, Spent};
 use crate::process::{self, Group};
 
 const MARK: &str = "@sobras ";
@@ -30,10 +31,13 @@ struct Task<'a> {
 pub struct Warm {
     pub job: u64,
     pub threads: usize,
-    /// The number that the system gave it.
-    pub number: u32,
-    /// Whether it did a piece. The first one takes longer.
-    pub tried: bool,
+    /// Pieces it did. The first one takes longer.
+    pub count: u32,
+    /// The processor it had spent when it was last looked at, the seconds it
+    /// worked since then, and how many are enough to look again.
+    cpu: f64,
+    busy: f64,
+    enough: f64,
     /// When it did its last piece.
     pub used: Instant,
     /// Where its errors are.
@@ -41,7 +45,7 @@ pub struct Warm {
     group: Group,
     to: ChildStdin,
     from: BufReader<ChildStdout>,
-    ended: Receiver<io::Result<i32>>,
+    ended: Receiver<io::Result<(i32, Spent)>>,
     _scratch: Scratch,
 }
 
@@ -62,19 +66,21 @@ impl Warm {
             let pipes = [Stdio::piped(), Stdio::piped(), file.into()];
             match process::start(&command, &folder, threads, pipes) {
                 Ok(mut running) => {
-                    let _ = sender.send(Ok((running.number(), running.group(), running.pipes())));
+                    let _ = sender.send(Ok((running.group(), running.pipes())));
                     let _ = last.send(running.wait());
                 }
                 Err(error) => drop(sender.send(Err(error))),
             }
         });
-        let (number, group, (to, from)) = started.recv().map_err(io::Error::other)??;
+        let (group, (to, from)) = started.recv().map_err(io::Error::other)??;
         let from = BufReader::new(from);
         Ok(Self {
             job,
             threads,
-            number,
-            tried: false,
+            count: 0,
+            cpu: 0.0,
+            busy: 0.0,
+            enough: Gauge::ENOUGH,
             used: Instant::now(),
             errors,
             group,
@@ -91,7 +97,29 @@ impl Warm {
 
     /// Waits until it can take pieces, or returns the code it ended with.
     pub fn ready(&mut self, chatter: &mut File) -> io::Result<Result<(), i32>> {
-        Ok(self.listen(chatter)?.map(drop))
+        let ready = self.listen(chatter)?.map(drop);
+        // What it took to start is not of any piece.
+        self.cpu = self.group.spent().cpu;
+        Ok(ready)
+    }
+
+    /// The processor it had spent when it was last looked at.
+    pub fn spent(&self) -> f64 {
+        self.cpu
+    }
+
+    /// Counts a piece that took these seconds. Returns what they need, less and
+    /// less often: to look costs as much as a short piece.
+    pub fn count(&mut self, seconds: f64) -> Option<Need> {
+        self.count += 1;
+        self.busy += seconds;
+        if self.busy < self.enough {
+            return None;
+        }
+        let spent = self.group.spent();
+        let need = Spent { cpu: spent.cpu - self.cpu, ..spent }.over(self.busy);
+        (self.cpu, self.busy, self.enough) = (spent.cpu, 0.0, self.enough * 2.0);
+        Some(need)
     }
 
     /// Does a piece and returns its code, or the one that the program ended with.
@@ -117,7 +145,7 @@ impl Warm {
             line.clear();
             if self.from.read_until(b'\n', &mut line)? == 0 {
                 self.group.end();
-                let code = self.ended.recv().map_err(io::Error::other)??;
+                let (code, _) = self.ended.recv().map_err(io::Error::other)??;
                 // It should have stayed, so there is no good way to end.
                 return Ok(Err(if code == 0 { 1 } else { code }));
             }

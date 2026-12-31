@@ -222,6 +222,30 @@ fn loses_no_piece_that_was_waiting_in_a_machine_that_dies() {
     assert_eq!(numbers, (1..=400).map(|item| item.to_string()).collect::<Vec<_>>());
 }
 
+/// Nobody says that each piece uses one thread, nor how many fit.
+#[cfg(unix)]
+#[test]
+fn sees_what_the_pieces_use_and_does_as_many_as_fit() {
+    let pool = Pool::with(&["a"]);
+    // Each one says how many were there at once.
+    let script = "touch ../../{}.on; sleep 0.4; ls ../.. | grep -c on$; rm ../../{}.on";
+    let run = |more: &[&str]| {
+        let all = [&["run", "--each", "1..12"], more, &["--"], &shell(script)].concat();
+        let output = pool.owner(&all);
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        let output = text(&output.stdout);
+        output.lines().map(|line| line.trim().parse().unwrap()).collect::<Vec<usize>>()
+    };
+    let threads = std::thread::available_parallelism().unwrap().get();
+    let counts = run(&[]);
+    assert_eq!(counts[0], 1);
+    if threads > 1 {
+        assert!(counts.iter().any(|count| *count > 1), "{counts:?}");
+    }
+    assert!(counts.iter().all(|count| *count <= threads), "{counts:?}");
+    assert_eq!(run(&["--alone"]), [1; 12]);
+}
+
 /// It starts once in the whole job, and one that dies is started again.
 #[cfg(unix)]
 #[test]
@@ -234,7 +258,7 @@ fn a_command_that_stays_open_does_every_piece() {
             [ $item = 5 ] && [ $n -gt 1 ] && exit 9
             echo $n > $folder/$item; echo chatter; echo @sobras 0
         done"#;
-    let run = ["run", "--each", "1..8", "--warm", "--to", "out", "--"];
+    let run = ["run", "--each", "1..8", "--warm", "--alone", "--to", "out", "--"];
     let output = pool.owner(&[&run[..], &shell(script)].concat());
     assert!(output.status.success(), "{}", text(&output.stderr));
     assert_eq!(text(&output.stdout), "");

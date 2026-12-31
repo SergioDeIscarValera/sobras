@@ -338,3 +338,23 @@ impl Coordinator {
         listed.into_values().collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::id::Id;
+    use crate::identity::tests::Folder;
+
+    /// As the first version wrote it. Whoever updates keeps their pool.
+    #[test]
+    fn reads_the_members_that_an_older_version_wrote() {
+        let folder = Folder::new();
+        let path = folder.0.join("members.json");
+        let key = Id([7; 32]);
+        let machine = r#"{"host": "a", "os": "linux", "threads": 8, "run": 1}"#;
+        let text = format!(r#"{{"{key}": {{"role": "Worker", "machine": {machine}}}}}"#);
+        fs::write(&path, text).unwrap();
+        let members = Members::open(path).unwrap();
+        assert_eq!(members.approved[&key].machine.as_ref().unwrap().host, "a");
+    }
+}

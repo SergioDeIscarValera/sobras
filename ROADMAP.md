@@ -82,7 +82,7 @@ under 30 MB of memory for an idle agent.
 
 `sobras render scene.blend` spreads frames over the pool with Blender.
 
-- [ ] Same Blender version checked on every machine
+- [x] Same Blender version checked on every machine
 - [ ] Frames sized to each machine's measured speed
 - [ ] Progress, and a finished sequence or video at the end
 - [ ] Machines send each other the scene, instead of all asking the coordinator

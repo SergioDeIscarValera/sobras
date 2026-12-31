@@ -1,6 +1,8 @@
 //! What machines say to each other. One side asks and the other answers, one
 //! message each, and the bytes of a file follow the message that names it.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde::{Deserialize, Serialize};
 
 use crate::id::{Hash, Key};
@@ -16,6 +18,17 @@ pub struct Machine {
     pub threads: usize,
     /// Differs each time the program starts, so that a restart is noticed.
     pub run: u64,
+    /// The versions it has of the programs that a job may ask for.
+    #[serde(default)]
+    pub programs: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// A program that has to be the same in every machine, or the parts of a
+/// result would not match.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Program {
+    pub name: String,
+    pub version: String,
 }
 
 /// One command, run once for each item, with `{}` standing for the item.
@@ -27,6 +40,8 @@ pub struct Job {
     /// Threads of a machine that each piece takes, or all of them.
     pub threads: Option<usize>,
     pub os: Option<String>,
+    /// What the first word of the command stands for, if not for itself.
+    pub program: Option<Program>,
     /// How many more times a piece that fails is tried.
     pub retries: u32,
 }
@@ -41,6 +56,7 @@ pub struct PieceId {
 pub struct Piece {
     pub id: PieceId,
     pub command: Vec<String>,
+    pub program: Option<Program>,
     /// Whether it needs files. Which ones is asked once for the whole job.
     pub inputs: bool,
     pub threads: usize,

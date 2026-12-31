@@ -10,6 +10,7 @@ use sobras::coordinator::Coordinator;
 use sobras::id::Key;
 use sobras::identity::{Identity, home};
 use sobras::line::{Line, Pool, surprise};
+use sobras::programs::{self, BLENDER};
 use sobras::protocol::{PORT, Reply, Request, Role};
 use sobras::submit::{self, Order};
 use sobras::{Result, awake, bench, compare};
@@ -51,6 +52,9 @@ enum Command {
         /// Take no work while somebody uses the keyboard or the mouse
         #[arg(long)]
         when_idle: bool,
+        /// Another Blender that this machine has, besides the one in PATH
+        #[arg(long, value_name = "PROGRAM")]
+        blender: Vec<PathBuf>,
         /// Disk for the files of the jobs, in GB
         #[arg(long, default_value_t = 10)]
         room: u64,
@@ -151,7 +155,9 @@ fn machines() -> Result<()> {
     };
     for one in listed {
         let machine = one.machine.map_or_else(String::new, |machine| {
-            format!("{}, {}, {} threads", machine.host, machine.os, machine.threads)
+            let blenders = machine.programs.get(BLENDER).into_iter().flatten();
+            let blenders: String = blenders.map(|version| format!(", Blender {version}")).collect();
+            format!("{}, {}, {} threads{blenders}", machine.host, machine.os, machine.threads)
         });
         let state = match (one.role, one.working) {
             (None, _) => format!("asks to join: sobras approve {}", one.key.short()),
@@ -171,7 +177,7 @@ fn run(cli: Cli) -> Result<bool> {
     }
     match cli.command {
         Command::Serve { listen, room } => serve(&listen, room)?,
-        Command::Join { address, key, threads, on_battery, when_idle, room } => {
+        Command::Join { address, key, threads, on_battery, when_idle, blender, room } => {
             let home = home()?;
             let identity = Arc::new(Identity::open(&home)?);
             if let (Some(address), Some(key)) = (address, key) {
@@ -181,7 +187,8 @@ fn run(cli: Cli) -> Result<bool> {
             let all = thread::available_parallelism().map_or(1, |count| count.get());
             let threads = threads.unwrap_or(all).max(1);
             let limits = Limits { on_battery, when_used: !when_idle };
-            Agent::open(&home, pool, identity, threads, limits, room * GB)?.run()
+            let blenders = programs::blenders(&blender);
+            Agent::open(&home, pool, identity, threads, limits, room * GB, blenders)?.run()
         }
         Command::Machines => machines()?,
         Command::Approve { key, sender } => {

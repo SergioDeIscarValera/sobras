@@ -32,6 +32,8 @@ struct Seat {
     holding: HashMap<PieceId, Held>,
     /// How many it has been given.
     given: u64,
+    /// The job of which it does two pieces at once.
+    paired: Option<u64>,
     /// Pieces it has just ended, and may still name until it knows we know.
     ended: HashSet<PieceId>,
 }
@@ -95,8 +97,15 @@ fn made(finished: &Finished) -> impl Iterator<Item = Hash> {
 
 impl Work {
     /// The threads that a piece takes in a machine.
-    fn threads_in(&self, machine: &Machine) -> usize {
-        self.job.threads.unwrap_or(machine.threads).clamp(1, machine.threads)
+    fn threads_in(&self, number: u64, seat: &Seat) -> usize {
+        let all = seat.machine.threads;
+        let whole = if seat.paired == Some(number) { all / 2 } else { all };
+        self.job.threads.unwrap_or(whole).clamp(1, all)
+    }
+
+    /// The pieces that a machine does at once.
+    fn at_once(&self, number: u64, seat: &Seat) -> f64 {
+        (seat.machine.threads / self.threads_in(number, seat)) as f64
     }
 
     fn ran_on(&mut self, index: usize, host: &str) {
@@ -169,6 +178,7 @@ impl Board {
             until: now + GONE,
             holding: HashMap::new(),
             given: 0,
+            paired: None,
             ended: HashSet::new(),
         });
     }
@@ -253,6 +263,24 @@ impl Board {
         true
     }
 
+    /// Notes the job of which a machine does two pieces at once.
+    pub fn pair(&mut self, key: Key, paired: Option<u64>) {
+        let Some(seat) = self.seats.get_mut(&key) else { return };
+        if seat.paired == paired {
+            return;
+        }
+        let before = std::mem::replace(&mut seat.paired, paired);
+        // Each piece takes about twice as long, until its own time says better.
+        for (number, slower) in [(before, 0.5), (paired, 2.0)] {
+            let Some(number) = number else { continue };
+            let Some(work) = self.jobs.get_mut(&number) else { continue };
+            work.pace.entry(key).and_modify(|pace| *pace *= slower);
+            let threads = work.threads_in(number, seat);
+            let held = seat.holding.iter_mut().filter(|(id, _)| id.job == number);
+            held.filter(|(_, held)| held.threads > 0).for_each(|(_, held)| held.threads = threads);
+        }
+    }
+
     /// Which of the pieces a machine holds are no longer wanted from it.
     pub fn unwanted(&self, key: Key, holding: &[PieceId]) -> Vec<PieceId> {
         let wanted = |id: &PieceId| {
@@ -282,17 +310,17 @@ impl Board {
     /// How many pieces to send to a machine that has no room for them yet.
     fn ahead(&self, key: Key, trip: f64) -> usize {
         let Some(seat) = self.seats.get(&key) else { return 0 };
-        let mut jobs = self.jobs.values();
-        let open = |work: &&Work| !work.queue.is_empty() && fits(work, &key, &seat.machine);
-        let Some(work) = jobs.find(open) else { return 0 };
+        let mut jobs = self.jobs.iter();
+        let open =
+            |(_, work): &(&u64, &Work)| !work.queue.is_empty() && fits(work, &key, &seat.machine);
+        let Some((&number, work)) = jobs.find(open) else { return 0 };
         // Until one has ended, nobody knows how long they take.
         let Some(&pace) = work.pace.get(&key) else { return 0 };
-        let threads = work.threads_in(&seat.machine);
-        let at_once = |machine: &Machine| (machine.threads / work.threads_in(machine)) as f64;
-        let mine = at_once(&seat.machine) / pace;
+        let threads = work.threads_in(number, seat);
+        let mine = work.at_once(number, seat) / pace;
         let able = self.seats.iter().filter(|(other, seat)| fits(work, other, &seat.machine));
         let all: f64 = able
-            .map(|(other, seat)| at_once(&seat.machine) / work.pace.get(other).unwrap_or(&pace))
+            .map(|(other, seat)| work.at_once(number, seat) / work.pace.get(other).unwrap_or(&pace))
             .sum();
         let queue = work.queue.len() as f64;
         // Near the end, what waits here would be done sooner by another.
@@ -315,7 +343,7 @@ impl Board {
             if let Some(pace) = work.pace.get(other)
                 && seat.holding.keys().any(|id| id.job == number)
             {
-                let at_once = (seat.machine.threads / work.threads_in(&seat.machine)) as f64;
+                let at_once = work.at_once(number, seat);
                 hands += at_once;
                 speed += at_once / pace;
             }
@@ -335,7 +363,7 @@ impl Board {
             if self.late(&key, number, work) {
                 continue;
             }
-            let threads = work.threads_in(&seat.machine);
+            let threads = work.threads_in(number, seat);
             if threads > free && !early {
                 // Later jobs wait too, or small ones would keep this one out for ever.
                 return None;
@@ -365,6 +393,7 @@ impl Board {
                 item: work.job.warm.then(|| item.into()),
                 program: work.job.program.clone(),
                 inputs: !work.job.inputs.is_empty(),
+                pairs: work.job.pairs && work.job.threads.is_none(),
                 threads,
             };
             let seat = self.seats.get_mut(&key)?;
@@ -559,6 +588,7 @@ mod tests {
             os: None,
             program: None,
             warm: false,
+            pairs: false,
             retries: 1,
         }
     }
@@ -600,6 +630,25 @@ mod tests {
         assert!(next(&mut board, B).is_none());
         board.exited(B, halves[1]);
         assert_eq!(next(&mut board, B).unwrap().threads, 8);
+    }
+
+    #[test]
+    fn a_machine_that_asks_for_two_whole_pieces_gets_them() {
+        let (mut board, now) = pair();
+        let number = board.submit(job(6, None), now);
+        assert_eq!(next(&mut board, A).unwrap().threads, 8);
+        assert!(next(&mut board, A).is_none());
+        board.pair(A, Some(number));
+        assert_eq!(next(&mut board, A).unwrap().threads, 4);
+        assert!(next(&mut board, A).is_none());
+        assert_eq!(next(&mut board, B).unwrap().threads, 8);
+        // Back to one: both have to end before the next.
+        board.pair(A, None);
+        let held: Vec<_> = board.seats[&A].holding.keys().copied().collect();
+        board.exited(A, held[0]);
+        assert!(next(&mut board, A).is_none());
+        board.exited(A, held[1]);
+        assert_eq!(next(&mut board, A).unwrap().threads, 8);
     }
 
     #[test]

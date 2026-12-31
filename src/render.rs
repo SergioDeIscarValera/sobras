@@ -1,6 +1,7 @@
 //! Spreads the frames of a Blender scene over the pool.
 
 use std::collections::BTreeMap;
+use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -9,8 +10,10 @@ use std::sync::Arc;
 use serde::Deserialize;
 
 use crate::Result;
+use crate::agent::Scratch;
 use crate::items::Items;
 use crate::line::{Line, surprise};
+use crate::process;
 use crate::programs::{BLENDER, blenders};
 use crate::protocol::{Listed, Outcome, Printed, Program, Reply, Request};
 use crate::submit::{self, Order};
@@ -76,7 +79,8 @@ fn choose(machines: &[Listed], wanted: Option<String>) -> Result<String> {
     Ok(version)
 }
 
-fn look(line: &Line, order: Order) -> Result<Scene> {
+/// Opens the scene in some machine of the pool, that has to bring it first.
+fn look_there(line: &Line, order: Order) -> Result<Scene> {
     let finished = submit::ask(line, order)?;
     let Outcome::Ended { code, output, errors, .. } = finished.result? else {
         return Err(surprise());
@@ -85,7 +89,33 @@ fn look(line: &Line, order: Order) -> Result<Scene> {
         Printed::Text(text) => text,
         Printed::Stored(_) => String::new(),
     };
-    let (output, errors) = (text(output), text(errors));
+    read_scene(code, &text(output), &text(errors))
+}
+
+/// Opens the scene here, with only what was going to be sent. So nobody waits
+/// for one machine to bring a large scene just to look at it.
+fn look_here(blender: &Path, order: Order) -> Result<Scene> {
+    let scratch = Scratch(std::env::temp_dir().join(format!("sobras-look-{}", std::process::id())));
+    let folder = scratch.0.join("piece");
+    fs::create_dir_all(&folder)?;
+    submit::lay_out(&order.inputs, &folder)?;
+    if let Some((name, text)) = order.script {
+        fs::write(folder.join(name), text)?;
+    }
+    let mut command = order.command;
+    command[0] = blender.to_str().ok_or("Blender is in a folder whose name is not text")?.into();
+    let printed = [scratch.0.join("output"), scratch.0.join("errors")];
+    let files = [File::create(&printed[0])?, File::create(&printed[1])?];
+    let [output, errors] = files.map(Stdio::from);
+    let threads = std::thread::available_parallelism()?.get();
+    let code =
+        process::start(&command, &folder, threads, [Stdio::null(), output, errors])?.wait()?;
+    let text =
+        |path| Ok::<_, std::io::Error>(String::from_utf8_lossy(&fs::read(path)?).into_owned());
+    read_scene(code, &text(&printed[0])?, &text(&printed[1])?)
+}
+
+fn read_scene(code: i32, output: &str, errors: &str) -> Result<Scene> {
     let answer = output.lines().find_map(|line| line.strip_prefix("@sobras "));
     match answer {
         Some(answer) if code == 0 => Ok(serde_json::from_str(answer)?),
@@ -117,14 +147,15 @@ fn film(blender: &Path, images: &[PathBuf], rate: f64, video: &Path) -> Result<(
 pub fn run(line: Arc<Line>, shot: Shot) -> Result<bool> {
     let Reply::Machines(machines) = line.ask(&Request::Machines)? else { return Err(surprise()) };
     let version = choose(&machines, shot.version)?;
+    let here = blenders(&[]);
     // Better now than after a night of work.
     let video = match shot.video {
         Some(video) if video.extension().is_none_or(|kind| kind != "mp4") => {
             return Err(format!("{}: the video has to end in .mp4", video.display()).into());
         }
         Some(video) => {
-            let mut here = blenders(&[]);
-            let blender = here.remove(&version).or_else(|| here.pop_last().map(|(_, path)| path));
+            let blender =
+                here.get(&version).or_else(|| here.last_key_value().map(|(_, path)| path));
             let blender = blender.ok_or("the video is made here, and here is no Blender")?;
             Some((blender, std::path::absolute(video)?))
         }
@@ -158,9 +189,13 @@ pub fn run(line: Arc<Line>, shot: Shot) -> Result<bool> {
         os: None,
         program: Some(Program { name: BLENDER.into(), version: version.clone() }),
         warm: false,
+        pairs: false,
         retries: shot.retries,
     };
-    let scene = look(&line, order("look"))?;
+    let scene = match here.get(&version) {
+        Some(blender) => look_here(blender, order("look"))?,
+        None => look_there(&line, order("look"))?,
+    };
     if !scene.missing.is_empty() && !shot.incomplete {
         return Err(format!(
             "the scene uses files that were not sent. Pack them in Blender, or add --input:\n  {}",
@@ -183,16 +218,16 @@ pub fn run(line: Arc<Line>, shot: Shot) -> Result<bool> {
     };
     eprintln!("{} frames, with {}", items.len(), scene.engine);
     let Some((blender, video)) = video else {
-        return submit::run(line, Order { items, warm: true, ..order("work") });
+        return submit::run(line, Order { items, warm: true, pairs: true, ..order("work") });
     };
     let to = std::path::absolute(&shot.to)?;
     let image = |frame: &str| -> Result<PathBuf> {
         Ok(to.join(format!("{:04}{}", frame.parse::<i64>()?, scene.extension)))
     };
     let images = (0..items.len()).map(|at| image(items.get(at))).collect::<Result<Vec<_>>>()?;
-    let whole = submit::run(line, Order { items, warm: true, ..order("work") })?;
+    let whole = submit::run(line, Order { items, warm: true, pairs: true, ..order("work") })?;
     if whole {
-        film(&blender, &images, scene.rate, &video)?;
+        film(blender, &images, scene.rate, &video)?;
         eprintln!("{} is ready", video.display());
     } else {
         eprintln!("there is no video, because some frames are missing");

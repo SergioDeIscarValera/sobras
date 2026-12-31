@@ -51,6 +51,7 @@ lacks them says so, and the others do its part.
 - A file travels once to each machine, however many pieces need it. One of 8 MB or
   more goes in parts, and the machines give them to each other on port 7629. If a
   firewall closes it in one of the two, the other is enough.
+- What travels between machines is packed with zstd if that makes it smaller.
 - Work runs behind the programs of whoever uses the machine, and none starts on
   battery. `sobras join --when-idle` also waits for the keyboard to rest.
 - If you stop `sobras run`, or the machine with the queue restarts, the job ends.
@@ -66,7 +67,8 @@ sobras render scene.blend --to frames --video scene.mp4
 ```
 
 It renders on the machines that have the same version of Blender, and says which
-stay out. Each one uses its graphics card if Cycles can, and opens the scene once.
+stay out. Each one uses its graphics card if Cycles can, and opens the scene once. With
+a card and memory to spare it tries two frames at once, and goes on so if it is faster.
 Pack the textures in the scene, or keep them in a folder next to it and send it with
 `--input`. If one is missing it says so before the first frame.
 Bake the simulations first: each frame may go to another machine, and `sobras render`

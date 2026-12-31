@@ -21,6 +21,9 @@ use rustls::{
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use zstd::bulk::{Compressor, Decompressor};
+use zstd::zstd_safe::compress_bound;
+
 use crate::Result;
 use crate::id::Key;
 use crate::identity::{Identity, key_of};
@@ -30,6 +33,12 @@ const SILENCE: Duration = Duration::from_secs(20);
 const GREETING: Duration = Duration::from_secs(5);
 const LARGEST_MESSAGE: usize = 64 << 20;
 const CHUNK: usize = 256 * 1024;
+/// The length of a chunk goes before it, and this bit says that it is packed.
+const HEAD: usize = 4;
+const PACKED: u32 = 1 << 31;
+const WORTH_PACKING: u64 = 1024;
+/// After a chunk that does not get smaller, how many go as they are.
+const UNPACKED: usize = 16;
 
 /// Accepts the key it was given, or any key when it was given none. Whoever
 /// accepts any must look at `Channel::peer` before obeying it.
@@ -124,6 +133,8 @@ impl<T: Read + Write + Send> Stream for T {}
 pub struct Channel {
     stream: Box<dyn Stream>,
     pub peer: Key,
+    /// In this same machine, where packing would take longer than it saves.
+    near: bool,
 }
 
 /// What a machine needs to receive calls.
@@ -195,7 +206,8 @@ impl Channel {
 
     fn ready(socket: &TcpStream, stream: impl Stream + 'static, peer: Key) -> Result<Self> {
         socket.set_read_timeout(Some(SILENCE))?;
-        Ok(Self { stream: Box::new(stream), peer })
+        let near = socket.peer_addr()?.ip() == socket.local_addr()?.ip();
+        Ok(Self { stream: Box::new(stream), peer, near })
     }
 
     pub fn send(&mut self, message: &impl Serialize) -> Result<()> {
@@ -226,35 +238,69 @@ impl Channel {
         Ok(serde_json::from_slice(&frame)?)
     }
 
+    /// Sends `size` bytes in chunks, each one with its length before it.
     pub fn send_bytes(&mut self, mut from: impl Read, size: u64) -> Result<()> {
-        if copy(&mut from, &mut self.stream, size)? < size {
-            return Err("the file became shorter while it was sent".into());
+        let mut packer = match self.near || size < WORTH_PACKING {
+            true => None,
+            false => Some(Compressor::new(1)?),
+        };
+        let mut chunk = vec![0; HEAD + CHUNK.min(size as usize)];
+        let mut packed = Vec::new();
+        let (mut left, mut skip) = (size, 0);
+        while left > 0 {
+            let end = HEAD + left.min(CHUNK as u64) as usize;
+            from.read_exact(&mut chunk[HEAD..end])
+                .map_err(|error| format!("the file changed while it was sent: {error}"))?;
+            left -= (end - HEAD) as u64;
+            if let (Some(packer), 0) = (&mut packer, skip) {
+                packed.resize(HEAD + compress_bound(end - HEAD), 0);
+                let length = packer.compress_to_buffer(&chunk[HEAD..end], &mut packed[HEAD..])?;
+                if length < (end - HEAD) / 10 * 9 {
+                    packed[..HEAD].copy_from_slice(&(length as u32 | PACKED).to_le_bytes());
+                    self.stream.write_all(&packed[..HEAD + length])?;
+                    continue;
+                }
+                skip = UNPACKED;
+            }
+            skip = skip.saturating_sub(1);
+            chunk[..HEAD].copy_from_slice(&((end - HEAD) as u32).to_le_bytes());
+            self.stream.write_all(&chunk[..end])?;
         }
         Ok(self.stream.flush()?)
     }
 
     pub fn receive_bytes(&mut self, mut to: impl Write, size: u64) -> Result<()> {
-        if copy(&mut self.stream, &mut to, size)? < size {
-            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+        let room = CHUNK.min(size as usize);
+        let (mut chunk, mut packed, mut unpacker) = (vec![0; room], Vec::new(), None);
+        let mut left = size;
+        while left > 0 {
+            let mut head = [0; HEAD];
+            self.stream.read_exact(&mut head)?;
+            let head = u32::from_le_bytes(head);
+            let length = (head & !PACKED) as usize;
+            if length > room {
+                return Err("a chunk is too long".into());
+            }
+            let bytes = if head & PACKED == 0 {
+                self.stream.read_exact(&mut chunk[..length])?;
+                length
+            } else {
+                packed.resize(length, 0);
+                self.stream.read_exact(&mut packed)?;
+                let unpacker = match &mut unpacker {
+                    Some(unpacker) => unpacker,
+                    none => none.insert(Decompressor::new()?),
+                };
+                unpacker.decompress_to_buffer(&packed, &mut chunk[..])?
+            };
+            if bytes == 0 || bytes as u64 > left {
+                return Err("more bytes arrived than were promised".into());
+            }
+            to.write_all(&chunk[..bytes])?;
+            left -= bytes as u64;
         }
         Ok(())
     }
-}
-
-fn copy(from: &mut impl Read, to: &mut impl Write, size: u64) -> io::Result<u64> {
-    let mut chunk = vec![0; CHUNK.min(size as usize)];
-    let mut done = 0;
-    while done < size {
-        let room = chunk.len().min((size - done) as usize);
-        match from.read(&mut chunk[..room])? {
-            0 => break,
-            count => {
-                to.write_all(&chunk[..count])?;
-                done += count as u64;
-            }
-        }
-    }
-    Ok(done)
 }
 
 #[cfg(test)]
@@ -297,6 +343,64 @@ mod tests {
         channel.receive_bytes(&mut back, sent.len() as u64).unwrap();
         assert!(back == sent);
         assert_eq!(answer.join().unwrap().unwrap(), client.key);
+    }
+
+    #[test]
+    fn what_travels_far_is_packed_and_comes_out_the_same() {
+        let (server, client) = (identity(), identity());
+        // Text, noise, and text again, with a last chunk that is not whole.
+        let mut noise = 1u32;
+        let mut noise = || {
+            noise ^= noise << 13;
+            noise ^= noise >> 17;
+            noise ^= noise << 5;
+            noise as u8
+        };
+        let text = |count: usize| (0..count).map(|at| (at / 1000) as u8);
+        let sent: Vec<u8> = text(CHUNK)
+            .chain((0..3 * CHUNK).map(|_| noise()))
+            .chain(text(20 * CHUNK + 5))
+            .collect();
+        for sent in [&sent[..], &sent[..WORTH_PACKING as usize], &[]] {
+            let (address, answer) = echo(&server);
+            let mut channel = Channel::call(&address, &client, server.key).unwrap();
+            assert!(channel.near);
+            channel.near = false;
+            channel.send(&(sent.len() as u64)).unwrap();
+            channel.send_bytes(sent, sent.len() as u64).unwrap();
+            let mut back = Vec::new();
+            channel.receive_bytes(&mut back, sent.len() as u64).unwrap();
+            assert!(back == sent);
+            answer.join().unwrap().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_chunk_that_lies_about_its_length_is_an_error() {
+        struct Fake(io::Cursor<Vec<u8>>);
+        impl Read for Fake {
+            fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+                self.0.read(bytes)
+            }
+        }
+        impl Write for Fake {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let bomb = zstd::bulk::compress(&[0; 5000], 1).unwrap();
+        let packed = [&(bomb.len() as u32 | PACKED).to_le_bytes()[..], &bomb].concat();
+        let long = [&u32::MAX.to_le_bytes()[..], &[0; 100]].concat();
+        let none = vec![0; 100];
+        for bytes in [packed, long, none] {
+            let stream = Box::new(Fake(io::Cursor::new(bytes)));
+            let mut channel = Channel { stream, peer: identity().key, near: false };
+            let mut to = Vec::new();
+            assert!(channel.receive_bytes(&mut to, 4000).is_err() && to.is_empty());
+        }
     }
 
     #[test]

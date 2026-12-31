@@ -37,6 +37,10 @@ impl Running {
         self.group.clone()
     }
 
+    pub fn number(&self) -> u32 {
+        self.child.id()
+    }
+
     /// Its two ends, if it was started with pipes. They can be taken once.
     pub fn pipes(&mut self) -> (ChildStdin, ChildStdout) {
         let pipes = self.child.stdin.take().zip(self.child.stdout.take());

@@ -33,6 +33,7 @@ struct Scene {
     frames: [i64; 3],
     engine: String,
     missing: Vec<String>,
+    unbaked: Vec<String>,
 }
 
 /// The version that most machines have, or the newest of those.
@@ -124,6 +125,14 @@ pub fn run(line: Arc<Line>, shot: Shot) -> Result<bool> {
         return Err(format!(
             "the scene uses files that were not sent. Pack them in Blender, or add --input:\n  {}",
             scene.missing.join("\n  ")
+        )
+        .into());
+    }
+    if !scene.unbaked.is_empty() && !shot.incomplete {
+        return Err(format!(
+            "the scene has simulations that need the frame before, and it may be on another \
+             machine. Bake them in Blender, and add --input if they are saved in a folder:\n  {}",
+            scene.unbaked.join("\n  ")
         )
         .into());
     }

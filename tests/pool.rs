@@ -234,7 +234,8 @@ fn renders_the_frames_of_a_scene_with_the_blender_that_a_machine_has() {
         for mode; do true; done
         if [ $mode = look ]; then
             missing=; [ -f wood.png ] || missing='"/x/wood.png"'
-            echo "@sobras {\"frames\": [2, 8, 3], \"engine\": \"CYCLES\", \"missing\": [$missing]}"
+            unbaked=; [ -f cache ] || unbaked='"Flag: Cloth"'
+            echo "@sobras {\"frames\": [2, 8, 3], \"engine\": \"CYCLES\", \"missing\": [$missing], \"unbaked\": [$unbaked]}"
             exit
         fi
         echo @sobras ready
@@ -244,7 +245,7 @@ fn renders_the_frames_of_a_scene_with_the_blender_that_a_machine_has() {
         done"#;
     fs::write(&blender, script).unwrap();
     fs::set_permissions(&blender, fs::Permissions::from_mode(0o755)).unwrap();
-    for file in ["scene.blend", "wood.png"] {
+    for file in ["scene.blend", "wood.png", "cache"] {
         fs::write(pool.folder.join("here").join(file), "x").unwrap();
     }
     pool.join("a", &["--blender", blender.to_str().unwrap()]);
@@ -259,7 +260,12 @@ fn renders_the_frames_of_a_scene_with_the_blender_that_a_machine_has() {
     assert!(!output.status.success());
     assert!(text(&output.stderr).contains("/x/wood.png"), "{}", text(&output.stderr));
 
-    let output = pool.owner(&[&render[..], &["--input", "wood.png"]].concat());
+    let render = [&render[..], &["--input", "wood.png"]].concat();
+    let output = pool.owner(&render);
+    assert!(!output.status.success());
+    assert!(text(&output.stderr).contains("Flag: Cloth"), "{}", text(&output.stderr));
+
+    let output = pool.owner(&[&render[..], &["--input", "cache"]].concat());
     assert!(output.status.success(), "{}", text(&output.stderr));
     let images = fs::read_dir(pool.folder.join("here/out")).unwrap().flatten();
     let mut names: Vec<_> = images.map(|image| image.file_name().into_string().unwrap()).collect();

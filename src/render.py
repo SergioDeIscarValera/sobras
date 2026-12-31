@@ -23,6 +23,9 @@ def missing():
     def matters(path):
         # Scenes point at the brushes that come with Blender, wherever it was.
         own = "/datafiles/assets/" in path.replace("\\", "/")
+        # Blender names the folder of a simulation even if it was saved in the
+        # scene: `unbaked` knows if it matters.
+        own = own or "/blendcache_" in path.replace("\\", "/")
         # A name with a part to fill in stands for several files.
         return path and not own and "<" not in path and path not in texts
 
@@ -33,6 +36,63 @@ def missing():
     return sorted({path for path in paths if not os.path.exists(path)})
 
 
+def unbaked():
+    """Simulations need the frame before, and here each frame may go to
+    another machine: they only come out right from what Blender has saved."""
+
+    def saved(thing, modifier, bake):
+        # Blender does not say if it is baked, but it only packs what is there.
+        # Nothing changes: this scene is never written.
+        try:
+            done = bpy.ops.object.geometry_node_bake_pack_single(
+                session_uid=thing.session_uid, modifier_name=modifier.name, bake_id=bake.bake_id
+            )
+        except RuntimeError:
+            return False
+        return "FINISHED" in done
+
+    def kept(cache):
+        if not cache.is_baked or not (cache.use_disk_cache or cache.use_external):
+            return cache.is_baked
+        name = os.path.splitext(os.path.basename(bpy.data.filepath))[0]
+        folder = cache.filepath if cache.use_external else f"//blendcache_{name}"
+        return os.path.isdir(bpy.path.abspath(folder))
+
+    def simulations(thing):
+        for modifier in thing.modifiers:
+            if not modifier.show_render:
+                continue
+            if modifier.type == "NODES":
+                for bake in modifier.bakes:
+                    if bake.node and bake.node.bl_idname == "GeometryNodeSimulationOutput":
+                        yield modifier.name, saved(thing, modifier, bake)
+            elif modifier.type in ("CLOTH", "SOFT_BODY"):
+                yield modifier.name, kept(modifier.point_cache)
+            elif modifier.type == "PARTICLE_SYSTEM":
+                system = modifier.particle_system
+                if system.settings.type != "HAIR" or system.use_hair_dynamics:
+                    yield modifier.name, kept(system.point_cache)
+            elif modifier.type == "DYNAMIC_PAINT" and modifier.canvas_settings:
+                for surface in modifier.canvas_settings.canvas_surfaces:
+                    yield modifier.name, kept(surface.point_cache)
+            elif modifier.type == "FLUID" and modifier.fluid_type == "DOMAIN":
+                domain = modifier.domain_settings
+                folder = bpy.path.abspath(domain.cache_directory)
+                yield modifier.name, domain.has_cache_baked_data and os.path.isdir(folder)
+
+    found = {
+        f"{thing.name}: {name}"
+        for thing in scene.objects
+        for name, done in simulations(thing)
+        if not done
+    }
+    world = scene.rigidbody_world
+    if world and world.enabled and world.collection and world.collection.objects:
+        if not kept(world.point_cache):
+            found.add("Rigid Body World")
+    return sorted(found)
+
+
 def look():
     say(
         json.dumps(
@@ -41,6 +101,7 @@ def look():
                 "engine": render.engine,
                 "rate": render.fps / render.fps_base,
                 "missing": missing(),
+                "unbaked": unbaked(),
             }
         )
     )

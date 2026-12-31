@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 ash = "0.38"
+blake3 = "1.8"
 clap = { version = "4.6", features = ["derive"] }
 rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum"] }
 serde = { version = "1", features = ["derive"] }

@@ -93,6 +93,19 @@ Face does.
 Two cards never give the same model to the last digit. Before you compare trainings of
 different machines, do the same one on both and see how much they differ.
 
+### Label rows with a large model
+
+To distil a model, a large one says first what it would answer to each row, and that
+takes as long as the training or longer. [examples/label.py](examples/label.py) shares out
+the rows, and each machine opens the model once:
+
+```bash
+sobras run --program torch --split 1..60000 --warm --input examples/label.py --input rows.jsonl \
+    -- label.py rows.jsonl --model Qwen/Qwen3-1.7B > labels.jsonl
+```
+
+The model has to fit in the card of each machine that takes part: `--on` chooses them.
+
 ### A range of numbers
 
 ```bash

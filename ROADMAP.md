@@ -119,7 +119,12 @@ Parameter sweeps, simulations and searches, on CPU and GPU.
       Written once and run with Vulkan, on an NVIDIA card it does 1.60e9 numbers a
       second of `kernels/collatz.wgsl`, and the same function by hand in CUDA 1.50e9;
       3.92e10 and 3.83e10 of an integral in `f32`. So there is no CUDA version
-- [ ] Native CPU kernels, and WebAssembly for portable ones
+- [x] The same kernel on the processor, as machine code made on the spot. In
+      `kernels/collatz.wgsl` it does 70 % of the same function in C with `gcc -O3`, and
+      in a short function in `f32` 25 %, because gcc does several numbers at once and
+      this does not. Next to a card of its own it is used only if it adds something:
+      in `f64`, 40 % more on a laptop and 23 % on a desktop. WebAssembly was in the
+      plan for portable kernels, and one in WGSL already goes to every machine
 - [ ] The same piece run on two machines, to catch wrong results
 
 **Closes at** 85 % efficiency, with each kernel within 10 % of a hand-tuned

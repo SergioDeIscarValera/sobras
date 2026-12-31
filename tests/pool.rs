@@ -281,6 +281,18 @@ fn adds_up_a_range_that_is_cut_while_it_is_done() {
     assert_eq!(text(&bad.stdout), "");
 }
 
+/// With what each machine has: a card, or only the processor.
+#[test]
+fn a_kernel_is_done_for_every_number() {
+    let pool = Pool::with(&["a", "b"]);
+    let kernel = concat!(env!("CARGO_MANIFEST_DIR"), "/kernels/collatz.wgsl");
+    for (join, expected) in [("sum", "131434424"), ("max", "524")] {
+        let output = pool.owner(&["compute", kernel, "1..1e6", "--join", join]);
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        assert_eq!(text(&output.stdout).trim(), expected);
+    }
+}
+
 /// It starts once in the whole job, and one that dies is started again.
 #[cfg(unix)]
 #[test]

@@ -1,4 +1,5 @@
 mod bench;
+mod compare;
 mod report;
 
 use std::path::PathBuf;
@@ -30,6 +31,11 @@ enum Command {
         #[arg(long, value_name = "ADDRESS")]
         peer: Option<String>,
     },
+    /// Put the reports of several machines side by side, and add them up
+    Compare {
+        #[arg(required = true)]
+        reports: Vec<PathBuf>,
+    },
     /// Wait for other machines to measure the network to this one
     Listen {
         /// The address and port to listen on
@@ -48,6 +54,7 @@ fn run(cli: Cli) -> Result<()> {
             print!("{report}");
             println!("\nreport    {}", out.display());
         }
+        Command::Compare { reports } => compare::run(&reports)?,
         Command::Listen { address } => bench::net::listen(&address)?,
     }
     Ok(())

@@ -100,6 +100,10 @@ under 30 MB of memory for an idle agent.
 EEVEE at 1080p, on two Linux and one Windows machine, one of them four times
 slower than the others: 90 % by the clock, 87 % without counting the start.
 
+The round to spend less took it to 100 %, and to 107 % with 240 frames. More than
+all of them alone is possible because a graphics card waits while Blender prepares
+the next frame, and now a second Blender uses it then.
+
 ### 3. Mathematics
 
 Parameter sweeps, simulations and searches, on CPU and GPU.

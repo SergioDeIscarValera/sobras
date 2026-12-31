@@ -6,8 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/) and the versi
 
 - `sobras serve`, `join`, `machines`, `approve` and `revoke` make a pool of machines that know each other by key.
 - `sobras run` spreads a command over the pool, once for each item, and brings back what it prints and the files it makes. Machines may die in the middle.
+- What travels between machines is packed with zstd, chunk by chunk, if that makes it smaller.
 - Machines give each other the parts of a large file, instead of all asking the coordinator for all of it.
-- `sobras render` renders the frames of a Blender scene on every machine that has the same version, each with its graphics card if it has one. Blender opens the scene once on each. It stops if a file is missing or a simulation is not baked. `--video` puts the images together at the end.
+- `sobras render` renders the frames of a Blender scene on every machine that has the same version, each with its graphics card if it has one. Blender opens the scene once on each. It stops if a file is missing or a simulation is not baked. `--video` puts the images together at the end. A machine with a graphics card does two frames at once if it measures that it is faster.
 - `sobras run --warm` keeps a command open between one piece and the next.
 - `sobras bench` measures the processor, memory, disk and graphics cards of a machine, on Linux and Windows, and writes a report.
 - `sobras listen` and `sobras bench --peer` measure the network between two machines.

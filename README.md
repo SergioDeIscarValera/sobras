@@ -56,7 +56,8 @@ asks for one at a time.
   done later or somewhere else.
 - One that uses the graphics card runs alone: the memory of the card is not watched.
 - A machine that dies has its pieces done by another. If it only lost the network, it goes
-  on with them, and gives them back when it returns, unless another one ended first.
+  on with them, and gives them back when it returns, unless another one ended first. What
+  no other machine can do waits five minutes for it.
 - A piece that fails is tried twice more, on another machine if there is one.
 - A file travels once to each machine, however many pieces need it. One of 8 MB or
   more goes in parts, and the machines give them to each other on port 7629. If a
@@ -65,8 +66,9 @@ asks for one at a time.
 - Work runs behind the programs of whoever uses the machine, and none starts on
   battery. `sobras join --when-idle` also waits for the keyboard to rest.
 - `--on laptop,server` uses only those machines, by the names that `sobras machines` gives.
-- If you stop `sobras run`, or the machine with the queue restarts, the job ends. If it is
-  only the network, `sobras run` has five minutes to come back.
+- If you stop `sobras run`, or the machine with the queue restarts, the job ends. If the
+  network goes silent, `sobras run` has five minutes to come back. If its connection is
+  closed, ten seconds, because that is also how it looks when somebody stops it.
 
 ### Train several models at once
 
@@ -94,6 +96,19 @@ Face does.
 
 Two cards never give the same model to the last digit. Before you compare trainings of
 different machines, do the same one on both and see how much they differ.
+
+### Label rows with a large model
+
+To distil a model, a large one says first what it would answer to each row, and that
+takes as long as the training or longer. [examples/label.py](examples/label.py) shares out
+the rows, and each machine opens the model once:
+
+```bash
+sobras run --program torch --split 1..60000 --warm --input examples/label.py --input rows.jsonl \
+    -- label.py rows.jsonl --model Qwen/Qwen3-1.7B > labels.jsonl
+```
+
+The model has to fit in the card of each machine that takes part: `--on` chooses them.
 
 ### A range of numbers
 

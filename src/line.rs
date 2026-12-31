@@ -228,7 +228,8 @@ pub fn is_silence(error: &crate::Error) -> bool {
     matches!(kind, Some(ErrorKind::TimedOut | ErrorKind::WouldBlock))
 }
 
-fn is_network(error: &crate::Error) -> bool {
+/// Whether it was the network that failed, and trying again may help.
+pub fn is_network(error: &crate::Error) -> bool {
     use ErrorKind::*;
     let kind = error.downcast_ref::<io::Error>().map(io::Error::kind);
     let broken = [ConnectionRefused, ConnectionReset, ConnectionAborted, NotConnected, BrokenPipe];

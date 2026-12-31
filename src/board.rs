@@ -323,12 +323,21 @@ impl Work {
     }
 }
 
+struct Absent {
+    machine: Machine,
+    since: Instant,
+    /// What it was doing.
+    held: Vec<(PieceId, Held)>,
+}
+
 #[derive(Default)]
 pub struct Board {
     seats: HashMap<Key, Seat>,
-    /// What the machines that went silent were doing, with their `Machine::run`. The
-    /// network may come back, and what they have done until then is still good.
-    absent: HashMap<Key, (u64, Vec<(PieceId, Held)>)>,
+    /// The machines that went silent. The network may come back, and what they have done
+    /// until then is still good.
+    absent: HashMap<Key, Absent>,
+    /// Those of them that may still come back in time to do what nobody else can.
+    lately: Vec<Key>,
     jobs: BTreeMap<u64, Work>,
     last_job: u64,
 }
@@ -344,9 +353,9 @@ impl Board {
         if self.seats.get(&key).is_some_and(|seat| seat.machine.run != machine.run) {
             self.leave(key);
         }
-        let before = self.absent.remove(&key).filter(|(run, _)| *run == machine.run);
+        let before = self.absent.remove(&key).filter(|absent| absent.machine.run == machine.run);
         self.seats.entry(key).and_modify(|seat| seat.until = now + GONE).or_insert_with(|| Seat {
-            before: before.map(|(_, held)| held).unwrap_or_default(),
+            before: before.map(|absent| absent.held).unwrap_or_default(),
             machine,
             until: now + GONE,
             holding: HashMap::new(),
@@ -370,9 +379,9 @@ impl Board {
         self.absent.remove(&key);
     }
 
-    /// The same, but it is remembered: it may be only the network.
-    fn take_off(&mut self, key: Key) {
-        let Some(seat) = self.seats.remove(&key) else { return };
+    /// The same, and returns it with what it was doing.
+    fn take_off(&mut self, key: Key) -> Option<(Machine, Vec<(PieceId, Held)>)> {
+        let seat = self.seats.remove(&key)?;
         let mut held: Vec<_> = seat.holding.into_iter().collect();
         held.sort_unstable_by_key(|(_, held)| held.order);
         let mut load = 0;
@@ -392,9 +401,7 @@ impl Board {
             }
         }
         held.truncate(started);
-        if !held.is_empty() {
-            self.absent.insert(key, (seat.machine.run, held));
-        }
+        Some((seat.machine, held))
     }
 
     /// Gives back to a machine that was lost a piece that it never stopped doing.
@@ -844,8 +851,10 @@ impl Board {
                 let alone: Vec<usize> = work.answers.iter().filter_map(alone).collect();
                 alone.into_iter().for_each(|index| work.conclude(index));
             }
+            let away = |key| self.absent.get(key).is_some_and(|one| fits(work, key, &one.machine));
             let nobody = !self.seats.is_empty()
-                && !self.seats.iter().any(|(key, seat)| fits(work, key, &seat.machine));
+                && !self.seats.iter().any(|(key, seat)| fits(work, key, &seat.machine))
+                && !self.lately.iter().any(away);
             if nobody && work.is_open() {
                 let mut reasons: Vec<String> = self
                     .seats
@@ -880,8 +889,14 @@ impl Board {
             .map(|(key, seat)| (*key, seat.machine.clone()))
             .collect();
         for (key, _) in &gone {
-            self.take_off(*key);
+            // It may be only the network.
+            if let Some((machine, held)) = self.take_off(*key) {
+                self.absent.insert(*key, Absent { machine, since: now, held });
+            }
         }
+        self.lately.clear();
+        let lately = |absent: &&Absent| now.saturating_duration_since(absent.since) < AWAY;
+        self.lately.extend(self.absent.iter().filter(|(_, one)| lately(one)).map(|(key, _)| *key));
         let abandoned: Vec<u64> = self
             .jobs
             .iter()
@@ -1523,6 +1538,32 @@ mod tests {
             let finished = results(&mut board, number, later);
             assert_eq!((finished.len(), finished[0].host.as_deref()), (1, Some("a")));
         }
+    }
+
+    #[test]
+    fn what_only_one_machine_can_do_waits_for_it() {
+        let (mut board, now) = pair();
+        let number = board.submit(Job { hosts: vec!["a".into()], ..job(1, None) }, now);
+        let id = next(&mut board, A).unwrap().id;
+        let mut later = now + GONE + Duration::from_secs(1);
+        assert!(board.hear(B, &[], later));
+        assert_eq!(board.sweep(later).len(), 1);
+        assert!(results(&mut board, number, later).is_empty());
+        later += AWAY - Duration::from_secs(1);
+        assert!(board.hear(B, &[], later));
+        board.sweep(later);
+        assert!(results(&mut board, number, later).is_empty());
+        board.join(A, machine("a", "linux"), later);
+        assert!(board.hear(A, &[id], later) && board.unwanted(A, &[id]).is_empty());
+        // Gone again, and for good.
+        later += GONE + Duration::from_secs(1);
+        assert!(board.hear(B, &[], later));
+        board.sweep(later);
+        assert!(results(&mut board, number, later).is_empty());
+        later += AWAY;
+        assert!(board.hear(B, &[], later));
+        board.sweep(later);
+        assert!(results(&mut board, number, later)[0].result.is_err());
     }
 
     #[test]

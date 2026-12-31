@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::{IsTerminal, Write};
+use std::io::{Error, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Sender, channel};
@@ -152,7 +152,9 @@ struct Rest<'a> {
 impl Write for Rest<'_> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         let known = (*self.written - self.passed).min(bytes.len() as u64) as usize;
-        self.to.write_all(&bytes[known..])?;
+        // Whoever reads this left, or the disk is full. It is not the network that broke,
+        // and must not look like it, or it would be tried again.
+        self.to.write_all(&bytes[known..]).map_err(|error| Error::other(error.to_string()))?;
         self.passed += bytes.len() as u64;
         *self.written = self.passed.max(*self.written);
         Ok(bytes.len())

@@ -16,7 +16,7 @@ use crate::channel::{Channel, Host};
 use crate::id::Hash;
 use crate::identity::Identity;
 use crate::limits;
-use crate::line::{Line, Pool, accepted, ask, surprise};
+use crate::line::{Line, Pool, accepted, ask, is_network, surprise};
 use crate::need::{Gauge, Memory, Need, Spent, spare};
 use crate::pair::{self, Pair, Then};
 use crate::process::{self, Group};
@@ -658,7 +658,8 @@ impl Agent {
         self.insist(turns, 0.0, attempt)
     }
 
-    /// The same, for as long as it took to do what would be lost.
+    /// The same and, if it is the network that fails, for as long as it took to do what
+    /// would be lost.
     fn insist<T>(
         &self,
         turns: &[Turn],
@@ -668,9 +669,10 @@ impl Agent {
         let (mut tries, start) = (0, Instant::now());
         loop {
             tries += 1;
-            let go_on = tries < PERSISTENCE || start.elapsed().as_secs_f64() < seconds;
+            let worth = start.elapsed().as_secs_f64() < seconds;
+            let go_on = |error| tries < PERSISTENCE || worth && is_network(error);
             match attempt() {
-                Err(_) if go_on && turns.iter().any(|turn| self.holds(*turn)) => {
+                Err(error) if go_on(&error) && turns.iter().any(|turn| self.holds(*turn)) => {
                     thread::sleep(Duration::from_millis(200 * tries.min(PERSISTENCE)));
                 }
                 result => return result,

@@ -16,8 +16,6 @@ const BATCH: f64 = 0.03;
 const FIRST: u64 = 1 << 12;
 const GROWTH: f64 = 8.0;
 const TIMEOUT: Duration = Duration::from_secs(60);
-/// Bytes of the largest total.
-const CELL: u64 = 8;
 
 type Cleanup = Box<dyn FnOnce(&Device) + Send>;
 
@@ -32,6 +30,8 @@ struct Slot {
 
 pub struct Card {
     pub name: String,
+    /// Whether it takes nothing from the processor: neither memory nor power.
+    pub apart: bool,
     device: Device,
     queue: vk::Queue,
     slots: [Slot; 2],
@@ -39,6 +39,7 @@ pub struct Card {
     layout: vk::PipelineLayout,
     set: vk::DescriptorSet,
     totals: *const u8,
+    cell: u64,
     /// Numbers a second, in the last batches.
     pub speed: f64,
     most: u64,
@@ -111,8 +112,11 @@ impl Card {
             (instance.create_device(physical, &options, None)?, family)
         };
         let idle = Slot { commands: vk::CommandBuffer::null(), fence: vk::Fence::null(), count: 0 };
+        // SAFETY: the instance is alive and the card comes from it.
+        let kind = unsafe { instance.get_physical_device_properties(physical) }.device_type;
         let mut card = Self {
             name,
+            apart: kind == vk::PhysicalDeviceType::DISCRETE_GPU,
             // SAFETY: the device was made with one queue of this family.
             queue: unsafe { device.get_device_queue(family, 0) },
             device,
@@ -121,6 +125,7 @@ impl Card {
             layout: vk::PipelineLayout::null(),
             set: vk::DescriptorSet::null(),
             totals: std::ptr::null(),
+            cell: kernel.cell,
             speed: 0.0,
             most: FIRST,
             cleanup: Vec::new(),
@@ -162,7 +167,7 @@ impl Card {
                 self.slots[at] = Slot { commands, fence, count: 0 };
             }
 
-            let size = u64::from(WIDTH) * CELL;
+            let size = u64::from(WIDTH) * kernel.cell;
             let options = vk::BufferCreateInfo::default()
                 .size(size)
                 .usage(vk::BufferUsageFlags::STORAGE_BUFFER);
@@ -324,7 +329,7 @@ impl Card {
             }
         }
         // SAFETY: the memory is mapped, has these bytes, and the card ended.
-        Ok(unsafe { std::slice::from_raw_parts(self.totals, filled as usize * CELL as usize) })
+        Ok(unsafe { std::slice::from_raw_parts(self.totals, filled as usize * self.cell as usize) })
     }
 }
 

@@ -82,7 +82,7 @@ enum Command {
     },
     /// Run a command on the pool, once for each item
     Run(Run),
-    /// Do a function for every number of a range, on the graphics cards of the pool
+    /// Do a function for every number of a range, on the graphics cards and processors of the pool
     Compute(Compute),
     /// Render a Blender scene on every machine that has the same Blender
     Render(Render),

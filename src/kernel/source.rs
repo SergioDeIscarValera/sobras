@@ -3,8 +3,8 @@
 
 use naga::back::spv;
 use naga::proc::{BoundsCheckPolicies, BoundsCheckPolicy};
-use naga::valid::{Capabilities, ValidationFlags, Validator};
-use naga::{Module, ScalarKind, TypeInner};
+use naga::valid::{Capabilities, FunctionInfo, ModuleInfo, ValidationFlags, Validator};
+use naga::{Block, Expression, Function, Handle, Module, ScalarKind, Statement, TypeInner};
 
 use crate::Result;
 use crate::join::Join;
@@ -47,7 +47,14 @@ impl Kind {
 }
 
 pub struct Kernel {
+    /// For the cards.
     pub words: Vec<u32>,
+    /// Bytes of each of the totals that a card keeps.
+    pub cell: u64,
+    /// For the processor: only what was written, and which function it is.
+    pub module: Module,
+    pub info: ModuleInfo,
+    pub value: Handle<Function>,
     pub kind: Kind,
     pub join: Join,
     pub uses_f64: bool,
@@ -69,13 +76,28 @@ pub struct Batch {
 
 /// Turns a kernel into what a card runs, or says what is wrong with it.
 pub fn compile(text: &str, name: &str, join: Join) -> Result<Kernel> {
-    let kind = kind_of(&parse(text, name)?)?;
+    let written = parse(text, name)?;
+    let (value, kind) = kind_of(&written)?;
     let total = kind.total(join);
     let step = match join {
         Join::Sum => "total += next;",
         Join::Min => "total = min(total, next);",
         Join::Max => "total = max(total, next);",
     };
+    // Long numbers are added in 128 bits, which are never full.
+    let long = matches!(kind, Kind::U64 | Kind::I64) && join == Join::Sum;
+    let (total, step) =
+        if long { ("sobras_long", "total = sobras_add(total, next);") } else { (total, step) };
+    let high = if kind == Kind::I64 { "bitcast<u64>(x >> 63u)" } else { "0lu" };
+    let own = if kind == Kind::I64 { "i64" } else { "u64" };
+    let helpers = format!(
+        "fn sobras_long(x: {own}) -> vec2<u64> {{ return vec2<u64>(bitcast<u64>(x), {high}); }}
+        fn sobras_add(x: vec2<u64>, y: vec2<u64>) -> vec2<u64> {{
+            let low = x.x + y.x;
+            return vec2<u64>(low, x.y + y.y + select(0lu, 1lu, low < y.x));
+        }}"
+    );
+    let helpers = if long { helpers.as_str() } else { "" };
     // What a sum of short numbers loses by rounding is kept too.
     let careful = kind == Kind::F32 && join == Join::Sum;
     let keep = if careful {
@@ -91,9 +113,14 @@ pub fn compile(text: &str, name: &str, join: Join) -> Result<Kernel> {
             sobras_totals[id.x] = total;"
         )
     };
-    let cell = if careful { "vec2<f32>" } else { total };
+    let cell = match (careful, long) {
+        (true, _) => "vec2<f32>",
+        (_, true) => "vec2<u64>",
+        _ => total,
+    };
     let whole = format!(
         "{text}
+        {helpers}
         struct SobrasSpan {{ first: u64, rounds: u32, rest: u32, filled: u32 }}
         var<immediate> sobras_span: SobrasSpan;
         @group(0) @binding(0) var<storage, read_write> sobras_totals: array<{cell}>;
@@ -112,9 +139,19 @@ pub fn compile(text: &str, name: &str, join: Join) -> Result<Kernel> {
         }}"
     );
     let module = parse(&whole, name)?;
-    let info = Validator::new(ValidationFlags::all(), ALLOWED)
-        .validate(&module)
-        .map_err(|error| error.emit_to_string_with_path(&whole, name))?;
+    let validate = |module: &Module, text: &str| {
+        let valid = Validator::new(ValidationFlags::all(), ALLOWED).validate(module);
+        valid.map_err(|error| error.emit_to_string_with_path(text, name))
+    };
+    let known = validate(&written, text)?;
+    if written.functions.iter().any(|(at, one)| lends_a_part(&written, one, &known[at], &one.body))
+    {
+        return Err(format!(
+            "{name}: a function can take a pointer to a variable, but not to a part of one"
+        )
+        .into());
+    }
+    let info = validate(&module, &whole)?;
     let unchecked = BoundsCheckPolicy::Unchecked;
     let options = spv::Options {
         lang_version: (1, 3),
@@ -135,7 +172,10 @@ pub fn compile(text: &str, name: &str, join: Join) -> Result<Kernel> {
             scalar.is_some_and(|scalar| scalar.kind == ScalarKind::Float && scalar.width == width)
         })
     };
-    Ok(Kernel { words, kind, join, uses_f64: uses(8), uses_f16: uses(2) })
+    let (uses_f64, uses_f16) = (uses(8), uses(2));
+    let cell = if long { 16 } else { 8 };
+    let (module, info) = (written, known);
+    Ok(Kernel { words, cell, module, info, value, kind, join, uses_f64, uses_f16 })
 }
 
 fn parse(text: &str, name: &str) -> Result<Module> {
@@ -144,10 +184,29 @@ fn parse(text: &str, name: &str) -> Result<Module> {
     front.parse(&text).map_err(|error| error.emit_to_string_with_path(&text, name).into())
 }
 
-fn kind_of(module: &Module) -> Result<Kind> {
+/// Whether a function is called with a pointer to a part of a variable. The
+/// cards have no way to do it, and naga stops the program instead of saying so.
+fn lends_a_part(module: &Module, function: &Function, info: &FunctionInfo, block: &Block) -> bool {
+    let within = |block| lends_a_part(module, function, info, block);
+    let is_part = |of: Handle<Expression>| {
+        let part = &function.expressions[of];
+        matches!(part, Expression::Access { .. } | Expression::AccessIndex { .. })
+            && info[of].ty.inner_with(&module.types).pointer_space().is_some()
+    };
+    block.iter().any(|statement| match statement {
+        Statement::Block(block) => within(block),
+        Statement::If { accept, reject, .. } => within(accept) || within(reject),
+        Statement::Switch { cases, .. } => cases.iter().any(|case| within(&case.body)),
+        Statement::Loop { body, continuing, .. } => within(body) || within(continuing),
+        Statement::Call { arguments, .. } => arguments.iter().any(|one| is_part(*one)),
+        _ => false,
+    })
+}
+
+fn kind_of(module: &Module) -> Result<(Handle<Function>, Kind)> {
     let wanted = "a kernel is a function: fn value(n: u64) -> u64, or -> u32, i32, i64, f32 or f64";
     let named = |name: &Option<String>| name.as_deref() == Some("value");
-    let (_, value) = module.functions.iter().find(|(_, one)| named(&one.name)).ok_or(wanted)?;
+    let (at, value) = module.functions.iter().find(|(_, one)| named(&one.name)).ok_or(wanted)?;
     let scalar = |kind| match module.types[kind].inner {
         TypeInner::Scalar(scalar) => Some((scalar.kind, scalar.width)),
         _ => None,
@@ -157,7 +216,7 @@ fn kind_of(module: &Module) -> Result<Kind> {
         return Err(wanted.into());
     }
     let result = value.result.as_ref().and_then(|result| scalar(result.ty)).ok_or(wanted)?;
-    Ok(match result {
+    let kind = match result {
         (ScalarKind::Uint, 4) => Kind::U32,
         (ScalarKind::Uint, 8) => Kind::U64,
         (ScalarKind::Sint, 4) => Kind::I32,
@@ -165,7 +224,8 @@ fn kind_of(module: &Module) -> Result<Kind> {
         (ScalarKind::Float, 4) => Kind::F32,
         (ScalarKind::Float, 8) => Kind::F64,
         _ => return Err(wanted.into()),
-    })
+    };
+    Ok((at, kind))
 }
 
 #[cfg(test)]
@@ -182,6 +242,7 @@ mod tests {
                 let kernel = kernel.unwrap_or_else(|error| panic!("{name}, {join:?}: {error}"));
                 assert_eq!(kernel.words[0], 0x0723_0203);
                 assert_eq!(kernel.uses_f64, name == "f64");
+                assert!(crate::kernel::processor::Processor::new(&kernel).is_ok());
             }
         }
     }
@@ -191,6 +252,10 @@ mod tests {
         let wrong = |text: &str| compile(text, "my.wgsl", Join::Sum).err().unwrap().to_string();
         let error = wrong("fn value(n: u64) -> u64 {\n    return m;\n}");
         assert!(error.contains("my.wgsl:2:12"), "{error}");
+        let part = "struct Two { x: u32, y: u32 }
+            fn add(x: ptr<function, u32>) { *x += 1u; }
+            fn value(n: u64) -> u32 { var v = Two(1u, 2u); add(&v.x); return v.x; }";
+        assert!(wrong(part).contains("to a part of one"));
         assert!(wrong("fn other(n: u64) -> u64 { return n; }").contains("fn value"));
         assert!(wrong("fn value(n: u32) -> u32 { return n; }").contains("fn value"));
         assert!(wrong("fn value(n: u64) -> bool { return true; }").contains("fn value"));

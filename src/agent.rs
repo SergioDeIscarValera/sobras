@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -20,6 +20,10 @@ use crate::store::{Blob, Named, Store, blob_of, inside, walk};
 const SHORT: u64 = 16 * 1024;
 /// How many times to try what the network may have broken.
 const PERSISTENCE: u64 = 10;
+/// Results in one message, which each may have twice `SHORT` of text.
+const MOST_TOLD: usize = 500;
+/// How often to look at the battery and the keyboard.
+const LOOK: Duration = Duration::from_secs(5);
 
 pub struct Limits {
     pub on_battery: bool,
@@ -35,8 +39,12 @@ pub struct Agent {
     /// What it has in hand, with the command once it runs.
     held: Mutex<HashMap<PieceId, Hold>>,
     turns: AtomicU64,
-    /// Two pieces of one job want the same files: the second waits for the first.
-    fetching: Mutex<()>,
+    /// What the coordinator has to know, and a bell for whoever tells it.
+    untold: Mutex<Vec<(Turn, News)>>,
+    bell: Condvar,
+    /// The files of the jobs in hand. Two pieces of one job want the same: the
+    /// second waits for the first.
+    fetching: Mutex<HashMap<u64, Arc<Vec<Named>>>>,
     /// Two programs with one key would take the work from each other.
     _alone: File,
 }
@@ -53,6 +61,11 @@ struct Hold {
 struct Turn {
     id: PieceId,
     turn: u64,
+}
+
+enum News {
+    Exited,
+    Done(Outcome),
 }
 
 /// Removes the folder of a piece however it ends.
@@ -94,6 +107,8 @@ impl Agent {
             limits,
             held: Mutex::default(),
             turns: AtomicU64::new(0),
+            untold: Mutex::default(),
+            bell: Condvar::new(),
             fetching: Mutex::default(),
             _alone: alone,
         }))
@@ -103,6 +118,8 @@ impl Agent {
     pub fn run(self: Arc<Self>) -> ! {
         let agent = self.clone();
         process::when_stopped(move || agent.leave());
+        let agent = self.clone();
+        thread::spawn(move || agent.report());
         let mut said = String::new();
         loop {
             let error = self.attend().expect_err("it only returns when something fails");
@@ -139,9 +156,14 @@ impl Agent {
             reply => accepted(reply)?,
         };
         eprintln!("in the pool, with {} threads", self.machine.threads);
-        let mut paused = None;
+        let (mut paused, mut looked) = (None, None::<Instant>);
         loop {
-            let reason = limits::reason(self.limits.on_battery, self.limits.when_used);
+            let reason = if looked.is_none_or(|looked| looked.elapsed() > LOOK) {
+                looked = Some(Instant::now());
+                limits::reason(self.limits.on_battery, self.limits.when_used)
+            } else {
+                paused
+            };
             if reason != paused {
                 match reason {
                     Some(reason) => eprintln!("taking no more work: {reason}"),
@@ -191,24 +213,57 @@ impl Agent {
         let turn = Turn { id: piece.id, turn };
         let outcome =
             self.work(piece, turn).unwrap_or_else(|error| Outcome::Unable(error.to_string()));
-        if self.holds(turn) {
-            let report = Request::Done { id: piece.id, outcome };
-            // If it does not get there, the coordinator gives the piece to another.
-            let _ = self.persist(turn, || self.line.ask(&report));
-        }
-        let mut held = self.held();
-        if held.get(&piece.id).is_some_and(|hold| hold.turn == turn.turn) {
-            held.remove(&piece.id);
+        self.tell(turn, News::Done(outcome));
+    }
+
+    fn tell(&self, turn: Turn, news: News) {
+        self.untold.lock().expect("a list is never left broken").push((turn, news));
+        self.bell.notify_one();
+    }
+
+    /// Tells the coordinator what ended. While a message is on its way, the
+    /// news for the next one gather.
+    fn report(&self) {
+        loop {
+            let mut untold = self.untold.lock().expect("a list is never left broken");
+            while untold.is_empty() {
+                untold = self.bell.wait(untold).expect("a list is never left broken");
+            }
+            let count = untold.len().min(MOST_TOLD);
+            let news: Vec<_> = untold.drain(..count).collect();
+            drop(untold);
+            let (mut exited, mut done, mut ended) = (Vec::new(), Vec::new(), Vec::new());
+            for (turn, news) in news.into_iter().filter(|(turn, _)| self.holds(*turn)) {
+                match news {
+                    News::Exited => exited.push(turn.id),
+                    News::Done(outcome) => {
+                        done.push((turn.id, outcome));
+                        ended.push(turn);
+                    }
+                }
+            }
+            if exited.is_empty() && done.is_empty() {
+                continue;
+            }
+            let report = Request::Report { exited, done };
+            // If it does not get there, the coordinator gives the pieces to others.
+            let _ = self.persist(&ended, || self.line.ask(&report));
+            let mut held = self.held();
+            for Turn { id, turn } in ended {
+                if held.get(&id).is_some_and(|hold| hold.turn == turn) {
+                    held.remove(&id);
+                }
+            }
         }
     }
 
-    /// Tries again what fails, while the piece is still wanted.
-    fn persist<T>(&self, turn: Turn, mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    /// Tries again what fails, while any of these pieces is still wanted.
+    fn persist<T>(&self, turns: &[Turn], mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
         let mut tries = 0;
         loop {
             tries += 1;
             match attempt() {
-                Err(_) if tries < PERSISTENCE && self.holds(turn) => {
+                Err(_) if tries < PERSISTENCE && turns.iter().any(|turn| self.holds(*turn)) => {
                     thread::sleep(Duration::from_millis(200 * tries));
                 }
                 result => return result,
@@ -220,7 +275,7 @@ impl Agent {
         let scratch = Scratch(self.work.join(turn.turn.to_string()));
         let folder = scratch.0.join("piece");
         fs::create_dir_all(&folder)?;
-        self.furnish(turn, piece, &folder)?;
+        let inputs = self.furnish(turn, piece, &folder)?;
 
         let printed = [scratch.0.join("output"), scratch.0.join("errors")];
         let start = Instant::now();
@@ -240,7 +295,7 @@ impl Agent {
         if !self.holds(turn) {
             return Err("it was no longer wanted".into());
         }
-        let given: HashSet<&str> = piece.inputs.iter().map(|input| input.name.as_str()).collect();
+        let given: HashSet<&str> = inputs.iter().map(|input| input.name.as_str()).collect();
         let mut made = walk(&folder)?;
         made.retain(|(name, _)| !given.contains(name.as_str()));
         let mut long = false;
@@ -249,14 +304,14 @@ impl Agent {
         }
         // With files to send, its threads are free long before the piece is done.
         if long || !made.is_empty() {
-            let _ = self.line.ask(&Request::Exited(piece.id));
+            self.tell(turn, News::Exited);
         }
         let made = made
             .into_iter()
             .map(|(name, path)| Ok((Named { name, blob: blob_of(&path)? }, path)))
             .collect::<Result<Vec<_>>>()?;
         let files = made.iter().map(|(file, path)| (&file.blob, path.as_path()));
-        self.persist(turn, || self.line.put_missing(files.clone()))
+        self.persist(&[turn], || self.line.put_missing(files.clone()))
             .map_err(|error| format!("cannot send the files: {error}"))?;
         let [output, errors] = printed.map(|path| self.printed(turn, &path));
         let files = made.into_iter().map(|(file, _)| file).collect();
@@ -264,15 +319,27 @@ impl Agent {
     }
 
     /// Puts the files of a piece where its command will look for them.
-    fn furnish(&self, turn: Turn, piece: &Piece, folder: &Path) -> Result<()> {
-        if piece.inputs.is_empty() {
-            return Ok(());
+    fn furnish(&self, turn: Turn, piece: &Piece, folder: &Path) -> Result<Arc<Vec<Named>>> {
+        if !piece.inputs {
+            return Ok(Arc::default());
         }
         // Until they are in place, or another piece could remove them to make room.
-        let _turn = self.fetching.lock().expect("nothing is behind this lock");
-        self.persist(turn, || {
+        let mut known = self.fetching.lock().expect("the lists are never left broken");
+        let inputs = match known.get(&piece.id.job) {
+            Some(inputs) => inputs.clone(),
+            None => {
+                let ask = || self.line.ask(&Request::Inputs(piece.id.job));
+                let Reply::Inputs(inputs) = self.persist(&[turn], ask)? else {
+                    return Err(surprise());
+                };
+                let held = self.held();
+                known.retain(|job, _| held.keys().any(|id| id.job == *job));
+                known.entry(piece.id.job).or_insert(Arc::new(inputs)).clone()
+            }
+        };
+        self.persist(&[turn], || {
             let mut asked = HashSet::new();
-            let blobs = piece.inputs.iter().map(|input| &input.blob);
+            let blobs = inputs.iter().map(|input| &input.blob);
             let missing: Vec<&Blob> = blobs
                 .filter(|blob| !self.store.has(&blob.hash) && asked.insert(blob.hash))
                 .collect();
@@ -281,11 +348,12 @@ impl Agent {
             })
         })
         .map_err(|error| format!("cannot bring its files: {error}"))?;
-        self.store.trim(|| piece.inputs.iter().map(|input| input.blob.hash).collect())?;
-        for input in &piece.inputs {
+        self.store.trim(|| inputs.iter().map(|input| input.blob.hash).collect())?;
+        for input in inputs.iter() {
             self.store.place(&input.blob.hash, &inside(folder, &input.name)?)?;
         }
-        Ok(())
+        drop(known);
+        Ok(inputs)
     }
 
     fn printed(&self, turn: Turn, path: &Path) -> Result<Printed> {
@@ -296,7 +364,7 @@ impl Agent {
         }
         let blob = blob_of(path)?;
         let file = std::iter::once((&blob, path));
-        self.persist(turn, || self.line.put_missing(file.clone()))?;
+        self.persist(&[turn], || self.line.put_missing(file.clone()))?;
         Ok(Printed::Stored(blob))
     }
 }

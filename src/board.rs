@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::id::{Hash, Key};
 use crate::protocol::{Finished, Job, Machine, Outcome, Piece, PieceId, Printed};
+use crate::store::Named;
 
 /// After this long without a word, a machine is gone, and so is whoever
 /// waited for a job.
@@ -190,6 +191,10 @@ impl Board {
         self.last_job
     }
 
+    pub fn inputs(&self, job: u64) -> Option<&Vec<Named>> {
+        self.jobs.get(&job).map(|work| &work.job.inputs)
+    }
+
     pub fn cancel(&mut self, job: u64) {
         self.jobs.remove(&job);
         for seat in self.seats.values_mut() {
@@ -264,7 +269,7 @@ impl Board {
             let piece = Piece {
                 id,
                 command: work.job.command.iter().map(|word| word.replace("{}", item)).collect(),
-                inputs: work.job.inputs.clone(),
+                inputs: !work.job.inputs.is_empty(),
                 threads,
             };
             let seat = self.seats.get_mut(&key)?;
@@ -367,6 +372,16 @@ impl Board {
         gone
     }
 
+    /// Whether there is anything to tell of a job after the first `seen`, and
+    /// whether it is as much as there will be, or as fits.
+    pub fn news(&mut self, job: u64, seen: usize, now: Instant) -> Option<(bool, bool)> {
+        let work = self.jobs.get_mut(&job)?;
+        work.watched = now;
+        let known = work.seen + work.finished.len();
+        let new = known.saturating_sub(seen);
+        Some((new > 0, new >= BATCH || known == work.pieces.len()))
+    }
+
     /// What finished in a job after the first `seen`, and how many run now.
     pub fn watch(&mut self, job: u64, seen: usize, now: Instant) -> Option<(Vec<Finished>, usize)> {
         let work = self.jobs.get_mut(&job)?;
@@ -406,7 +421,7 @@ fn fits(work: &Work, key: &Key, machine: &Machine) -> bool {
 mod tests {
     use super::*;
     use crate::id::Id;
-    use crate::store::{Blob, Named};
+    use crate::store::Blob;
 
     const A: Key = Id([1; 32]);
     const B: Key = Id([2; 32]);

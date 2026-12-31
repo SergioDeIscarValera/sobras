@@ -41,7 +41,8 @@ pub struct PieceId {
 pub struct Piece {
     pub id: PieceId,
     pub command: Vec<String>,
-    pub inputs: Vec<Named>,
+    /// Whether it needs files. Which ones is asked once for the whole job.
+    pub inputs: bool,
     pub threads: usize,
 }
 
@@ -102,13 +103,14 @@ pub enum Request {
         /// It wants no more for now, and only asks whether to go on.
         paused: bool,
     },
-    /// The command ended and its threads are free, but its files are still on the way.
-    Exited(PieceId),
-    Done {
-        id: PieceId,
-        outcome: Outcome,
+    Report {
+        /// The command ended and its threads are free, but its files are still on the way.
+        exited: Vec<PieceId>,
+        done: Vec<(PieceId, Outcome)>,
     },
     Leave,
+    /// The files that each piece of a job needs.
+    Inputs(u64),
 
     /// Which of these files does the coordinator lack?
     Lacks(Vec<Hash>),
@@ -146,6 +148,7 @@ pub enum Reply {
         /// Pieces it holds that are no longer wanted.
         drop: Vec<PieceId>,
     },
+    Inputs(Vec<Named>),
     Lacking(Vec<Hash>),
     /// The bytes follow.
     Bytes(Blob),

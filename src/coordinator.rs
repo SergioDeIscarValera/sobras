@@ -22,9 +22,13 @@ use crate::store::Store;
 /// How long a question may wait for news. Shorter than `board::GONE`, because
 /// asking again is also how a machine says that it is alive.
 const PATIENCE: Duration = Duration::from_secs(2);
+/// How long results wait for others, so that short pieces share a message.
+const GATHERING: Duration = Duration::from_millis(50);
 const MOST_CALLS: usize = 1024;
 /// Strangers that asked to join and are remembered until somebody approves them.
 const MOST_WAITING: usize = 100;
+
+const NO_JOB: &str = "that job is no longer here";
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Member {
@@ -234,15 +238,17 @@ impl Coordinator {
                 Reply::Ok
             }
             Request::Next { holding, paused } => self.next(peer, &holding, paused),
-            Request::Exited(id) => {
-                self.board().exited(peer, id);
+            Request::Report { exited, done } => {
+                let mut board = self.board();
+                exited.into_iter().for_each(|id| board.exited(peer, id));
+                done.into_iter().for_each(|(id, outcome)| board.done(peer, id, outcome));
+                drop(board);
                 self.news.notify_all();
                 Reply::Ok
             }
-            Request::Done { id, outcome } => {
-                self.board().done(peer, id, outcome);
-                self.news.notify_all();
-                Reply::Ok
+            Request::Inputs(job) => {
+                let board = self.board();
+                Reply::Inputs(board.inputs(job).ok_or(NO_JOB)?.clone())
             }
             Request::Leave => {
                 self.board().leave(peer);
@@ -301,15 +307,13 @@ impl Coordinator {
         let start = Instant::now();
         let mut board = self.board();
         loop {
-            let news = board.watch(job, seen, Instant::now());
-            let (finished, running) = news.ok_or("that job is no longer here")?;
-            let left = PATIENCE.saturating_sub(start.elapsed());
-            if !finished.is_empty() || left.is_zero() {
-                return Ok(Reply::Progress {
-                    finished,
-                    running,
-                    machines: board.machines().count(),
-                });
+            let (some, ready) = board.news(job, seen, Instant::now()).ok_or(NO_JOB)?;
+            let patience = if some { GATHERING } else { PATIENCE };
+            let left = patience.saturating_sub(start.elapsed());
+            if ready || left.is_zero() {
+                let (finished, running) = board.watch(job, seen, Instant::now()).ok_or(NO_JOB)?;
+                let machines = board.machines().count();
+                return Ok(Reply::Progress { finished, running, machines });
             }
             board = self.news.wait_timeout(board, left).expect("the board is never left broken").0;
         }

@@ -1,7 +1,8 @@
 //! The machine that works: it asks for pieces, runs them and sends what they made.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
+use std::io::{Seek, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -19,7 +20,7 @@ use crate::line::{Line, Pool, accepted, ask, surprise};
 use crate::need::{Gauge, Memory, Need, Spent, spare};
 use crate::pair::{self, Pair, Then};
 use crate::process::{self, Group};
-use crate::programs::BLENDER;
+use crate::programs::{BLENDER, SOBRAS, VERSION};
 use crate::protocol::{Machine, Outcome, PORT, Piece, PieceId, Printed, Reply, Request};
 use crate::share::{self, LARGE, Share};
 use crate::store::{Blob, Named, Store, blob_of, inside, walk};
@@ -250,7 +251,10 @@ impl Agent {
                 os: std::env::consts::OS.into(),
                 threads,
                 run,
-                programs: BTreeMap::from([(BLENDER.into(), blenders.keys().cloned().collect())]),
+                programs: BTreeMap::from([
+                    (BLENDER.into(), blenders.keys().cloned().collect()),
+                    (SOBRAS.into(), BTreeSet::from([VERSION.into()])),
+                ]),
                 port,
                 memory: total - spare(total).min(total),
             },
@@ -748,7 +752,10 @@ impl Agent {
         }
         let need = if ended.is_ok() { warm.count(seconds) } else { None };
         if let Ok(0) = ended {
+            // Only what it said that is for whoever asked.
             output.set_len(0)?;
+            output.rewind()?;
+            output.write_all(warm.said())?;
         } else {
             std::io::copy(&mut File::open(&warm.errors)?, &mut errors)?;
         }
@@ -789,7 +796,12 @@ impl Agent {
     fn command(&self, piece: &Piece) -> Result<Vec<String>> {
         let mut command = piece.command.clone();
         if let (Some(program), Some(first)) = (&piece.program, command.first_mut()) {
-            let path = self.blenders.get(&program.version).filter(|_| program.name == BLENDER);
+            let own = std::env::current_exe().ok().filter(|_| program.version == VERSION);
+            let path = match program.name.as_str() {
+                BLENDER => self.blenders.get(&program.version),
+                SOBRAS => own.as_ref(),
+                _ => None,
+            };
             let path = path.and_then(|path| path.to_str());
             *first = path.ok_or("it is not the version that was asked for")?.into();
         }

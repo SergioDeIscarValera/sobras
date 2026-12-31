@@ -63,6 +63,7 @@ asks for one at a time.
 - What travels between machines is packed with zstd if that makes it smaller.
 - Work runs behind the programs of whoever uses the machine, and none starts on
   battery. `sobras join --when-idle` also waits for the keyboard to rest.
+- `--on laptop,server` uses only those machines, by the names that `sobras machines` gives.
 - If you stop `sobras run`, or the machine with the queue restarts, the job ends.
 
 ### A range of numbers
@@ -80,6 +81,34 @@ the first number and the last of a piece.
 `min` or `max`. Whole numbers are exact. The last digits of the others may change from
 one time to the next, because the pieces are never the same. Without `--join`, what they
 print comes out in the order of the range. If a piece fails there is no result.
+
+### On the graphics cards
+
+```wgsl
+// kernels/collatz.wgsl has a faster one
+fn value(n: u64) -> u32 {
+    var x = n;
+    var steps = 0u;
+    while x > 1lu {
+        if (x & 1lu) == 0lu { x = x >> 1u; } else { x = 3lu * x + 1lu; }
+        steps++;
+    }
+    return steps;
+}
+```
+
+```bash
+sobras compute collatz.wgsl 1..1e12                # the sum of all of them
+sobras compute collatz.wgsl 1..1e12 --join max
+```
+
+A kernel is a function of a number, in [WGSL](https://www.w3.org/TR/WGSL/) with numbers of
+64 bits. Every card of every machine does its part, NVIDIA, AMD or Intel, on Linux or
+Windows, with the driver it already has. A mistake in the kernel is told before it is sent.
+
+It gives back `u32`, `i32`, `u64`, `i64`, `f32` or `f64`. A sum of whole numbers is exact as
+long as what one card adds in each of its 262144 places, in one piece, fits in 64 bits. Many
+Intel cards have no `f64`, and stay out of a kernel that uses it.
 
 `sobras join` works while its window is open. It does not install itself yet.
 

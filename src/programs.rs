@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub const BLENDER: &str = "blender";
+/// This same program, which does the pieces of a kernel. All have to agree on how.
+pub const SOBRAS: &str = "sobras";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Every version of Blender here, with where it is: those it is told about,
 /// the one in PATH and, on Windows, those that its installer left.

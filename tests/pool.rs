@@ -305,6 +305,25 @@ fn a_command_that_stays_open_does_every_piece() {
     assert_eq!(turns.collect::<Vec<_>>(), ["1", "2", "3", "4", "1", "1", "2", "3"]);
 }
 
+/// It says that it cannot, and that is not a failure of the pieces.
+#[cfg(unix)]
+#[test]
+fn a_command_that_stays_open_may_leave_its_pieces_to_others() {
+    let pool = Pool::with(&["a"]);
+    let run = ["run", "--split", "9", "--warm", "--join", "sum", "--"];
+    let ask = |script| pool.owner(&[&run[..], &shell(script)].concat());
+    let output = ask("echo @sobras unable there is no card; read -r line");
+    assert!(!output.status.success());
+    assert!(text(&output.stderr).contains("there is no card"), "{}", text(&output.stderr));
+    let output = ask(
+        "echo @sobras ready; while read -r line; do echo no; echo @sobras print 1 2; echo @sobras 0; done",
+    );
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let output = text(&output.stdout);
+    let [one, two] = output.split_whitespace().collect::<Vec<_>>()[..] else { panic!("{output}") };
+    assert_eq!(one.parse::<u32>().unwrap() * 2, two.parse::<u32>().unwrap());
+}
+
 /// With a program that says what Blender would, because CI has none.
 #[cfg(unix)]
 #[test]

@@ -11,6 +11,7 @@ use sobras::id::Key;
 use sobras::identity::{Identity, home};
 use sobras::items::Items;
 use sobras::join::Join;
+use sobras::kernel::{self, Search};
 use sobras::line::{Line, Pool, surprise};
 use sobras::pair;
 use sobras::programs::{self, BLENDER};
@@ -81,6 +82,8 @@ enum Command {
     },
     /// Run a command on the pool, once for each item
     Run(Run),
+    /// Do a function for every number of a range, on the graphics cards of the pool
+    Compute(Compute),
     /// Render a Blender scene on every machine that has the same Blender
     Render(Render),
     /// Measure this machine and write a report
@@ -103,6 +106,9 @@ enum Command {
     /// Say how much memory the graphics cards have, and how much is free
     #[command(name = pair::CARDS, hide = true)]
     Cards,
+    /// Do the pieces of a kernel, told one by one
+    #[command(name = kernel::WORK, hide = true)]
+    Kernel { kernel: PathBuf, join: Join },
     /// Wait for other machines to measure the network to this one
     Listen {
         /// The address and port to listen on
@@ -138,6 +144,9 @@ struct Run {
     /// Only on machines with this system: linux, windows or macos
     #[arg(long)]
     os: Option<String>,
+    /// Only on these machines, by the names that `sobras machines` gives: one,other
+    #[arg(long, value_delimiter = ',', value_name = "MACHINE")]
+    on: Vec<String>,
     /// The command stays open: it prints `@sobras ready`, reads one piece in each
     /// line, {"item": "7", "folder": "/for/its/files"}, and answers `@sobras 0`
     #[arg(long)]
@@ -148,6 +157,23 @@ struct Run {
     /// The command, with {} where the item goes
     #[arg(last = true, required = true)]
     command: Vec<String>,
+}
+
+#[derive(Args)]
+struct Compute {
+    /// A file in WGSL with a function: fn value(n: u64) -> u64, or -> u32, i32, i64, f32 or f64
+    kernel: PathBuf,
+    /// The numbers: 1..1e12, or 1e12 for the first ones from 0
+    range: Span,
+    /// How to put together the values
+    #[arg(long, value_enum, default_value = "sum")]
+    join: Join,
+    /// Only on these machines, by the names that `sobras machines` gives: one,other
+    #[arg(long, value_delimiter = ',', value_name = "MACHINE")]
+    on: Vec<String>,
+    /// How many more times to try a piece that fails
+    #[arg(long, default_value_t = 2)]
+    retries: u32,
 }
 
 #[derive(Args)]
@@ -169,6 +195,9 @@ struct Render {
     /// The version of Blender [default: the one that most machines have]
     #[arg(long, value_name = "VERSION")]
     blender: Option<String>,
+    /// Only on these machines, by the names that `sobras machines` gives: one,other
+    #[arg(long, value_delimiter = ',', value_name = "MACHINE")]
+    on: Vec<String>,
     /// Render even if files that the scene uses are missing, or a simulation is not baked
     #[arg(long)]
     incomplete: bool,
@@ -223,8 +252,10 @@ fn machines() -> Result<()> {
 }
 
 fn run(cli: Cli) -> Result<bool> {
-    if !matches!(cli.command, Command::Compare { .. } | Command::Machines | Command::Cards)
-        && !awake::stay()
+    if !matches!(
+        cli.command,
+        Command::Compare { .. } | Command::Machines | Command::Cards | Command::Kernel { .. }
+    ) && !awake::stay()
     {
         eprintln!("this machine may go to sleep in the middle: keep it unlocked");
     }
@@ -267,6 +298,7 @@ fn run(cli: Cli) -> Result<bool> {
                 threads: run.threads,
                 measured: run.threads.is_none() && !run.alone,
                 os: run.os,
+                hosts: run.on,
                 program: None,
                 warm: run.warm,
                 pairs: false,
@@ -274,6 +306,11 @@ fn run(cli: Cli) -> Result<bool> {
             };
             return submit::run(Arc::new(line()?), order);
         }
+        Command::Compute(Compute { kernel, range, join, on, retries }) => {
+            let search = Search { kernel, range, join, hosts: on, retries };
+            return kernel::run(Arc::new(line()?), search);
+        }
+        Command::Kernel { kernel, join } => kernel::work(&kernel, join)?,
         Command::Render(shot) => {
             let shot = Shot {
                 scene: shot.scene,
@@ -284,6 +321,7 @@ fn run(cli: Cli) -> Result<bool> {
                 version: shot.blender,
                 incomplete: shot.incomplete,
                 retries: shot.retries,
+                hosts: shot.on,
             };
             return render::run(Arc::new(line()?), shot);
         }

@@ -1,0 +1,23 @@
+[package]
+name = "sobras"
+version = "0.0.0"
+edition = "2024"
+description = "One place to send heavy work, made of the computers you already have"
+license = "MIT"
+repository = "https://github.com/SergioDeIscarValera/sobras"
+publish = false
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

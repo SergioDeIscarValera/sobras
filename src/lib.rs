@@ -3,6 +3,7 @@ pub mod awake;
 pub mod bench;
 pub mod board;
 pub mod channel;
+mod check;
 pub mod compare;
 pub mod coordinator;
 pub mod id;

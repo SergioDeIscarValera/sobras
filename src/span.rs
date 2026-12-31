@@ -185,6 +185,12 @@ impl Slicer {
         self.paces.get(key).map(|pace| pace.start + count as f64 / pace.speed)
     }
 
+    /// The numbers that a machine does in this time, if it is known.
+    pub fn within(&self, key: &Key, seconds: f64) -> Option<u64> {
+        let pace = self.paces.get(key)?;
+        Some(((pace.speed * (seconds - pace.start).max(0.0)) as u64).max(1))
+    }
+
     pub fn take(&mut self, count: u64) -> Span {
         self.rest.take(count)
     }

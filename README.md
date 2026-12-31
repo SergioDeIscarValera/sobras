@@ -112,6 +112,15 @@ It gives back `u32`, `i32`, `u64`, `i64`, `f32` or `f64`. A sum of whole numbers
 exact. Many Intel cards have no `f64`, and leave a kernel that uses it to the processor,
 which does not do `f16`, nor a few functions such as `refract` or `pack4x8snorm`.
 
+### To catch wrong results
+
+A machine that is too hot, or with bad memory, may give a wrong number and not know it.
+With `--check 5`, 5 % of what each machine does is done by another one too, and compared.
+If they differ a third one decides, or both do it again if there is none. The one that was
+wrong gets no more pieces, and is named at the end: what it did alone may be wrong as well.
+It works in `run` and in `compute`, and numbers with decimals may differ in 1 part in 10000,
+because each card rounds in its own way.
+
 `sobras join` works while its window is open. It does not install itself yet.
 
 ## Render with Blender

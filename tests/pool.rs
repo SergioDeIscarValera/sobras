@@ -108,7 +108,7 @@ fn text(bytes: &[u8]) -> String {
 
 /// The words that run a script in the shell of this system. In the one of
 /// Windows `echo 2> file` redirects channel 2, so the file goes first.
-fn shell(script: &'static str) -> [&'static str; 3] {
+fn shell(script: &str) -> [&str; 3] {
     if cfg!(windows) { ["cmd", "/C", script] } else { ["sh", "-c", script] }
 }
 
@@ -291,6 +291,27 @@ fn a_kernel_is_done_for_every_number() {
         assert!(output.status.success(), "{}", text(&output.stderr));
         assert_eq!(text(&output.stdout).trim(), expected);
     }
+}
+
+/// With only two nobody can say which one, and there is no result.
+#[cfg(unix)]
+#[test]
+fn a_machine_that_is_wrong_is_found_out() {
+    let pool = Pool::with(&["a", "b"]);
+    let sum = |script: &str| {
+        let mut words = vec!["run", "--split", "1..4e4", "--join", "sum", "--check", "100", "--"];
+        words.extend(shell(script));
+        pool.owner(&words)
+    };
+    let add = "n={from}; s=0; while [ $n -le {to} ]; do s=$((s + n)); n=$((n + 1)); done; echo $s";
+    let output = sum(add);
+    assert_eq!(text(&output.stdout).trim(), "800020000");
+    assert!(text(&output.stderr).contains("done by two machines"));
+    // They run in the same computer, and only the folder says which is which.
+    let lie = format!("{add}; case $PWD in */b/*) echo 7;; esac");
+    let output = sum(&lie);
+    assert!(!output.status.success());
+    assert!(text(&output.stderr).contains("different results"), "{}", text(&output.stderr));
 }
 
 /// It starts once in the whole job, and one that dies is started again.

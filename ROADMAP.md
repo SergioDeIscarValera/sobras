@@ -125,7 +125,9 @@ Parameter sweeps, simulations and searches, on CPU and GPU.
       this does not. Next to a card of its own it is used only if it adds something:
       in `f64`, 40 % more on a laptop and 23 % on a desktop. WebAssembly was in the
       plan for portable kernels, and one in WGSL already goes to every machine
-- [ ] The same piece run on two machines, to catch wrong results
+- [x] The same piece run on two machines, to catch wrong results. With 5 % of the work
+      compared, three machines took 7 % more time. One of them was made to add 1 to a
+      third of its pieces: the first comparison caught it, and it got no more work
 
 **Closes at** 85 % efficiency, with each kernel within 10 % of a hand-tuned
 program on the same single machine. Measured with `kernels/collatz.wgsl` on two Linux

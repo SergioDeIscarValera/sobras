@@ -44,6 +44,7 @@ pub struct Search {
     pub join: Join,
     pub hosts: Vec<String>,
     pub retries: u32,
+    pub check: f64,
 }
 
 fn read(path: &Path, join: Join) -> Result<Kernel> {
@@ -74,6 +75,7 @@ pub fn run(line: Arc<Line>, search: Search) -> Result<bool> {
         warm: true,
         pairs: false,
         retries: search.retries,
+        check: search.check,
     };
     submit::run(line, order)
 }

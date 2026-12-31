@@ -275,7 +275,7 @@ impl Agent {
             self.store.receive(&input.blob, |file| self.line.get(&input.blob, file))
         })
         .map_err(|error| format!("cannot bring {}: {error}", input.name))?;
-        self.store.trim(|hash| piece.inputs.iter().any(|input| input.blob.hash == *hash))
+        self.store.trim(|| piece.inputs.iter().map(|input| input.blob.hash).collect())
     }
 
     fn printed(&self, turn: Turn, path: &Path) -> Result<Printed> {

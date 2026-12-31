@@ -1,8 +1,10 @@
 //! Files kept by the hash of what is in them, so that none travels twice.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
@@ -28,7 +30,15 @@ pub struct Store {
     folder: PathBuf,
     /// Past this many bytes, what was used longest ago goes.
     limit: u64,
+    room: Mutex<Room>,
     next: AtomicU64,
+}
+
+/// Looking at every file is slow, so it is done only when there may be a need.
+struct Room {
+    used: u64,
+    /// How much may be used before looking again.
+    enough: u64,
 }
 
 /// Passes on what it is given, and hashes it.
@@ -126,13 +136,17 @@ pub fn walk(folder: &Path) -> Result<Vec<(String, PathBuf)>> {
 impl Store {
     pub fn open(folder: PathBuf, limit: u64) -> Result<Self> {
         fs::create_dir_all(&folder)?;
-        // What was half received when the program ended.
+        let mut used = 0;
         for (name, path) in walk(&folder)? {
+            // What was half received when the program ended.
             if name.ends_with(".part") {
                 fs::remove_file(path)?;
+            } else {
+                used += fs::metadata(path)?.len();
             }
         }
-        Ok(Self { folder, limit, next: AtomicU64::new(0) })
+        let room = Mutex::new(Room { used, enough: limit });
+        Ok(Self { folder, limit, room, next: AtomicU64::new(0) })
     }
 
     pub fn path(&self, hash: &Hash) -> PathBuf {
@@ -153,7 +167,11 @@ impl Store {
         let part = self.folder.join(format!("{number}.part"));
         let kept = receive(&part, blob, fill).and_then(|()| {
             protect(&part)?;
-            Ok(fs::rename(&part, self.path(&blob.hash))?)
+            let mut room = self.room.lock().expect("two numbers are never left broken");
+            let known = self.has(&blob.hash);
+            fs::rename(&part, self.path(&blob.hash))?;
+            room.used += if known { 0 } else { blob.size };
+            Ok(())
         });
         let _ = fs::remove_file(&part);
         // Two threads may bring the same file: the second finds it in place.
@@ -174,8 +192,14 @@ impl Store {
         Ok(())
     }
 
-    /// Removes the files used longest ago, but none that `needed` names.
-    pub fn trim(&self, needed: impl Fn(&Hash) -> bool) -> Result<()> {
+    /// Removes the files used longest ago, but none that `needed` names. It
+    /// only asks which those are when there is no more room.
+    pub fn trim(&self, needed: impl FnOnce() -> HashSet<Hash>) -> Result<()> {
+        let mut room = self.room.lock().expect("two numbers are never left broken");
+        if room.used <= room.enough {
+            return Ok(());
+        }
+        let needed = needed();
         let mut files = Vec::new();
         for (name, path) in walk(&self.folder)? {
             let Ok(hash) = name.parse::<Hash>() else { continue };
@@ -191,11 +215,13 @@ impl Store {
             if total <= self.limit {
                 break;
             }
-            if !needed(&hash) {
+            if !needed.contains(&hash) {
                 fs::remove_file(path)?;
                 total -= size;
             }
         }
+        // If nearly all is needed, the next file would not make it look again.
+        *room = Room { used: total, enough: self.limit.max(total + self.limit / 10) };
         Ok(())
     }
 }
@@ -283,8 +309,10 @@ mod tests {
             let time = SystemTime::now() - Duration::from_secs(60 * age as u64);
             touch(&store.path(&blob.hash), time).unwrap();
         }
-        store.trim(|hash| *hash == blobs[0].hash).unwrap();
+        store.trim(|| HashSet::from([blobs[0].hash])).unwrap();
         assert_eq!(blobs.map(|blob| store.has(&blob.hash)), [true, false, true]);
+        // With room to spare it does not even ask.
+        store.trim(|| unreachable!()).unwrap();
     }
 
     #[test]

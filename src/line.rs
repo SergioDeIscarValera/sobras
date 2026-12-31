@@ -1,5 +1,6 @@
 //! Asking things of the coordinator, from any thread.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
@@ -9,10 +10,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::Result;
 use crate::channel::Channel;
-use crate::id::Key;
+use crate::id::{Hash, Key};
 use crate::identity::Identity;
 use crate::protocol::{PORT, Reply, Request};
 use crate::store::Blob;
+
+/// Files on their way at once: a slow network does not wait for each one.
+const AHEAD: usize = 64;
+const SMALL: u64 = 64 * 1024;
 
 /// Where the coordinator is, and the key it must prove that it has.
 #[derive(Clone, Serialize, Deserialize)]
@@ -62,16 +67,23 @@ impl Line {
 
     /// Does something with a connection: one that was idle or, if those are
     /// dead by now, a new one. So it may be done twice.
-    fn with<T>(&self, mut ask: impl FnMut(&mut Channel) -> Result<T>) -> Result<T> {
+    fn with<T>(&self, ask: impl FnMut(&mut Channel) -> Result<T>) -> Result<T> {
+        let (channel, answer) = self.open(ask)?;
+        self.rest(channel);
+        Ok(answer)
+    }
+
+    fn rest(&self, channel: Channel) {
+        self.idle.lock().expect("a list is never left broken").push(channel);
+    }
+
+    fn open<T>(&self, mut ask: impl FnMut(&mut Channel) -> Result<T>) -> Result<(Channel, T)> {
         loop {
             let idle = self.idle.lock().expect("a list is never left broken").pop();
             let fresh = idle.is_none();
             let mut channel = idle.map_or_else(|| self.call(), Ok)?;
             match ask(&mut channel) {
-                Ok(answer) => {
-                    self.idle.lock().expect("a list is never left broken").push(channel);
-                    return Ok(answer);
-                }
+                Ok(answer) => return Ok((channel, answer)),
                 Err(error) if fresh => return Err(error),
                 Err(_) => {}
             }
@@ -82,46 +94,70 @@ impl Line {
         accepted(self.with(|channel| ask(channel, request))?)
     }
 
-    pub fn put(&self, blob: &Blob, path: &Path) -> Result<()> {
-        let reply = self.with(|channel| {
-            channel.send(&Request::Put(blob.clone()))?;
-            channel.send_bytes(File::open(path)?, blob.size)?;
-            channel.receive()
-        })?;
-        accepted(reply).map(|_| ())
+    fn put(&self, files: &[(&Blob, &Path)]) -> Result<()> {
+        self.with(|channel| {
+            for (position, (blob, path)) in files.iter().enumerate() {
+                if position >= AHEAD {
+                    accepted(channel.receive()?)?;
+                }
+                channel.send(&Request::Put((*blob).clone()))?;
+                channel.send_bytes(File::open(path)?, blob.size)?;
+            }
+            for _ in 0..files.len().min(AHEAD) {
+                accepted(channel.receive()?)?;
+            }
+            Ok(())
+        })
     }
 
     /// Sends the files that the coordinator does not have yet.
-    pub fn put_missing<'a>(
-        &self,
-        files: impl Iterator<Item = (&'a Blob, &'a Path)> + Clone,
-    ) -> Result<()> {
-        let hashes: Vec<_> = files.clone().map(|(blob, _)| blob.hash).collect();
-        if hashes.is_empty() {
-            return Ok(());
+    pub fn put_missing<'a>(&self, files: impl Iterator<Item = (&'a Blob, &'a Path)>) -> Result<()> {
+        let files: Vec<_> = files.collect();
+        match files[..] {
+            [] => return Ok(()),
+            // Asking would cost as much as sending it.
+            [(blob, _)] if blob.size <= SMALL => return self.put(&files),
+            _ => {}
         }
-        let Reply::Lacking(mut lacking) = self.ask(&Request::Lacks(hashes))? else {
+        let hashes = files.iter().map(|(blob, _)| blob.hash).collect();
+        let Reply::Lacking(lacking) = self.ask(&Request::Lacks(hashes))? else {
             return Err(surprise());
         };
-        for (blob, path) in files {
-            if let Some(position) = lacking.iter().position(|hash| *hash == blob.hash) {
-                self.put(blob, path)?;
-                lacking.swap_remove(position);
-                // The same contents may have been asked about under two names.
-                lacking.retain(|hash| *hash != blob.hash);
-            }
-        }
-        Ok(())
+        let mut lacking: HashSet<Hash> = lacking.into_iter().collect();
+        // The same contents may be there under two names.
+        self.put(
+            &files.into_iter().filter(|(blob, _)| lacking.remove(&blob.hash)).collect::<Vec<_>>(),
+        )
     }
 
-    /// Writes the bytes of a file in `to`. Whoever calls checks the hash.
-    pub fn get(&self, blob: &Blob, to: &mut dyn Write) -> Result<()> {
-        // Not `with`: half a file already written cannot be asked for again.
-        let mut channel = self.call()?;
-        match accepted(ask(&mut channel, &Request::Get(blob.hash))?)? {
-            Reply::Bytes(sent) if sent == *blob => channel.receive_bytes(to, blob.size),
-            _ => Err(surprise()),
+    /// Brings files. `keep` is given each one with something that writes its
+    /// bytes where it is told, and has to check the hash.
+    pub fn get(
+        &self,
+        blobs: &[&Blob],
+        mut keep: impl FnMut(usize, &mut dyn FnMut(&mut dyn Write) -> Result<()>) -> Result<()>,
+    ) -> Result<()> {
+        if blobs.is_empty() {
+            return Ok(());
         }
+        // Only the first question may be repeated: half a file cannot.
+        let (mut channel, first) = self.open(|channel| {
+            blobs.iter().take(AHEAD).try_for_each(|blob| channel.send(&Request::Get(blob.hash)))?;
+            channel.receive()
+        })?;
+        let (mut first, mut unasked) = (Some(first), blobs.iter().skip(AHEAD));
+        for (position, blob) in blobs.iter().enumerate() {
+            match accepted(first.take().map_or_else(|| channel.receive(), Ok)?)? {
+                Reply::Bytes(sent) if sent == **blob => {}
+                _ => return Err(surprise()),
+            }
+            keep(position, &mut |to| channel.receive_bytes(to, blob.size))?;
+            if let Some(next) = unasked.next() {
+                channel.send(&Request::Get(next.hash))?;
+            }
+        }
+        self.rest(channel);
+        Ok(())
     }
 }
 

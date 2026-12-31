@@ -60,6 +60,7 @@ lacks them says so, and the others do its part.
 ```bash
 sobras render scene.blend --to frames              # every frame of the scene
 sobras render scene.blend --frames 1..48 --input textures
+sobras render scene.blend --to frames --video scene.mp4
 ```
 
 It renders on the machines that have the same version of Blender, and says which
@@ -68,6 +69,10 @@ Pack the textures in the scene, or keep them in a folder next to it and send it 
 `--input`. If one is missing it says so before the first frame.
 Bake the simulations first: each frame may go to another machine, and `sobras render`
 stops if it finds one that is not baked.
+
+`--video` puts the images together at the speed of the scene, with the Blender of the
+machine where you ask. It has no sound, and OpenEXR images come out without the look
+of the scene.
 
 A machine finds the Blender in its PATH, or in Program Files on Windows. For another
 one: `sobras join --blender /path/to/blender`.

@@ -91,7 +91,7 @@ under 30 MB of memory for an idle agent.
 - [x] Progress, and a finished sequence at the end
 - [x] Refuses a scene with a simulation that is not baked: its frames would come
       out wrong, and nobody would know
-- [ ] A video at the end
+- [x] A video at the end, if it is asked for
 - [ ] Machines send each other the scene, instead of all asking the coordinator
 - [x] The next piece is sent before the last one ends, to hide a slow network
 

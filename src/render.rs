@@ -1,7 +1,9 @@
 //! Spreads the frames of a Blender scene over the pool.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -9,11 +11,12 @@ use serde::Deserialize;
 use crate::Result;
 use crate::items::Items;
 use crate::line::{Line, surprise};
-use crate::programs::BLENDER;
+use crate::programs::{BLENDER, blenders};
 use crate::protocol::{Listed, Outcome, Printed, Program, Reply, Request};
 use crate::submit::{self, Order};
 
 const SCRIPT: &str = include_str!("render.py");
+const FILM: &str = include_str!("film.py");
 /// What Blender ends with when the script fails.
 const FAILED: &str = "3";
 
@@ -22,6 +25,7 @@ pub struct Shot {
     pub frames: Option<String>,
     pub inputs: Vec<PathBuf>,
     pub to: PathBuf,
+    pub video: Option<PathBuf>,
     pub version: Option<String>,
     pub incomplete: bool,
     pub retries: u32,
@@ -32,6 +36,8 @@ pub struct Shot {
 struct Scene {
     frames: [i64; 3],
     engine: String,
+    rate: f64,
+    extension: String,
     missing: Vec<String>,
     unbaked: Vec<String>,
 }
@@ -87,9 +93,43 @@ fn look(line: &Line, order: Order) -> Result<Scene> {
     }
 }
 
+/// Puts the images together with the Blender of this machine: they are here
+/// already, and sending them out again would take longer than this does.
+fn film(blender: &Path, images: &[PathBuf], rate: f64, video: &Path) -> Result<()> {
+    let task = serde_json::json!({ "images": images, "rate": rate, "video": video });
+    let mut child = Command::new(blender)
+        .args(["--background", "--factory-startup", "--python-exit-code", FAILED])
+        .args(["--python-expr", FILM])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // It fits in the pipe or Blender reads it: nothing is printed before that.
+    let sent = writeln!(child.stdin.take().expect("it was asked for"), "{task}");
+    let output = child.wait_with_output()?;
+    if output.status.success() && sent.is_ok() && video.exists() {
+        return Ok(());
+    }
+    let said = [output.stdout, output.stderr].concat();
+    Err(format!("Blender could not make the video:\n{}", String::from_utf8_lossy(&said)).into())
+}
+
 pub fn run(line: Arc<Line>, shot: Shot) -> Result<bool> {
     let Reply::Machines(machines) = line.ask(&Request::Machines)? else { return Err(surprise()) };
     let version = choose(&machines, shot.version)?;
+    // Better now than after a night of work.
+    let video = match shot.video {
+        Some(video) if video.extension().is_none_or(|kind| kind != "mp4") => {
+            return Err(format!("{}: the video has to end in .mp4", video.display()).into());
+        }
+        Some(video) => {
+            let mut here = blenders(&[]);
+            let blender = here.remove(&version).or_else(|| here.pop_last().map(|(_, path)| path));
+            let blender = blender.ok_or("the video is made here, and here is no Blender")?;
+            Some((blender, std::path::absolute(video)?))
+        }
+        None => None,
+    };
     let name = shot.scene.file_name().and_then(|name| name.to_str());
     let name = name.ok_or("the scene has no usable name")?;
     let order = |mode: &str| Order {
@@ -142,7 +182,22 @@ pub fn run(line: Arc<Line>, shot: Shot) -> Result<bool> {
         None => (first..=last).step_by(step.max(1) as usize).map(|at| at.to_string()).collect(),
     };
     eprintln!("{} frames, with {}", items.len(), scene.engine);
-    submit::run(line, Order { items, warm: true, ..order("work") })
+    let Some((blender, video)) = video else {
+        return submit::run(line, Order { items, warm: true, ..order("work") });
+    };
+    let to = std::path::absolute(&shot.to)?;
+    let image = |frame: &str| -> Result<PathBuf> {
+        Ok(to.join(format!("{:04}{}", frame.parse::<i64>()?, scene.extension)))
+    };
+    let images = (0..items.len()).map(|at| image(items.get(at))).collect::<Result<Vec<_>>>()?;
+    let whole = submit::run(line, Order { items, warm: true, ..order("work") })?;
+    if whole {
+        film(&blender, &images, scene.rate, &video)?;
+        eprintln!("{} is ready", video.display());
+    } else {
+        eprintln!("there is no video, because some frames are missing");
+    }
+    Ok(whole)
 }
 
 #[cfg(test)]

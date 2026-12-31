@@ -149,7 +149,7 @@ struct Render {
     /// The version of Blender [default: the one that most machines have]
     #[arg(long, value_name = "VERSION")]
     blender: Option<String>,
-    /// Render even if files that the scene uses are missing
+    /// Render even if files that the scene uses are missing, or a simulation is not baked
     #[arg(long)]
     incomplete: bool,
     /// How many more times to try a frame that fails

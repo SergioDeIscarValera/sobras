@@ -66,6 +66,8 @@ It renders on the machines that have the same version of Blender, and says which
 stay out. Each one uses its graphics card if Cycles can, and opens the scene once.
 Pack the textures in the scene, or keep them in a folder next to it and send it with
 `--input`. If one is missing it says so before the first frame.
+Bake the simulations first: each frame may go to another machine, and `sobras render`
+stops if it finds one that is not baked.
 
 A machine finds the Blender in its PATH, or in Program Files on Windows. For another
 one: `sobras join --blender /path/to/blender`.

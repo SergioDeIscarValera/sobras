@@ -139,6 +139,19 @@ pub fn walk(folder: &Path) -> Result<Vec<(String, PathBuf)>> {
     Ok(found)
 }
 
+/// Whether a name follows a pattern, where `*` stands for any text, also with `/`.
+pub fn matches(pattern: &str, name: &str) -> bool {
+    let Some((start, rest)) = pattern.split_once('*') else { return pattern == name };
+    let Some(mut name) = name.strip_prefix(start) else { return false };
+    let mut parts = rest.split('*');
+    let end = parts.next_back().unwrap_or_default();
+    for part in parts {
+        let Some(at) = name.find(part) else { return false };
+        name = &name[at + part.len()..];
+    }
+    name.ends_with(end)
+}
+
 impl Store {
     pub fn open(folder: PathBuf, limit: u64) -> Result<Self> {
         fs::create_dir_all(&folder)?;
@@ -267,6 +280,30 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn a_pattern_may_have_any_text_in_it() {
+        for (pattern, name) in [
+            ("model.bin", "model.bin"),
+            ("*.bin", "out/a/model.bin"),
+            ("out/*/model.*", "out/a/b/model.bin"),
+            ("*cache*", "cache"),
+            ("*a*a", "aa"),
+            ("*", ""),
+        ] {
+            assert!(matches(pattern, name), "{pattern} {name}");
+        }
+        for (pattern, name) in [
+            ("model.bin", "out/model.bin"),
+            ("*/model.bin", "out/adapter_model.bin"),
+            ("out/*", "about/it"),
+            ("a*a", "a"),
+            ("*b*a", "ab"),
+            ("", "a"),
+        ] {
+            assert!(!matches(pattern, name), "{pattern} {name}");
+        }
+    }
     use crate::identity::tests::Folder;
 
     fn put(store: &Store, contents: &'static [u8]) -> Blob {

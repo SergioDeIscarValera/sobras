@@ -37,10 +37,12 @@ pub struct Machine {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Program {
     pub name: String,
+    /// Nothing for one that its machine only gives a name to.
     pub version: String,
 }
 
-/// One command, run once for each item, with `{}` standing for the item.
+/// One command, run once for each item, with `{}` standing for the item
+/// and `{words}` for the arguments that are in it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Job {
     pub command: Vec<String>,
@@ -66,6 +68,10 @@ pub struct Job {
     pub retries: u32,
     /// The part of what each machine does that another one does too, to compare.
     pub check: f64,
+    /// Variables for the command.
+    pub env: Vec<(String, String)>,
+    /// Which of the files it makes are not wanted, with `*` for any text.
+    pub skip: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -89,6 +95,8 @@ pub struct Piece {
     pub measured: bool,
     /// The most that others of its job were seen to use.
     pub memory: u64,
+    pub env: Vec<(String, String)>,
+    pub skip: Vec<String>,
 }
 
 /// What a command printed. Short text travels inside the message.

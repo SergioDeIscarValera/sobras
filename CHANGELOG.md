@@ -15,6 +15,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/) and the versi
 - `sobras compute kernel.wgsl 1..1e12` does a function for every number of a range on all the graphics cards of the pool, and joins the values. The processor does it where there is no card for it, or next to one that is not much faster.
 - `--check 5` in `run` and `compute` has 5 % of the work of each machine done by another one too, and says which one is wrong if they differ.
 - `sobras run --warm` keeps a command open between one piece and the next, which may print for whoever asked with `@sobras print`.
+- `sobras join --program torch=/path/to/python` gives a name to a program of a machine, and `sobras run --program torch` uses the one of each. `{words}` gives the command several arguments from one item, `--env` a variable, and `--skip` leaves out files that are not wanted.
 - `sobras bench` measures the processor, memory, disk and graphics cards of a machine, on Linux and Windows, and writes a report.
 - `sobras listen` and `sobras bench --peer` measure the network between two machines.
 - `sobras compare` puts reports side by side and adds them up.

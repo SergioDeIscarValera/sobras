@@ -110,7 +110,7 @@ fn look_here(blender: &Path, order: Order) -> Result<Scene> {
     let [output, errors] = files.map(Stdio::from);
     let threads = std::thread::available_parallelism()?.get();
     let code =
-        process::start(&command, &folder, threads, [Stdio::null(), output, errors])?.wait()?.0;
+        process::start(&command, &folder, &[], threads, [Stdio::null(), output, errors])?.wait()?.0;
     let text =
         |path| Ok::<_, std::io::Error>(String::from_utf8_lossy(&fs::read(path)?).into_owned());
     read_scene(code, &text(&printed[0])?, &text(&printed[1])?)
@@ -197,6 +197,8 @@ pub fn run(line: Arc<Line>, shot: Shot) -> Result<bool> {
         pairs: false,
         retries: shot.retries,
         check: 0.0,
+        env: Vec::new(),
+        skip: Vec::new(),
     };
     let scene = match here.get(&version) {
         Some(blender) => look_here(blender, order("look"))?,

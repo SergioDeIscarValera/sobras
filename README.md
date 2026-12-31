@@ -12,8 +12,8 @@ thousands of times slower than local memory, and no software changes that.
 ## Status
 
 Early. Machines join a pool, run commands and send back their files, on Linux
-and Windows, and render Blender scenes. Mathematics and AI have nothing of their
-own yet.
+and Windows. They render Blender scenes, do functions over a range of numbers, and
+train a model each.
 [ROADMAP.md](ROADMAP.md) has the plan, and the number that closes each step.
 
 There is no release: build it with [Rust](https://rustup.rs), a C compiler and
@@ -65,6 +65,31 @@ asks for one at a time.
   battery. `sobras join --when-idle` also waits for the keyboard to rest.
 - `--on laptop,server` uses only those machines, by the names that `sobras machines` gives.
 - If you stop `sobras run`, or the machine with the queue restarts, the job ends.
+
+### Train several models at once
+
+Each machine does whole trainings, one after another. It does not make a single one
+faster. Every machine needs its own Python with what the training uses, and says where:
+
+```bash
+sobras join --program torch=/home/me/venv/bin/python       # on Windows, torch=C:\venv\Scripts\python.exe
+```
+
+Put the options of each training in a line of a file, such as
+`--out out/small --rank 8 --rate 2e-4`, and then:
+
+```bash
+sobras run --program torch --each @runs.txt --input train.py --input data \
+    --skip '*.pyc' --skip '*/model.safetensors' -- train.py {words}
+```
+
+`{words}` are the options of the line, `--program` leaves out the machines that have no
+`torch`, and `--skip` the files that are not worth bringing back. `--env NAME=VALUE` gives the
+command a variable. What a training downloads stays on each machine if it goes to a
+folder of its own, as Hugging Face does.
+
+Two cards never give the same model to the last digit. Before you compare trainings of
+different machines, do the same one on both and see how much they differ.
 
 ### A range of numbers
 

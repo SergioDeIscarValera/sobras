@@ -43,6 +43,9 @@ pub struct Order {
     pub retries: u32,
     /// The part of what each machine does that another one does too.
     pub check: f64,
+    pub env: Vec<(String, String)>,
+    /// Files that are not brought back.
+    pub skip: Vec<String>,
 }
 
 /// Reads a list of items: `1..100`, `01..100`, `a,b,c` or `@file`, one a line.
@@ -271,6 +274,8 @@ fn send(line: &Line, order: Order) -> Result<(u64, Items)> {
         pairs: order.pairs,
         retries: order.retries,
         check: order.check,
+        env: order.env,
+        skip: order.skip,
     };
     let request = Request::Submit(job);
     let Reply::Job(number) = line.ask(&request)? else { return Err(surprise()) };

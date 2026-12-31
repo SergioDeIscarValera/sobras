@@ -9,13 +9,13 @@ use sobras::agent::{Agent, Limits};
 use sobras::coordinator::Coordinator;
 use sobras::id::Key;
 use sobras::identity::{Identity, home};
-use sobras::items::Items;
+use sobras::items::{Items, WORDS, words};
 use sobras::join::Join;
 use sobras::kernel::{self, Search};
 use sobras::line::{Line, Pool, surprise};
 use sobras::pair;
-use sobras::programs::{self, BLENDER};
-use sobras::protocol::{PORT, Reply, Request, Role};
+use sobras::programs::{self, BLENDER, Programs, SOBRAS};
+use sobras::protocol::{PORT, Program, Reply, Request, Role};
 use sobras::render::{self, Shot};
 use sobras::span::Span;
 use sobras::submit::{self, Order};
@@ -61,6 +61,9 @@ enum Command {
         /// Another Blender that this machine has, besides the one in PATH
         #[arg(long, value_name = "PROGRAM")]
         blender: Vec<PathBuf>,
+        /// A program that jobs may ask for by this name, any number of times
+        #[arg(long, value_name = "NAME=PATH", value_parser = programs::named)]
+        program: Vec<(String, PathBuf)>,
         /// Disk for the files of the jobs, in GB
         #[arg(long, default_value_t = 10)]
         room: u64,
@@ -157,7 +160,18 @@ struct Run {
     /// Do this part of the work, from 0 to 100, on two machines, and compare what they give
     #[arg(long, value_name = "PERCENT", value_parser = part, default_value = "0", hide_default_value = true)]
     check: f64,
-    /// The command, with {} where the item goes
+    /// Start the command with the program that machines have by this name, and only on
+    /// those that have it: `sobras join --program NAME=PATH`
+    #[arg(long, value_name = "NAME")]
+    program: Option<String>,
+    /// A variable for the command, any number of times
+    #[arg(long, value_name = "NAME=VALUE", value_parser = variable)]
+    env: Vec<(String, String)>,
+    /// Do not bring back the files whose name is like this, with * for any text
+    #[arg(long, value_name = "PATTERN")]
+    skip: Vec<String>,
+    /// The command, with {} where the item goes, or {words} for an item that is
+    /// several arguments
     #[arg(last = true, required = true)]
     command: Vec<String>,
 }
@@ -189,6 +203,13 @@ fn part(text: &str) -> Result<f64> {
         return Err("it goes from 0 to 100".into());
     }
     Ok(percent / 100.0)
+}
+
+fn variable(text: &str) -> Result<(String, String)> {
+    match text.split_once('=') {
+        Some((name, value)) if !name.is_empty() => Ok((name.into(), value.into())),
+        _ => Err("it goes as NAME=VALUE".into()),
+    }
 }
 
 #[derive(Args)]
@@ -250,9 +271,15 @@ fn machines() -> Result<()> {
     };
     for one in listed {
         let machine = one.machine.map_or_else(String::new, |machine| {
-            let blenders = machine.programs.get(BLENDER).into_iter().flatten();
-            let blenders: String = blenders.map(|version| format!(", Blender {version}")).collect();
-            format!("{}, {}, {} threads{blenders}", machine.host, machine.os, machine.threads)
+            let all = machine.programs.iter().filter(|(name, _)| *name != SOBRAS);
+            let each = all.flat_map(|(name, versions)| versions.iter().map(move |one| (name, one)));
+            let programs: String = each
+                .map(|(name, version)| match name.as_str() {
+                    BLENDER => format!(", Blender {version}"),
+                    _ => format!(", {name}"),
+                })
+                .collect();
+            format!("{}, {}, {} threads{programs}", machine.host, machine.os, machine.threads)
         });
         let state = match (one.role, one.working) {
             (None, _) => format!("asks to join: sobras approve {}", one.key.short()),
@@ -276,7 +303,7 @@ fn run(cli: Cli) -> Result<bool> {
     }
     match cli.command {
         Command::Serve { listen, room } => serve(&listen, room)?,
-        Command::Join { address, key, threads, on_battery, when_idle, blender, room } => {
+        Command::Join { address, key, threads, on_battery, when_idle, blender, program, room } => {
             let home = home()?;
             let identity = Arc::new(Identity::open(&home)?);
             if let (Some(address), Some(key)) = (address, key) {
@@ -286,8 +313,10 @@ fn run(cli: Cli) -> Result<bool> {
             let all = thread::available_parallelism().map_or(1, |count| count.get());
             let threads = threads.unwrap_or(all).max(1);
             let limits = Limits { on_battery, when_used: !when_idle };
-            let blenders = programs::blenders(&blender);
-            Agent::open(&home, pool, identity, threads, limits, room * GB, blenders)?.run()
+            let named = program.into_iter().map(|(name, path)| (name, [("".into(), path)].into()));
+            let mut programs: Programs = named.collect();
+            programs.insert(BLENDER.into(), programs::blenders(&blender));
+            Agent::open(&home, pool, identity, threads, limits, room * GB, programs)?.run()
         }
         Command::Machines => machines()?,
         Command::Approve { key, sender } => {
@@ -298,13 +327,16 @@ fn run(cli: Cli) -> Result<bool> {
             line()?.ask(&Request::Revoke { key })?;
         }
         Command::Run(run) => {
+            let items = match run.split {
+                Some(_) => Items::default(),
+                None => submit::items(&run.each)?,
+            };
+            if run.command.iter().any(|word| word == WORDS) {
+                (0..items.len()).try_for_each(|index| words(items.get(index)).map(drop))?;
+            }
             let order = Order {
-                command: run.command,
-                items: if run.split.is_some() {
-                    Items::default()
-                } else {
-                    submit::items(&run.each)?
-                },
+                command: run.program.iter().cloned().chain(run.command).collect(),
+                items,
                 split: run.split,
                 join: run.join,
                 inputs: run.input,
@@ -314,11 +346,13 @@ fn run(cli: Cli) -> Result<bool> {
                 measured: run.threads.is_none() && !run.alone,
                 os: run.os,
                 hosts: run.on,
-                program: None,
+                program: run.program.map(|name| Program { name, version: String::new() }),
                 warm: run.warm,
                 pairs: false,
                 retries: run.retries,
                 check: run.check,
+                env: run.env,
+                skip: run.skip,
             };
             return submit::run(Arc::new(line()?), order);
         }

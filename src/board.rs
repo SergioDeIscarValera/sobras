@@ -12,9 +12,12 @@ use crate::protocol::{Finished, Job, Machine, Outcome, Piece, PieceId, Printed, 
 use crate::span::{Slicer, Span};
 use crate::store::Named;
 
-/// After this long without a word, a machine is gone, and so is whoever
-/// waited for a job.
+/// After this long without a word a machine is gone, and so is whoever waited for a job
+/// and hung up.
 pub const GONE: Duration = Duration::from_secs(10);
+/// A job is kept for this long if whoever waits for it is not heard: it may be hours of
+/// work, and the network may come back.
+pub const AWAY: Duration = Duration::from_secs(300);
 /// When its connection breaks, it has only this long to call again.
 const RETURN: Duration = Duration::from_secs(3);
 /// A piece that takes down this many machines is not given to one more.
@@ -47,6 +50,8 @@ struct Seat {
     room: u64,
     /// Pieces it has just ended, and may still name until it knows we know.
     ended: HashSet<PieceId>,
+    /// What it was doing when it was given up for lost, if it still does it.
+    before: Vec<(PieceId, Held)>,
 }
 
 /// A piece in the hands of a machine, which starts them in the order it got them.
@@ -117,7 +122,8 @@ struct Work {
     unable: HashMap<Key, String>,
     /// What its pieces say, if they are followed and nobody was told yet.
     lines: BTreeMap<usize, Said>,
-    watched: Instant,
+    /// When it will be given up, if nobody asks for it before.
+    until: Instant,
 }
 
 /// The files that a piece left in the store.
@@ -286,11 +292,15 @@ impl Work {
         Some(index)
     }
 
-    fn finish(&mut self, index: usize, result: Result<Outcome, String>) {
+    fn unqueue(&mut self, index: usize) {
         if self.pieces[index].queued {
             let position = self.queue.iter().position(|&queued| queued == index);
             position.and_then(|position| self.take(position));
         }
+    }
+
+    fn finish(&mut self, index: usize, result: Result<Outcome, String>) {
+        self.unqueue(index);
         let piece = &mut self.pieces[index];
         piece.finished = true;
         let host = piece.last_host.map(|place| self.hosts[place as usize].clone());
@@ -316,6 +326,9 @@ impl Work {
 #[derive(Default)]
 pub struct Board {
     seats: HashMap<Key, Seat>,
+    /// What the machines that went silent were doing, with their `Machine::run`. The
+    /// network may come back, and what they have done until then is still good.
+    absent: HashMap<Key, (u64, Vec<(PieceId, Held)>)>,
     jobs: BTreeMap<u64, Work>,
     last_job: u64,
 }
@@ -331,7 +344,9 @@ impl Board {
         if self.seats.get(&key).is_some_and(|seat| seat.machine.run != machine.run) {
             self.leave(key);
         }
+        let before = self.absent.remove(&key).filter(|(run, _)| *run == machine.run);
         self.seats.entry(key).and_modify(|seat| seat.until = now + GONE).or_insert_with(|| Seat {
+            before: before.map(|(_, held)| held).unwrap_or_default(),
             machine,
             until: now + GONE,
             holding: HashMap::new(),
@@ -351,6 +366,12 @@ impl Board {
 
     /// Takes a machine off, and puts what it was doing back in the queue.
     pub fn leave(&mut self, key: Key) {
+        self.take_off(key);
+        self.absent.remove(&key);
+    }
+
+    /// The same, but it is remembered: it may be only the network.
+    fn take_off(&mut self, key: Key) {
         let Some(seat) = self.seats.remove(&key) else { return };
         let mut held: Vec<_> = seat.holding.into_iter().collect();
         held.sort_unstable_by_key(|(_, held)| held.order);
@@ -361,7 +382,7 @@ impl Board {
         };
         let started = held.iter().take_while(fits).count();
         // Backwards, because each one goes to the front of the queue.
-        for (position, (id, _)) in held.into_iter().enumerate().rev() {
+        for (position, (id, _)) in held.iter().enumerate().rev() {
             match self.jobs.get_mut(&id.job) {
                 Some(work) if work.pieces[id.index].finished => {}
                 Some(work) if position < started => work.lose(id.index),
@@ -370,6 +391,29 @@ impl Board {
                 None => {}
             }
         }
+        held.truncate(started);
+        if !held.is_empty() {
+            self.absent.insert(key, (seat.machine.run, held));
+        }
+    }
+
+    /// Gives back to a machine that was lost a piece that it never stopped doing.
+    fn resume(&mut self, key: Key, id: PieceId, held: Held) {
+        let Some(work) = self.jobs.get_mut(&id.job) else { return };
+        // Somebody else did it, or it was cut in smaller ones.
+        if work.pieces[id.index].finished {
+            return;
+        }
+        work.unqueue(id.index);
+        // Whoever took it began later, and is told to stop.
+        for seat in self.seats.values_mut() {
+            seat.holding.remove(&id);
+        }
+        let Some(seat) = self.seats.get_mut(&key) else { return };
+        work.pieces[id.index].losses = work.pieces[id.index].losses.saturating_sub(1);
+        work.ran_on(id.index, &seat.machine.host);
+        seat.holding.insert(id, Held { order: seat.given, ..held });
+        seat.given += 1;
     }
 
     pub fn submit(&mut self, job: Job, now: Instant) -> u64 {
@@ -396,7 +440,7 @@ impl Board {
             shares: HashMap::new(),
             unable: HashMap::new(),
             lines: BTreeMap::new(),
-            watched: now,
+            until: now + AWAY,
             job,
         };
         self.jobs.insert(self.last_job, work);
@@ -419,6 +463,12 @@ impl Board {
         let Some(seat) = self.seats.get_mut(&key) else { return false };
         seat.until = now + GONE;
         let holding: HashSet<&PieceId> = holding.iter().collect();
+        for (id, held) in std::mem::take(&mut seat.before) {
+            if holding.contains(&id) {
+                self.resume(key, id, held);
+            }
+        }
+        let Some(seat) = self.seats.get_mut(&key) else { return false };
         seat.ended.retain(|id| holding.contains(id));
         // It was given these and does not have them: the answer never arrived.
         let missing: Vec<PieceId> =
@@ -830,12 +880,12 @@ impl Board {
             .map(|(key, seat)| (*key, seat.machine.clone()))
             .collect();
         for (key, _) in &gone {
-            self.leave(*key);
+            self.take_off(*key);
         }
         let abandoned: Vec<u64> = self
             .jobs
             .iter()
-            .filter(|(_, work)| now.saturating_duration_since(work.watched) > GONE)
+            .filter(|(_, work)| now > work.until)
             .map(|(number, _)| *number)
             .collect();
         for job in abandoned {
@@ -845,11 +895,18 @@ impl Board {
         gone
     }
 
+    /// Whoever waits for a job hung up. If it is still there, it asks again soon.
+    pub fn unwatched(&mut self, job: u64, now: Instant) {
+        if let Some(work) = self.jobs.get_mut(&job) {
+            work.until = work.until.min(now + GONE);
+        }
+    }
+
     /// Whether there is anything to tell of a job after the first `seen`, and
     /// whether it is as much as there will be, or as fits.
     pub fn news(&mut self, job: u64, seen: usize, now: Instant) -> Option<(bool, bool)> {
         let work = self.jobs.get_mut(&job)?;
-        work.watched = now;
+        work.until = now + AWAY;
         let known = work.seen + work.finished.len();
         let new = known.saturating_sub(seen);
         Some((new > 0, new >= BATCH || known == work.total()))
@@ -864,7 +921,7 @@ impl Board {
         now: Instant,
     ) -> Option<(Vec<Finished>, usize, usize)> {
         let work = self.jobs.get_mut(&job)?;
-        work.watched = now;
+        work.until = now + AWAY;
         while work.seen < seen
             && let Some(old) = work.finished.pop_front()
         {
@@ -1442,6 +1499,46 @@ mod tests {
     }
 
     #[test]
+    fn a_machine_that_comes_back_goes_on_with_what_it_was_doing() {
+        for taken in [false, true] {
+            let (mut board, now) = pair();
+            let number = board.submit(job(1, None), now);
+            let id = next(&mut board, A).unwrap().id;
+            let later = now + GONE + Duration::from_secs(1);
+            assert!(board.hear(B, &[], later));
+            board.watch(number, 0, later).unwrap();
+            assert_eq!(board.sweep(later).len(), 1);
+            if taken {
+                assert_eq!(next(&mut board, B).unwrap().id, id);
+            }
+            assert!(!board.hear(A, &[id], later));
+            board.join(A, machine("a", "linux"), later);
+            assert!(board.hear(A, &[id], later));
+            assert!(board.unwanted(A, &[id]).is_empty());
+            // The copy began later, and nobody else gets one.
+            assert!(!taken || board.unwanted(B, &[id]) == [id]);
+            assert!(board.hear(B, &[], later));
+            assert!(next(&mut board, B).is_none());
+            board.done(A, id, ended(0));
+            let finished = results(&mut board, number, later);
+            assert_eq!((finished.len(), finished[0].host.as_deref()), (1, Some("a")));
+        }
+    }
+
+    #[test]
+    fn a_machine_that_started_again_has_nothing_to_go_on_with() {
+        let (mut board, now) = pair();
+        let number = board.submit(job(1, None), now);
+        let id = next(&mut board, A).unwrap().id;
+        let later = now + GONE + Duration::from_secs(1);
+        board.watch(number, 0, later).unwrap();
+        board.sweep(later);
+        board.join(A, Machine { run: 2, ..machine("a", "linux") }, later);
+        assert!(board.hear(A, &[id], later));
+        assert_eq!(board.unwanted(A, &[id]), [id]);
+    }
+
+    #[test]
     fn a_broken_connection_is_noticed_sooner_unless_it_calls_again() {
         let (mut board, now) = pair();
         board.hung_up(A, now);
@@ -1702,15 +1799,21 @@ mod tests {
 
     #[test]
     fn a_job_nobody_waits_for_ends() {
-        let (mut board, now) = pair();
-        let number = board.submit(job(2, None), now);
-        let id = next(&mut board, A).unwrap().id;
-        let later = now + GONE + Duration::from_secs(1);
-        assert!(board.hear(A, &[id], later) && board.hear(B, &[], later));
-        assert_eq!(board.unwanted(A, &[id]), []);
-        board.sweep(later);
-        assert!(board.watch(number, 0, later).is_none());
-        assert_eq!(board.unwanted(A, &[id]), [id]);
-        assert!(next(&mut board, B).is_none());
+        // Silence may be only the network, and gets more time than hanging up.
+        for (hung_up, patience) in [(true, GONE), (false, AWAY)] {
+            let (mut board, now) = pair();
+            let number = board.submit(job(2, None), now);
+            let id = next(&mut board, A).unwrap().id;
+            if hung_up {
+                board.unwatched(number, now);
+            }
+            for (later, wanted) in [(now + patience, true), (now + patience * 2, false)] {
+                assert!(board.hear(A, &[id], later) && board.hear(B, &[], later));
+                board.sweep(later);
+                assert_eq!(board.unwanted(A, &[id]).is_empty(), wanted);
+            }
+            assert!(board.watch(number, 0, now).is_none());
+            assert!(next(&mut board, B).is_none());
+        }
     }
 }

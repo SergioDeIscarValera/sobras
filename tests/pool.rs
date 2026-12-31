@@ -1,10 +1,12 @@
 //! A whole pool on this machine: the real program, several times.
 
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -538,4 +540,77 @@ fn a_long_piece_is_heard_before_it_ends() {
         pool.owner(&[&["run", "--each", "7", "--follow", "--"][..], &shell(script)].concat());
     assert_eq!(text(&output.stdout), "step 7\nend\n");
     assert!(text(&output.stderr).contains(", piece 1: step 7\n"), "{}", text(&output.stderr));
+}
+
+/// Carries what goes to the coordinator, and may be cut as a network is.
+struct Road {
+    address: String,
+    cut: Arc<AtomicBool>,
+}
+
+impl Road {
+    fn to(there: &str) -> Self {
+        let (listener, there) = (TcpListener::bind("127.0.0.1:0").unwrap(), there.to_owned());
+        let address = listener.local_addr().unwrap().to_string();
+        let cut = Arc::new(AtomicBool::new(false));
+        let is_cut = cut.clone();
+        thread::spawn(move || {
+            for near in listener.incoming().map(Result::unwrap) {
+                let far = TcpStream::connect(&there).unwrap();
+                for (from, to) in [(&near, &far), (&far, &near)] {
+                    let (from, to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+                    let is_cut = is_cut.clone();
+                    thread::spawn(move || carry(from, to, &is_cut));
+                }
+            }
+        });
+        Self { address, cut }
+    }
+}
+
+fn carry(mut from: TcpStream, mut to: TcpStream, is_cut: &AtomicBool) {
+    from.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+    let mut bytes = [0; 4096];
+    while !is_cut.load(Ordering::Relaxed) {
+        match from.read(&mut bytes) {
+            Ok(0) => break,
+            Ok(count) if to.write_all(&bytes[..count]).is_err() => break,
+            Err(error) if !matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                break;
+            }
+            _ => {}
+        }
+    }
+    let _ = (from.shutdown(Shutdown::Both), to.shutdown(Shutdown::Both));
+}
+
+/// The machine that works and the one that asked are the same, and it loses the network for
+/// longer than it takes to be given up for lost.
+#[test]
+fn a_cut_of_the_network_does_not_throw_work_away() {
+    let mut pool = Pool::with(&[]);
+    let road = Road::to(&pool.address);
+    pool.address = road.address.clone();
+    pool.join("a", &[]);
+    pool.wait_for(1, "asks to join");
+    let key = pool.machines()[0][..8].to_owned();
+    assert!(pool.owner(&["approve", &key, "--sender"]).status.success());
+    pool.wait_for(1, "idle");
+    let starts = pool.folder.join("starts");
+    let script = if cfg!(windows) {
+        format!("echo x>>{}& ping -n 11 127.0.0.1 >nul& echo done", starts.display())
+    } else {
+        format!("echo x >> {}; sleep 10; echo done", starts.display())
+    };
+    let asked = pool.command("a", &[&["run", "--"][..], &shell(&script)].concat());
+    let asked = { asked }.stdout(Stdio::piped()).spawn().unwrap();
+    while !starts.exists() {
+        thread::sleep(Duration::from_millis(50));
+    }
+    road.cut.store(true, Ordering::Relaxed);
+    pool.wait_for(1, "away");
+    road.cut.store(false, Ordering::Relaxed);
+    let output = asked.wait_with_output().unwrap();
+    assert_eq!(text(&output.stdout), "done\n");
+    assert_eq!(text(&fs::read(starts).unwrap()).lines().count(), 1);
 }

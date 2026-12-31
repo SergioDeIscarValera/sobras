@@ -2,7 +2,7 @@
 //! TLS 1.3 with raw public keys (RFC 7250): there are no certificates, no
 //! names and no authorities, only the key each side expects.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Error, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
@@ -177,15 +177,15 @@ impl Channel {
         let mut last = None;
         let socket = address
             .to_socket_addrs()
-            .map_err(|error| format!("{address}: {error}"))?
+            .map_err(|error| Error::new(ErrorKind::HostUnreachable, format!("{address}: {error}")))?
             .find_map(|address| {
                 TcpStream::connect_timeout(&address, GREETING)
                     .map_err(|error| last = Some(error))
                     .ok()
             });
         let mut socket = socket.ok_or_else(|| match last {
-            Some(error) => format!("{address}: {error}"),
-            None => format!("{address}: the name has no address"),
+            Some(error) => Error::new(error.kind(), format!("{address}: {error}")),
+            None => Error::other(format!("{address}: the name has no address")),
         })?;
         prepare(&socket)?;
         let resolver = AlwaysResolvesClientRawPublicKeys::new(identity.certified.clone());
@@ -198,7 +198,9 @@ impl Channel {
         let mut tls = ClientConnection::new(Arc::new(config), ServerName::try_from("sobras")?)?;
         while tls.is_handshaking() {
             tls.complete_io(&mut socket).map_err(|error| {
-                format!("{address} did not prove that it has the key {}: {error}", peer.short())
+                let key = peer.short();
+                let text = format!("{address} did not prove that it has the key {key}: {error}");
+                Error::new(error.kind(), text)
             })?;
         }
         Self::ready(&socket.try_clone()?, StreamOwned::new(tls, socket), peer)
@@ -233,7 +235,7 @@ impl Channel {
         let mut frame = Vec::new();
         (&mut self.stream).take(length as u64).read_to_end(&mut frame)?;
         if frame.len() < length {
-            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+            return Err(Error::from(ErrorKind::UnexpectedEof).into());
         }
         Ok(serde_json::from_slice(&frame)?)
     }

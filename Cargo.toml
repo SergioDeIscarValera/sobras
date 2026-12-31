@@ -11,6 +11,11 @@ publish = false
 ash = "0.38"
 blake3 = "1.8"
 clap = { version = "4.6", features = ["derive"] }
+cranelift-codegen = { version = "0.139.1", default-features = false, features = ["std", "unwind", "host-arch"] }
+cranelift-frontend = "0.139.1"
+cranelift-jit = "0.139.1"
+cranelift-module = "0.139.1"
+cranelift-native = "0.139.1"
 naga = { version = "31", features = ["wgsl-in", "spv-out"] }
 rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum"] }
 serde = { version = "1", features = ["derive"] }

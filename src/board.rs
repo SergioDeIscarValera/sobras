@@ -339,6 +339,7 @@ impl Board {
             let piece = Piece {
                 id,
                 command: work.job.command.iter().map(|word| word.replace("{}", item)).collect(),
+                item: work.job.warm.then(|| item.into()),
                 program: work.job.program.clone(),
                 inputs: !work.job.inputs.is_empty(),
                 threads,
@@ -533,6 +534,7 @@ mod tests {
             threads,
             os: None,
             program: None,
+            warm: false,
             retries: 1,
         }
     }

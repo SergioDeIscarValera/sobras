@@ -41,6 +41,8 @@ pub struct Job {
     pub os: Option<String>,
     /// What the first word of the command stands for, if not for itself.
     pub program: Option<Program>,
+    /// Whether the command stays open and is told the items one by one. See `warm`.
+    pub warm: bool,
     /// How many more times a piece that fails is tried.
     pub retries: u32,
 }
@@ -56,6 +58,8 @@ pub struct Piece {
     pub id: PieceId,
     pub command: Vec<String>,
     pub program: Option<Program>,
+    /// What to tell a command that stays open.
+    pub item: Option<String>,
     /// Whether it needs files. Which ones is asked once for the whole job.
     pub inputs: bool,
     pub threads: usize,

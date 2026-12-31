@@ -1,9 +1,8 @@
 //! Runs a command with everything it starts, and ends all of it together.
 
-use std::fs::File;
 use std::io;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 pub struct Running {
     child: Child,
@@ -11,13 +10,14 @@ pub struct Running {
 }
 
 /// Starts a command in a folder, behind the programs of whoever uses the machine.
-pub fn start(command: &[String], folder: &Path, output: File, errors: File) -> io::Result<Running> {
+pub fn start(command: &[String], folder: &Path, pipes: [Stdio; 3]) -> io::Result<Running> {
     let (program, arguments) = command.split_first().ok_or(io::ErrorKind::InvalidInput)?;
     // A path is looked for in the folder on Windows too, and a bare name in PATH.
     let path = folder.join(program);
     let mut command =
         if program.contains(['/', '\\']) { Command::new(path) } else { Command::new(program) };
-    command.args(arguments).current_dir(folder).stdin(Stdio::null()).stdout(output).stderr(errors);
+    let [input, output, errors] = pipes;
+    command.args(arguments).current_dir(folder).stdin(input).stdout(output).stderr(errors);
     let (child, group) = Group::start(command)?;
     Ok(Running { child, group })
 }
@@ -25,6 +25,12 @@ pub fn start(command: &[String], folder: &Path, output: File, errors: File) -> i
 impl Running {
     pub fn group(&self) -> Group {
         self.group.clone()
+    }
+
+    /// Its two ends, if it was started with pipes. They can be taken once.
+    pub fn pipes(&mut self) -> (ChildStdin, ChildStdout) {
+        let pipes = self.child.stdin.take().zip(self.child.stdout.take());
+        pipes.expect("it was started with pipes")
     }
 
     /// Waits for the command, ends what it left behind and returns its code.
@@ -176,8 +182,8 @@ mod tests {
     }
 
     fn run(folder: &Folder, command: &[String]) -> io::Result<Running> {
-        let file = |name| File::create(folder.0.join(name)).unwrap();
-        start(command, &folder.0, file("out"), file("err"))
+        let file = |name| std::fs::File::create(folder.0.join(name)).unwrap().into();
+        start(command, &folder.0, [Stdio::null(), file("out"), file("err")])
     }
 
     #[test]

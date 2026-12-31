@@ -13,6 +13,7 @@ pub mod process;
 pub mod protocol;
 pub mod report;
 pub mod store;
+pub mod submit;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;

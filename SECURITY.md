@@ -5,3 +5,22 @@
 Do not open a public issue. Use [Report a vulnerability](https://github.com/SergioDeIscarValera/sobras/security/advisories/new),
 in the Security tab, which reaches the maintainer in private. Say what you did,
 what happened and on which version. Only the latest release gets fixes.
+
+## What it trusts
+
+Sobras runs commands that arrive from the network: that is its purpose.
+
+- Every machine has an Ed25519 key, in a file that only its user can read. Both
+  sides prove theirs before anything is said, over TLS 1.3 with post-quantum
+  key exchange. There are no passwords and no certificates.
+- A machine only obeys the coordinator whose key it was given.
+- The coordinator only speaks to machines somebody approved. An approved machine
+  receives work. It cannot send any, unless it was approved with `--sender`.
+- **Whoever may send work can run anything on every machine of the pool**, as the
+  user that runs `sobras join`. Commands are not isolated from that user's files.
+- A machine of the pool can lie about its results. Approve only your own.
+- Names of files from other machines are refused if they lead out of their folder,
+  and contents are checked against their BLAKE3 hash.
+
+`sobras listen`, which measures the network, has no key. It moves zeros and
+nothing else. Keep it open only while you measure.

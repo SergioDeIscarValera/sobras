@@ -11,14 +11,50 @@ thousands of times slower than local memory, and no software changes that.
 
 ## Status
 
-Early. Nothing is distributed yet: the first milestone measures the machines.
+Early. Machines join a pool, run commands and send back their files, on Linux
+and Windows. Renders, mathematics and AI have nothing of their own yet.
 [ROADMAP.md](ROADMAP.md) has the plan, and the number that closes each step.
 
-## Measure your machines
+There is no release: build it with [Rust](https://rustup.rs), a C compiler and
+`cargo build --release`. It is one file, and it needs nothing installed.
 
-There is no release yet: build it with [Rust](https://rustup.rs) and
-`cargo build --release`. It is one file, and it needs nothing installed besides
-the driver of the graphics card.
+## Make a pool
+
+One machine keeps the queue. It prints its key:
+
+```bash
+sobras serve
+```
+
+Each machine that will work calls it, and waits to be approved:
+
+```bash
+sobras join 192.168.1.20 4b543db9...   # the next time, `sobras join` is enough
+```
+
+Back on the first one:
+
+```bash
+sobras machines                        # who is here, and who asks to come in
+sobras approve cc500d39
+sobras run --each 1..300 --threads 1 --input primes.py -- python3 primes.py {}
+```
+
+The command runs once for each item, in an empty folder with its inputs. What it
+prints comes out in the order of the items, and the files it makes land where you
+are, or in `--to`. The programs it needs have to be on the machines: one that
+lacks them says so, and the others do its part.
+
+- A machine that dies or loses the network has its pieces done by another.
+- A piece that fails is tried twice more, on another machine if there is one.
+- A file travels once to each machine, however many pieces need it.
+- Work runs behind the programs of whoever uses the machine, and none starts on
+  battery. `sobras join --when-idle` also waits for the keyboard to rest.
+- If you stop `sobras run`, or the machine with the queue restarts, the job ends.
+
+`sobras join` works while its window is open. It does not install itself yet.
+
+## Measure your machines
 
 ```bash
 sobras bench                          # on each machine: writes sobras-<host>.json

@@ -1,9 +1,20 @@
+use std::net::{Ipv4Addr, TcpListener};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::thread;
 
-use clap::{Parser, Subcommand};
-
+use clap::{Args, Parser, Subcommand};
+use sobras::agent::{Agent, Limits};
+use sobras::coordinator::Coordinator;
+use sobras::id::Key;
+use sobras::identity::{Identity, home};
+use sobras::line::{Line, Pool, surprise};
+use sobras::protocol::{PORT, Reply, Request, Role};
+use sobras::submit::{self, Order};
 use sobras::{Result, awake, bench, compare};
+
+const GB: u64 = 1_000_000_000;
 
 /// One place to send heavy work, made of the computers you already have.
 #[derive(Parser)]
@@ -15,6 +26,52 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Keep the queue of a pool on this machine
+    Serve {
+        /// The address and port to listen on
+        #[arg(long, default_value_t = format!("0.0.0.0:{PORT}"))]
+        listen: String,
+        /// Disk for the files of the jobs, in GB
+        #[arg(long, default_value_t = 20)]
+        room: u64,
+    },
+    /// Work for a pool
+    Join {
+        /// The address of the coordinator, the first time
+        #[arg(requires = "key")]
+        address: Option<String>,
+        /// The key that `sobras serve` prints, the first time
+        key: Option<Key>,
+        /// Threads to lend [default: all]
+        #[arg(long)]
+        threads: Option<usize>,
+        /// Take work on battery too
+        #[arg(long)]
+        on_battery: bool,
+        /// Take no work while somebody uses the keyboard or the mouse
+        #[arg(long)]
+        when_idle: bool,
+        /// Disk for the files of the jobs, in GB
+        #[arg(long, default_value_t = 10)]
+        room: u64,
+    },
+    /// List the machines of the pool, and those that ask to come in
+    Machines,
+    /// Let a machine into the pool
+    Approve {
+        /// The start of its key
+        key: String,
+        /// Let it send work too: it will be able to run anything on every machine
+        #[arg(long)]
+        sender: bool,
+    },
+    /// Put a machine out of the pool
+    Revoke {
+        /// The start of its key
+        key: String,
+    },
+    /// Run a command on the pool, once for each item
+    Run(Run),
     /// Measure this machine and write a report
     Bench {
         /// Where to write the report [default: sobras-<host>.json]
@@ -40,11 +97,112 @@ enum Command {
     },
 }
 
-fn run(cli: Cli) -> Result<()> {
-    if !matches!(cli.command, Command::Compare { .. }) && !awake::stay() {
+#[derive(Args)]
+struct Run {
+    /// The items: 1..100, a,b,c or @file, one a line
+    #[arg(long, default_value = "", hide_default_value = true)]
+    each: String,
+    /// A file or folder the command needs, any number of times
+    #[arg(long, value_name = "PATH")]
+    input: Vec<PathBuf>,
+    /// Where to leave the files the command makes
+    #[arg(long, default_value = ".", value_name = "FOLDER")]
+    to: PathBuf,
+    /// Threads each piece uses [default: a whole machine]
+    #[arg(long)]
+    threads: Option<usize>,
+    /// Only on machines with this system: linux, windows or macos
+    #[arg(long)]
+    os: Option<String>,
+    /// How many more times to try a piece that fails
+    #[arg(long, default_value_t = 2)]
+    retries: u32,
+    /// The command, with {} where the item goes
+    #[arg(last = true, required = true)]
+    command: Vec<String>,
+}
+
+fn serve(listen: &str, room: u64) -> Result<()> {
+    let home = home()?;
+    let identity = Identity::open(&home)?;
+    let coordinator = Coordinator::open(&home, &identity, room * GB)?;
+    let listener =
+        TcpListener::bind(listen).map_err(|error| format!("cannot listen on {listen}: {error}"))?;
+    let address = listener.local_addr()?;
+    let mut here = address;
+    if here.ip().is_unspecified() {
+        here.set_ip(Ipv4Addr::LOCALHOST.into());
+    }
+    Pool::new(&here.to_string(), identity.key).save(&home)?;
+    println!("listening on {address}. On each machine that will work:\n");
+    println!("  sobras join <address of this one> {}\n", identity.key);
+    coordinator.serve(listener);
+    Ok(())
+}
+
+fn line() -> Result<Line> {
+    let home = home()?;
+    Ok(Line::new(Pool::load(&home)?, Arc::new(Identity::open(&home)?)))
+}
+
+fn machines() -> Result<()> {
+    let Reply::Machines(listed) = line()?.ask(&Request::Machines)? else {
+        return Err(surprise());
+    };
+    for one in listed {
+        let machine = one.machine.map_or_else(String::new, |machine| {
+            format!("{}, {}, {} threads", machine.host, machine.os, machine.threads)
+        });
+        let state = match (one.role, one.working) {
+            (None, _) => format!("asks to join: sobras approve {}", one.key.short()),
+            (_, None) => "away".into(),
+            (_, Some(0)) => "idle".into(),
+            (_, Some(count)) => format!("{count} pieces in hand"),
+        };
+        let sender = if one.role > Some(Role::Worker) { ", may send work" } else { "" };
+        println!("{}  {machine}: {state}{sender}", one.key.short());
+    }
+    Ok(())
+}
+
+fn run(cli: Cli) -> Result<bool> {
+    if !matches!(cli.command, Command::Compare { .. } | Command::Machines) && !awake::stay() {
         eprintln!("this machine may go to sleep in the middle: keep it unlocked");
     }
     match cli.command {
+        Command::Serve { listen, room } => serve(&listen, room)?,
+        Command::Join { address, key, threads, on_battery, when_idle, room } => {
+            let home = home()?;
+            let identity = Arc::new(Identity::open(&home)?);
+            if let (Some(address), Some(key)) = (address, key) {
+                Pool::new(&address, key).save(&home)?;
+            }
+            let pool = Pool::load(&home)?;
+            let all = thread::available_parallelism().map_or(1, |count| count.get());
+            let threads = threads.unwrap_or(all).max(1);
+            let limits = Limits { on_battery, when_used: !when_idle };
+            Agent::open(&home, pool, identity, threads, limits, room * GB)?.run()
+        }
+        Command::Machines => machines()?,
+        Command::Approve { key, sender } => {
+            let role = if sender { Role::Sender } else { Role::Worker };
+            line()?.ask(&Request::Approve { key, role })?;
+        }
+        Command::Revoke { key } => {
+            line()?.ask(&Request::Revoke { key })?;
+        }
+        Command::Run(run) => {
+            let order = Order {
+                command: run.command,
+                items: submit::items(&run.each)?,
+                inputs: run.input,
+                to: run.to,
+                threads: run.threads,
+                os: run.os,
+                retries: run.retries,
+            };
+            return submit::run(Arc::new(line()?), &order);
+        }
         Command::Bench { out, disk, peer } => {
             let report = bench::run(&disk, peer.as_deref())?;
             let out = out.unwrap_or_else(|| format!("sobras-{}.json", report.machine.host).into());
@@ -56,12 +214,13 @@ fn run(cli: Cli) -> Result<()> {
         Command::Compare { reports } => compare::run(&reports)?,
         Command::Listen { address } => bench::net::listen(&address)?,
     }
-    Ok(())
+    Ok(true)
 }
 
 fn main() -> ExitCode {
     match run(Cli::parse()) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
         Err(error) => {
             eprintln!("sobras: {error}");
             ExitCode::FAILURE

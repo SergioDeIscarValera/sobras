@@ -2,21 +2,26 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::Result;
+use crate::channel::{Channel, Host};
+use crate::id::Hash;
 use crate::identity::Identity;
 use crate::limits;
 use crate::line::{Line, Pool, accepted, ask, surprise};
 use crate::process::{self, Group};
 use crate::programs::BLENDER;
-use crate::protocol::{Machine, Outcome, Piece, PieceId, Printed, Reply, Request};
+use crate::protocol::{Machine, Outcome, PORT, Piece, PieceId, Printed, Reply, Request};
+use crate::share::{self, LARGE, Share};
 use crate::store::{Blob, Named, Store, blob_of, inside, walk};
+use crate::swarm::Neighbour;
 use crate::warm::Warm;
 
 /// Text up to this long goes inside the message.
@@ -29,6 +34,8 @@ const MOST_TOLD: usize = 500;
 const LOOK: Duration = Duration::from_secs(5);
 /// How long a command that stays open may wait for its next piece.
 const WARMTH: Duration = Duration::from_secs(10);
+/// Machines that may ask for parts of files at once.
+const MOST_CALLS: usize = 64;
 
 pub struct Limits {
     pub on_battery: bool,
@@ -37,6 +44,12 @@ pub struct Limits {
 
 pub struct Agent {
     line: Line,
+    identity: Arc<Identity>,
+    /// Where other machines ask for parts of files.
+    listener: TcpListener,
+    /// Large files on their way.
+    shares: Mutex<HashMap<Hash, Arc<Share>>>,
+    guests: AtomicUsize,
     store: Store,
     work: PathBuf,
     machine: Machine,
@@ -125,8 +138,16 @@ impl Agent {
         }
         fs::create_dir_all(&work)?;
         let run = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_nanos() as u64;
+        // Any other port will do: the coordinator tells it to the others.
+        let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, PORT + 1))
+            .or_else(|_| TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)))?;
+        let port = listener.local_addr()?.port();
         Ok(Arc::new(Self {
-            line: Line::new(pool, identity),
+            line: Line::new(pool, identity.clone()),
+            identity,
+            listener,
+            shares: Mutex::default(),
+            guests: AtomicUsize::new(0),
             store: Store::open(home.join("files"), room)?,
             work,
             machine: Machine {
@@ -135,6 +156,7 @@ impl Agent {
                 threads,
                 run,
                 programs: BTreeMap::from([(BLENDER.into(), blenders.keys().cloned().collect())]),
+                port,
             },
             blenders,
             limits,
@@ -156,6 +178,8 @@ impl Agent {
         process::when_stopped(move || agent.leave());
         let agent = self.clone();
         thread::spawn(move || agent.report());
+        let agent = self.clone();
+        thread::spawn(move || agent.welcome());
         let mut said = String::new();
         loop {
             let error = self.attend().expect_err("it only returns when something fails");
@@ -227,7 +251,8 @@ impl Agent {
             let trip = self.trip.load(Ordering::Relaxed) as f64 / 1e6;
             let request = Request::Next { holding, paused: paused.is_some(), trip };
             match ask(&mut channel, &request)? {
-                Reply::Work { pieces, drop } => {
+                Reply::Work { pieces, drop, calls } => {
+                    calls.into_iter().for_each(|call| self.visit(call));
                     drop.iter().for_each(|id| self.drop_piece(id));
                     for piece in pieces {
                         let turn = self.turns.fetch_add(1, Ordering::Relaxed);
@@ -488,9 +513,10 @@ impl Agent {
         self.persist(&[turn], || {
             let mut asked = HashSet::new();
             let blobs = inputs.iter().map(|input| &input.blob);
-            let missing: Vec<&Blob> = blobs
+            let (large, missing): (Vec<_>, Vec<&Blob>) = blobs
                 .filter(|blob| !self.store.has(&blob.hash) && asked.insert(blob.hash))
-                .collect();
+                .partition(|blob| blob.size >= LARGE);
+            large.into_iter().try_for_each(|blob| self.bring(turn, blob))?;
             self.line.get(&missing, |position, bytes| {
                 self.store.receive(missing[position], |file| bytes(file))
             })
@@ -502,6 +528,87 @@ impl Agent {
         }
         drop(known);
         Ok(inputs)
+    }
+
+    /// A large file: if this machine has it, or is bringing it.
+    fn share(&self, hash: &Hash) -> Option<Arc<Share>> {
+        let shares = self.shares.lock().expect("the list is never left broken");
+        shares.get(hash).cloned().or_else(|| {
+            let path = self.store.path(hash);
+            let blob = Blob { hash: *hash, size: fs::metadata(&path).ok()?.len() };
+            Share::whole(blob, &path).ok().map(Arc::new)
+        })
+    }
+
+    /// Answers the machines that want parts of the files that are here.
+    fn welcome(self: Arc<Self>) {
+        let host = Host::new(&self.identity).expect("the same key already made a call");
+        for socket in self.listener.incoming().flatten() {
+            if self.guests.fetch_add(1, Ordering::Relaxed) >= MOST_CALLS {
+                self.guests.fetch_sub(1, Ordering::Relaxed);
+                continue;
+            }
+            let (agent, host) = (self.clone(), host.clone());
+            thread::spawn(move || {
+                // Whoever fails gets the file from another place.
+                let _ = agent.receive_guest(&host, socket);
+                agent.guests.fetch_sub(1, Ordering::Relaxed);
+            });
+        }
+    }
+
+    fn receive_guest(&self, host: &Host, socket: TcpStream) -> Result<()> {
+        let mut channel = host.answer(socket)?;
+        self.line.ask(&Request::Knows(channel.peer))?;
+        let first: share::Turn = channel.receive()?;
+        let share = self.share(&first.hash).ok_or("that file is not here")?;
+        share.trade(&mut channel, Some(first))
+    }
+
+    /// Calls a machine to give each other parts of a file. A firewall may be in
+    /// the way: then it calls this one, or the coordinator gives it all.
+    fn visit(&self, Neighbour { key, address, blob }: Neighbour) {
+        let Some(share) = self.share(&blob.hash) else { return };
+        let identity = self.identity.clone();
+        thread::spawn(move || {
+            let channel = Channel::call(&address, &identity, key);
+            channel.and_then(|mut channel| share.trade(&mut channel, None))
+        });
+    }
+
+    /// Brings a large file, from the coordinator and from whoever has some of it.
+    fn bring(&self, turn: Turn, blob: &Blob) -> Result<()> {
+        let part = self.store.part();
+        let share = Arc::new(Share::new(blob.clone(), part.clone())?);
+        let shares = || self.shares.lock().expect("the list is never left broken");
+        shares().insert(blob.hash, share.clone());
+        let brought = self.gather(turn, &share);
+        shares().remove(&blob.hash);
+        brought?;
+        share.close();
+        if blob_of(&part)? != *blob {
+            // Somebody gave a bad part. The coordinator has it all.
+            return self.line.get(&[blob], |_, bytes| self.store.receive(blob, |file| bytes(file)));
+        }
+        self.store.keep(blob, &part)?;
+        share.finished();
+        Ok(())
+    }
+
+    fn gather(&self, turn: Turn, share: &Share) -> Result<()> {
+        let ask = || self.line.ask(&Request::Share(share.blob.hash));
+        let Reply::Neighbours(others) = ask()? else { return Err(surprise()) };
+        others.into_iter().for_each(|other| self.visit(other));
+        while !share.is_whole() {
+            let lacks = share.lacks();
+            if !lacks.is_empty() {
+                self.persist(&[turn], || self.line.part(share, lacks.clone()))?;
+            }
+            if !self.holds(turn) {
+                return Err("it was no longer wanted".into());
+            }
+        }
+        Ok(())
     }
 
     fn printed(&self, turn: Turn, path: &Path) -> Result<Printed> {

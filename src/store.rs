@@ -169,19 +169,27 @@ impl Store {
         blob: &Blob,
         fill: impl FnOnce(&mut dyn Write) -> Result<()>,
     ) -> Result<()> {
-        let number = self.next.fetch_add(1, Ordering::Relaxed);
-        let part = self.folder.join(format!("{number}.part"));
-        let kept = receive(&part, blob, fill).and_then(|()| {
-            protect(&part)?;
-            let mut room = self.room.lock().expect("two numbers are never left broken");
-            let known = self.has(&blob.hash);
-            fs::rename(&part, self.path(&blob.hash))?;
-            room.used += if known { 0 } else { blob.size };
-            Ok(())
-        });
+        let part = self.part();
+        let kept = receive(&part, blob, fill).and_then(|()| self.keep(blob, &part));
         let _ = fs::remove_file(&part);
         // Two threads may bring the same file: the second finds it in place.
         if self.has(&blob.hash) { Ok(()) } else { kept }
+    }
+
+    /// Where to write a file until it is whole.
+    pub fn part(&self) -> PathBuf {
+        let number = self.next.fetch_add(1, Ordering::Relaxed);
+        self.folder.join(format!("{number}.part"))
+    }
+
+    /// Takes a file whose hash was checked.
+    pub fn keep(&self, blob: &Blob, part: &Path) -> Result<()> {
+        protect(part)?;
+        let mut room = self.room.lock().expect("two numbers are never left broken");
+        let known = self.has(&blob.hash);
+        fs::rename(part, self.path(&blob.hash))?;
+        room.used += if known { 0 } else { blob.size };
+        Ok(())
     }
 
     /// Puts a file where a command will find it, without copying it if the

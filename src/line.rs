@@ -13,6 +13,7 @@ use crate::channel::Channel;
 use crate::id::{Hash, Key};
 use crate::identity::Identity;
 use crate::protocol::{PORT, Reply, Request};
+use crate::share::Share;
 use crate::store::Blob;
 
 /// Files on their way at once: a slow network does not wait for each one.
@@ -164,6 +165,23 @@ impl Line {
             if let Some(next) = unasked.next() {
                 channel.send(&Request::Get(next.hash))?;
             }
+        }
+        self.rest(channel);
+        Ok(())
+    }
+}
+
+impl Line {
+    /// Brings some part of a large file that nobody else is bringing.
+    pub fn part(&self, share: &Share, lacks: Vec<usize>) -> Result<()> {
+        let request = Request::Part { hash: share.blob.hash, lacks };
+        let (mut channel, reply) = self.open(|channel| ask(channel, &request))?;
+        let Reply::Part(part) = accepted(reply)? else { return Err(surprise()) };
+        let size = share.size(part);
+        match share.claim(part) {
+            Some(claim) => channel.receive_bytes(claim, size)?,
+            // Another machine was faster, and the bytes are on their way.
+            None => channel.receive_bytes(std::io::sink(), size)?,
         }
         self.rest(channel);
         Ok(())

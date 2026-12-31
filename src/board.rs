@@ -546,7 +546,8 @@ mod tests {
     const B: Key = Id([2; 32]);
 
     fn machine(host: &str, os: &str) -> Machine {
-        Machine { host: host.into(), os: os.into(), threads: 8, run: 1, programs: BTreeMap::new() }
+        let (host, os, programs) = (host.into(), os.into(), BTreeMap::new());
+        Machine { host, os, threads: 8, run: 1, programs, port: 0 }
     }
 
     fn job(items: usize, threads: Option<usize>) -> Job {

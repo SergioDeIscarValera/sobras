@@ -1,8 +1,9 @@
 //! The machine that keeps the queue. The others call it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::net::{TcpListener, TcpStream};
+use std::io::{Seek, SeekFrom};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -17,7 +18,9 @@ use crate::channel::{Channel, Host};
 use crate::id::Key;
 use crate::identity::Identity;
 use crate::protocol::{Listed, Machine, PieceId, Reply, Request, Role};
-use crate::store::Store;
+use crate::share::PART;
+use crate::store::{Blob, Store};
+use crate::swarm::Swarm;
 
 /// How long a question may wait for news. Shorter than `board::GONE`, because
 /// asking again is also how a machine says that it is alive.
@@ -99,6 +102,7 @@ pub struct Coordinator {
     store: Store,
     members: Mutex<Members>,
     board: Mutex<Board>,
+    swarm: Mutex<Swarm>,
     /// Rings when there may be work, or results.
     news: Condvar,
     calls: AtomicUsize,
@@ -113,6 +117,7 @@ impl Coordinator {
             store: Store::open(home.join("pool"), limit)?,
             members: Mutex::new(Members::open(home.join("members.json"))?),
             board: Mutex::new(Board::starting_at(started)),
+            swarm: Mutex::default(),
             news: Condvar::new(),
             calls: AtomicUsize::new(0),
         }))
@@ -153,6 +158,10 @@ impl Coordinator {
         self.members.lock().expect("the list is never left broken")
     }
 
+    fn swarm(&self) -> MutexGuard<'_, Swarm> {
+        self.swarm.lock().expect("the lists are never left broken")
+    }
+
     fn role(&self, key: Key) -> Option<Role> {
         if key == self.owner {
             return Some(Role::Owner);
@@ -161,16 +170,17 @@ impl Coordinator {
     }
 
     fn attend(&self, socket: TcpStream) -> Result<()> {
+        let from = socket.peer_addr()?.ip();
         let mut channel = self.host.answer(socket)?;
         let mut joined = false;
-        let ended = self.converse(&mut channel, &mut joined);
+        let ended = self.converse(&mut channel, from, &mut joined);
         if joined {
             self.board().hung_up(channel.peer, Instant::now());
         }
         ended
     }
 
-    fn converse(&self, channel: &mut Channel, joined: &mut bool) -> Result<()> {
+    fn converse(&self, channel: &mut Channel, from: IpAddr, joined: &mut bool) -> Result<()> {
         loop {
             let request = channel.receive()?;
             *joined |= matches!(request, Request::Join(_));
@@ -195,11 +205,26 @@ impl Coordinator {
                 }
                 continue;
             }
+            if let Request::Join(machine) = &request {
+                let address = SocketAddr::new(from, machine.port).to_string();
+                self.swarm().join(channel.peer, address);
+            }
             match request {
+                Request::Part { hash, lacks } if self.store.has(&hash) => {
+                    let mut file = fs::File::open(self.store.path(&hash))?;
+                    let size = file.metadata()?.len();
+                    let Some(part) = self.swarm().pick(&hash, &lacks) else {
+                        channel.send(&Reply::Refused("there is no such part".into()))?;
+                        continue;
+                    };
+                    let start = file.seek(SeekFrom::Start(part as u64 * PART))?;
+                    channel.send(&Reply::Part(part))?;
+                    channel.send_bytes(file, PART.min(size.saturating_sub(start)))?;
+                }
                 Request::Get(hash) if self.store.has(&hash) => {
                     let file = fs::File::open(self.store.path(&hash))?;
                     let size = file.metadata()?.len();
-                    channel.send(&Reply::Bytes(crate::store::Blob { hash, size }))?;
+                    channel.send(&Reply::Bytes(Blob { hash, size }))?;
                     channel.send_bytes(file, size)?;
                 }
                 Request::Put(blob) => {
@@ -258,6 +283,18 @@ impl Coordinator {
                 self.news.notify_all();
                 Reply::Ok
             }
+            Request::Share(hash) if self.store.has(&hash) => {
+                let blob = Blob { hash, size: fs::metadata(self.store.path(&hash))?.len() };
+                let here: BTreeSet<Key> = self.board().machines().map(|(key, ..)| key).collect();
+                let others = self.swarm().enter(peer, &blob, &here);
+                // They may be waiting for work, and now they have somebody to call.
+                self.news.notify_all();
+                Reply::Neighbours(others)
+            }
+            Request::Knows(key) => match self.role(key) {
+                Some(_) => Reply::Ok,
+                None => return Err("that machine is not of this pool".into()),
+            },
             Request::Lacks(mut hashes) => {
                 hashes.retain(|hash| !self.store.has(hash));
                 Reply::Lacking(hashes)
@@ -283,7 +320,9 @@ impl Coordinator {
                 self.news.notify_all();
                 Reply::Ok
             }
-            Request::Get(hash) => return Err(format!("the file {} is gone", hash.short()).into()),
+            Request::Get(hash) | Request::Share(hash) | Request::Part { hash, .. } => {
+                return Err(format!("the file {} is gone", hash.short()).into());
+            }
             Request::Put(_) => unreachable!("answered where the bytes are read"),
         })
     }
@@ -297,9 +336,10 @@ impl Coordinator {
         loop {
             let drop = board.unwanted(peer, holding);
             let pieces = if paused { Vec::new() } else { board.fill(peer, trip) };
+            let calls = self.swarm().calls(peer);
             let left = PATIENCE.saturating_sub(start.elapsed());
-            if !pieces.is_empty() || !drop.is_empty() || left.is_zero() {
-                return Reply::Work { pieces, drop };
+            if !pieces.is_empty() || !drop.is_empty() || !calls.is_empty() || left.is_zero() {
+                return Reply::Work { pieces, drop, calls };
             }
             board = self.news.wait_timeout(board, left).expect("the board is never left broken").0;
         }

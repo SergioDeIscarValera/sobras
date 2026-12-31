@@ -1,3 +1,4 @@
+pub mod agent;
 pub mod awake;
 pub mod bench;
 pub mod board;

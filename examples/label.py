@@ -16,6 +16,8 @@ import traceback
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+ENOUGH, WASTE = 1024, 1.15
+
 parser = argparse.ArgumentParser()
 parser.add_argument("rows")
 parser.add_argument("--model", required=True)
@@ -50,13 +52,18 @@ with open(options.rows, encoding="utf-8") as file:
 
 
 def batches(texts):
-    """Rows of about the same length together, because the short ones are filled up."""
-    batch = []
+    """Rows of about the same length together: the short ones are filled up to the longest,
+    and that takes as long as if it were text. ENOUGH tokens already keep a card busy."""
+    batch, real = [], 0
     for index in sorted(range(len(texts)), key=lambda index: len(texts[index])):
-        if batch and len(texts[index]) * (len(batch) + 1) > options.batch:
+        length = len(texts[index])
+        filled = length * (len(batch) + 1)
+        wasted = real >= ENOUGH and filled > (real + length) * WASTE
+        if batch and (filled > options.batch or wasted):
             yield batch
-            batch = []
+            batch, real = [], 0
         batch.append(index)
+        real += length
     if batch:
         yield batch
 

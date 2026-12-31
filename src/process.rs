@@ -24,6 +24,9 @@ pub fn start(
         if program.contains(['/', '\\']) { Command::new(path) } else { Command::new(program) };
     let [input, output, errors] = pipes;
     command.env("SOBRAS_THREADS", threads.to_string());
+    // Some programs ask this variable where they are, and it would say where we are.
+    #[cfg(unix)]
+    command.env("PWD", std::path::absolute(folder)?);
     command.args(arguments).current_dir(folder).stdin(input).stdout(output).stderr(errors);
     let (child, group) = Group::start(command)?;
     Ok(Running { child, group })
@@ -199,6 +202,16 @@ mod tests {
         let code = run(&folder, &shell("echo hello&& exit 3")).unwrap().wait().unwrap();
         assert_eq!(code, 3);
         assert_eq!(std::fs::read_to_string(folder.0.join("out")).unwrap().trim(), "hello");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_is_told_the_folder_it_is_in() {
+        let folder = Folder::new();
+        // Not in a shell, which would put it right.
+        run(&folder, &["printenv".into(), "PWD".into()]).unwrap().wait().unwrap();
+        let said = std::fs::read_to_string(folder.0.join("out")).unwrap();
+        assert_eq!(Path::new(said.trim()), folder.0);
     }
 
     #[test]

@@ -5,7 +5,7 @@ use crate::report::{BUSY, GIB, Gpu, Report};
 
 struct Row {
     host: String,
-    /// CPU GFLOPS, memory GB/s, graphics GFLOPS, graphics GiB.
+    /// CPU GFLOPS, memory GB/s, graphics GFLOPS, GiB that belong to a card.
     figures: [f64; 4],
 }
 
@@ -19,7 +19,7 @@ impl Row {
                 report.cpu.all_gflops,
                 report.memory.read_gb_s,
                 add(|gpu| gpu.gflops),
-                add(|gpu| gpu.memory_bytes as f64 / GIB),
+                add(|gpu| if gpu.is_discrete() { gpu.memory_bytes as f64 / GIB } else { 0.0 }),
             ],
         }
     }
@@ -37,7 +37,7 @@ fn table(reports: &[Report]) -> String {
     let width = rows.iter().map(|row| row.host.chars().count()).max().unwrap_or(0);
     let mut text = format!(
         "{:width$}  {:>10}  {:>11}  {:>10}  {:>12}\n",
-        "", "cpu GFLOPS", "memory GB/s", "gpu GFLOPS", "gpu memory"
+        "", "cpu GFLOPS", "memory GB/s", "gpu GFLOPS", "card memory"
     );
     for Row { host, figures: [cpu, memory, gpu, gpu_memory] } in &rows {
         text += &format!(
@@ -111,6 +111,13 @@ mod tests {
         assert_eq!(words[0], ["tower", "900", "40.0", "18000", "16.0", "GiB"]);
         assert_eq!(words[1], ["laptop", "400", "40.0", "0", "0.0", "GiB"]);
         assert_eq!(words[2], ["together", "1300", "80.0", "18000", "16.0", "GiB"]);
+    }
+
+    #[test]
+    fn memory_borrowed_from_the_processor_is_not_added() {
+        let mut laptop = report("laptop", 400.0, &[9000.0, 300.0]);
+        laptop.gpus[1].kind = "integrated".into();
+        assert_eq!(Row::of(&laptop).figures[2..], [9300.0, 8.0]);
     }
 
     #[test]

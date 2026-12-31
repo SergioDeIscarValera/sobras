@@ -33,7 +33,8 @@ sobras bench --peer 192.168.1.20      # on the other, with the address of the fi
 ```
 
 A report takes about 20 seconds. Close what else is running: it says when the
-machine was busy.
+processor was busy. It cannot tell for a graphics card, and a browser is enough to
+take most of an integrated one.
 
 ## Licence
 

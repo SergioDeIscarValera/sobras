@@ -80,6 +80,12 @@ pub struct Gpu {
     pub matrix_units: bool,
 }
 
+impl Gpu {
+    pub fn is_discrete(&self) -> bool {
+        self.kind == "discrete"
+    }
+}
+
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let Self { machine, cpu, memory, .. } = self;

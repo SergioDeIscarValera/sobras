@@ -118,6 +118,10 @@ struct Run {
     /// Only on machines with this system: linux, windows or macos
     #[arg(long)]
     os: Option<String>,
+    /// The command stays open: it prints `@sobras ready`, reads one piece in each
+    /// line, {"item": "7", "folder": "/for/its/files"}, and answers `@sobras 0`
+    #[arg(long)]
+    warm: bool,
     /// How many more times to try a piece that fails
     #[arg(long, default_value_t = 2)]
     retries: u32,
@@ -206,6 +210,7 @@ fn run(cli: Cli) -> Result<bool> {
                 to: run.to,
                 threads: run.threads,
                 os: run.os,
+                warm: run.warm,
                 retries: run.retries,
             };
             return submit::run(Arc::new(line()?), order);

@@ -196,6 +196,30 @@ fn loses_no_piece_that_was_waiting_in_a_machine_that_dies() {
     assert_eq!(numbers, (1..=400).map(|item| item.to_string()).collect::<Vec<_>>());
 }
 
+/// It starts once in the whole job, and one that dies is started again.
+#[cfg(unix)]
+#[test]
+fn a_command_that_stays_open_does_every_piece() {
+    let pool = Pool::with(&["a"]);
+    let script = r#"
+        n=0; echo @sobras ready
+        while read -r line; do
+            n=$((n + 1)); item=${line#*:\"}; item=${item%%\"*}; folder=${line##*:\"}; folder=${folder%%\"*}
+            [ $item = 5 ] && [ $n -gt 1 ] && exit 9
+            echo $n > $folder/$item; echo chatter; echo @sobras 0
+        done"#;
+    let run = ["run", "--each", "1..8", "--warm", "--to", "out", "--"];
+    let output = pool.owner(&[&run[..], &shell(script)].concat());
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), "");
+    let turns = (1..=8).map(|item| {
+        let turn = fs::read(pool.folder.join(format!("here/out/{item}"))).unwrap();
+        text(&turn).trim().to_owned()
+    });
+    // The fifth took it down, and was tried again in a new one after the others.
+    assert_eq!(turns.collect::<Vec<_>>(), ["1", "2", "3", "4", "1", "1", "2", "3"]);
+}
+
 /// A machine that says goodbye takes what its commands started with it.
 #[cfg(unix)]
 #[test]

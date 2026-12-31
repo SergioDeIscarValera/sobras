@@ -25,6 +25,7 @@ pub struct Order {
     pub to: PathBuf,
     pub threads: Option<usize>,
     pub os: Option<String>,
+    pub warm: bool,
     pub retries: u32,
 }
 
@@ -186,6 +187,7 @@ pub fn run(line: Arc<Line>, order: Order) -> Result<bool> {
         threads: order.threads,
         os: order.os,
         program: None,
+        warm: order.warm,
         retries: order.retries,
     };
     let request = Request::Submit(job);

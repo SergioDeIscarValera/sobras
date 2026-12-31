@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
@@ -16,6 +17,7 @@ use crate::process::{self, Group};
 use crate::programs::BLENDER;
 use crate::protocol::{Machine, Outcome, Piece, PieceId, Printed, Reply, Request};
 use crate::store::{Blob, Named, Store, blob_of, inside, walk};
+use crate::warm::Warm;
 
 /// Text up to this long goes inside the message.
 const SHORT: u64 = 16 * 1024;
@@ -25,6 +27,8 @@ const PERSISTENCE: u64 = 10;
 const MOST_TOLD: usize = 500;
 /// How often to look at the battery and the keyboard.
 const LOOK: Duration = Duration::from_secs(5);
+/// How long a command that stays open may wait for its next piece.
+const WARMTH: Duration = Duration::from_secs(10);
 
 pub struct Limits {
     pub on_battery: bool,
@@ -42,6 +46,8 @@ pub struct Agent {
     held: Mutex<HashMap<PieceId, Hold>>,
     turns: AtomicU64,
     hands: Mutex<Hands>,
+    /// Commands that stay open, while they have no piece.
+    warm: Mutex<Vec<Warm>>,
     /// Microseconds that a question and its answer take to travel.
     trip: AtomicU64,
     /// What the coordinator has to know, and a bell for whoever tells it.
@@ -93,7 +99,7 @@ enum News {
 }
 
 /// Removes the folder of a piece however it ends.
-struct Scratch(PathBuf);
+pub struct Scratch(pub PathBuf);
 
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -135,6 +141,7 @@ impl Agent {
             held: Mutex::default(),
             turns: AtomicU64::new(0),
             hands: Mutex::new(Hands { free: threads, waiting: VecDeque::new() }),
+            warm: Mutex::default(),
             trip: AtomicU64::new(0),
             untold: Mutex::default(),
             bell: Condvar::new(),
@@ -215,6 +222,7 @@ impl Agent {
                 }
                 paused = reason;
             }
+            self.cool(|warm| warm.used.elapsed() < WARMTH);
             let holding = self.held().keys().copied().collect();
             let trip = self.trip.load(Ordering::Relaxed) as f64 / 1e6;
             let request = Request::Next { holding, paused: paused.is_some(), trip };
@@ -264,7 +272,13 @@ impl Agent {
         }
     }
 
+    /// Ends the open commands without a piece that do not pass.
+    fn cool(&self, keep: impl FnMut(&mut Warm) -> bool) {
+        self.warm.lock().expect("the list is never left broken").retain_mut(keep);
+    }
+
     fn drop_all(&self) {
+        self.cool(|_| false);
         self.held().drain().filter_map(|(_, hold)| hold.group).for_each(|group| group.end());
     }
 
@@ -338,23 +352,23 @@ impl Agent {
         let scratch = Scratch(self.work.join(turn.turn.to_string()));
         let folder = scratch.0.join("piece");
         fs::create_dir_all(&folder)?;
-        let inputs = self.furnish(turn, piece, &folder)?;
-
         let printed = [scratch.0.join("output"), scratch.0.join("errors")];
-        let start = Instant::now();
-        let running = process::start(
-            &self.command(piece)?,
-            &folder,
-            File::create(&printed[0])?,
-            File::create(&printed[1])?,
-        )
-        .map_err(|error| format!("cannot run {}: {error}", piece.command[0]))?;
-        match self.held().get_mut(&piece.id) {
-            Some(hold) if hold.turn == turn.turn => hold.group = Some(running.group()),
-            _ => running.group().end(),
-        }
-        let code = running.wait()?;
-        let seconds = start.elapsed().as_secs_f64();
+        let files = [File::create(&printed[0])?, File::create(&printed[1])?];
+        // What another job left open takes memory that this one may need.
+        self.cool(|warm| warm.job == piece.id.job);
+        let (code, seconds, inputs) = match &piece.item {
+            Some(item) => self.tell_warm(turn, piece, item, &folder, files)?,
+            None => {
+                let inputs = self.furnish(turn, piece, &folder)?;
+                let start = Instant::now();
+                let [output, errors] = files.map(Stdio::from);
+                let pipes = [Stdio::null(), output, errors];
+                let running = process::start(&self.command(piece)?, &folder, pipes)
+                    .map_err(|error| format!("cannot run {}: {error}", piece.command[0]))?;
+                self.grip(turn, Some(running.group()));
+                (running.wait()?, start.elapsed().as_secs_f64(), inputs)
+            }
+        };
         drop(busy);
         if !self.holds(turn) {
             return Err("it was no longer wanted".into());
@@ -380,6 +394,64 @@ impl Agent {
         let [output, errors] = printed.map(|path| self.printed(turn, &path));
         let files = made.into_iter().map(|(file, _)| file).collect();
         Ok(Outcome::Ended { code, output: output?, errors: errors?, files, seconds })
+    }
+
+    /// Notes what to end if a piece is no longer wanted, or ends it now if it is late.
+    fn grip(&self, turn: Turn, group: Option<Group>) -> bool {
+        match self.held().get_mut(&turn.id) {
+            Some(hold) if hold.turn == turn.turn => {
+                hold.group = group;
+                true
+            }
+            _ => {
+                group.iter().for_each(Group::end);
+                false
+            }
+        }
+    }
+
+    /// Does a piece with a command that stays open. Its first piece starts it.
+    fn tell_warm(
+        &self,
+        turn: Turn,
+        piece: &Piece,
+        item: &str,
+        folder: &Path,
+        [mut output, mut errors]: [File; 2],
+    ) -> Result<(i32, f64, Arc<Vec<Named>>)> {
+        let open = self.warm.lock().expect("the list is never left broken").pop();
+        let (mut warm, fresh) = match open {
+            Some(warm) => (warm, false),
+            None => {
+                let scratch = Scratch(self.work.join(format!("{}-warm", turn.turn)));
+                let place = scratch.0.join("piece");
+                fs::create_dir_all(&place)?;
+                self.furnish(turn, piece, &place)?;
+                let warm = Warm::start(piece.id.job, self.command(piece)?, place, scratch);
+                (warm.map_err(|error| format!("cannot run {}: {error}", piece.command[0]))?, true)
+            }
+        };
+        self.grip(turn, Some(warm.group()));
+        let ready = if fresh { warm.ready(&mut output)? } else { Ok(()) };
+        // Loading is not part of what a piece takes: it is done once.
+        let start = Instant::now();
+        let ended = match ready {
+            Ok(()) => warm.work(item, folder, &mut output)?,
+            Err(code) => Err(code),
+        };
+        let seconds = start.elapsed().as_secs_f64();
+        if let Ok(0) = ended {
+            output.set_len(0)?;
+        } else {
+            std::io::copy(&mut File::open(&warm.errors)?, &mut errors)?;
+        }
+        // From here on it works for another piece, whatever happens to this one.
+        // If this one was no longer wanted, the command was ended with it.
+        if ended.is_ok() && self.grip(turn, None) {
+            self.warm.lock().expect("the list is never left broken").push(warm);
+        }
+        let code = ended.unwrap_or_else(|code| code);
+        Ok((code, seconds, Arc::default()))
     }
 
     /// The command of a piece, with the program it asks for where this machine has it.

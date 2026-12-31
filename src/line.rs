@@ -2,13 +2,16 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{self, ErrorKind, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
+use crate::board::{AWAY, GONE};
 use crate::channel::Channel;
 use crate::id::{Hash, Key};
 use crate::identity::Identity;
@@ -93,6 +96,24 @@ impl Line {
 
     pub fn ask(&self, request: &Request) -> Result<Reply> {
         accepted(self.with(|channel| ask(channel, request))?)
+    }
+
+    /// Does something, again and again while the network fails, for as long as the
+    /// coordinator keeps a job for whoever is away.
+    pub fn patiently<T>(&self, mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+        let (start, mut said) = (Instant::now(), false);
+        loop {
+            match attempt() {
+                Err(error) if is_network(&error) && start.elapsed() < AWAY => {
+                    if !said && start.elapsed() > GONE {
+                        eprintln!("{error}. Trying again: the work goes on without us");
+                        said = true;
+                    }
+                    thread::sleep(Duration::from_millis(500));
+                }
+                result => return result,
+            }
+        }
     }
 
     fn put(&self, files: &[(&Blob, &Path)]) -> Result<()> {
@@ -199,6 +220,20 @@ pub fn accepted(reply: Reply) -> Result<Reply> {
         Reply::Unapproved => Err("the coordinator has not approved this machine".into()),
         reply => Ok(reply),
     }
+}
+
+/// Whether nothing was heard in time, and the other side may still be there.
+pub fn is_silence(error: &crate::Error) -> bool {
+    let kind = error.downcast_ref::<io::Error>().map(io::Error::kind);
+    matches!(kind, Some(ErrorKind::TimedOut | ErrorKind::WouldBlock))
+}
+
+fn is_network(error: &crate::Error) -> bool {
+    use ErrorKind::*;
+    let kind = error.downcast_ref::<io::Error>().map(io::Error::kind);
+    let broken = [ConnectionRefused, ConnectionReset, ConnectionAborted, NotConnected, BrokenPipe];
+    let lost = [UnexpectedEof, HostUnreachable, NetworkUnreachable, NetworkDown, AddrNotAvailable];
+    is_silence(error) || kind.is_some_and(|kind| broken.contains(&kind) || lost.contains(&kind))
 }
 
 pub fn surprise() -> crate::Error {

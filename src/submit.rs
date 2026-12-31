@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Sender, channel};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::Result;
 use crate::items::Items;
@@ -127,22 +127,50 @@ enum News {
 
 /// Asks for news without a pause, because asking is also what keeps the job alive.
 fn follow(line: &Line, job: u64, news: &Sender<News>) -> Result<()> {
-    let (mut seen, mut total, mut last) = (0, usize::MAX, Instant::now());
+    let (mut seen, mut total) = (0, usize::MAX);
     while seen < total {
-        match line.ask(&Request::Watch { job, seen }) {
-            Ok(Reply::Progress { finished, lines, running, machines, total: known }) => {
-                (last, total) = (Instant::now(), known);
-                seen += finished.len();
-                news.send(News::Lines(lines))?;
-                news.send(News::Finished(finished))?;
-                news.send(News::Status { running, machines })?;
-            }
-            Ok(_) => return Err(surprise()),
-            Err(error) if last.elapsed() > crate::board::GONE => return Err(error),
-            Err(_) => thread::sleep(Duration::from_millis(500)),
-        }
+        let reply = line.patiently(|| line.ask(&Request::Watch { job, seen }))?;
+        let Reply::Progress { finished, lines, running, machines, total: known } = reply else {
+            return Err(surprise());
+        };
+        total = known;
+        seen += finished.len();
+        news.send(News::Lines(lines))?;
+        news.send(News::Finished(finished))?;
+        news.send(News::Status { running, machines })?;
     }
     Ok(())
+}
+
+/// Writes only what comes after what was written before.
+struct Rest<'a> {
+    to: &'a mut dyn Write,
+    written: &'a mut u64,
+    passed: u64,
+}
+
+impl Write for Rest<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let known = (*self.written - self.passed).min(bytes.len() as u64) as usize;
+        self.to.write_all(&bytes[known..])?;
+        self.passed += bytes.len() as u64;
+        *self.written = self.passed.max(*self.written);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.to.flush()
+    }
+}
+
+/// Writes what is in a file of the pool, which may be large.
+fn copy(line: &Line, blob: &Blob, to: &mut dyn Write) -> Result<()> {
+    let mut written = 0;
+    line.patiently(|| {
+        // If the network broke in the middle, the beginning is there already.
+        let mut rest = Rest { to, written: &mut written, passed: 0 };
+        line.get(&[blob], |_, bytes| bytes(&mut rest))
+    })
 }
 
 /// Puts the results where whoever asked expects them.
@@ -182,21 +210,24 @@ impl Desk<'_> {
                 targets.push(inside(&self.to, &name)?);
             }
         }
-        self.line.get(&blobs, |position, bytes| {
-            let target = &targets[position];
-            if let Some(folder) = target.parent() {
-                fs::create_dir_all(folder)?;
-            }
-            let part = target.with_added_extension("part");
-            receive(&part, blobs[position], |to| bytes(to))?;
-            Ok(fs::rename(part, target)?)
-        })
+        let bring = || {
+            self.line.get(&blobs, |position, bytes| {
+                let target = &targets[position];
+                if let Some(folder) = target.parent() {
+                    fs::create_dir_all(folder)?;
+                }
+                let part = target.with_added_extension("part");
+                receive(&part, blobs[position], |to| bytes(to))?;
+                Ok(fs::rename(part, target)?)
+            })
+        };
+        self.line.patiently(bring)
     }
 
     fn print(&self, printed: &Printed, to: &mut dyn Write) -> Result<()> {
         match printed {
             Printed::Text(text) => to.write_all(text.as_bytes())?,
-            Printed::Stored(blob) => self.line.get(&[blob], |_, bytes| bytes(to))?,
+            Printed::Stored(blob) => copy(self.line, blob, to)?,
         }
         Ok(to.flush()?)
     }
@@ -229,7 +260,7 @@ impl Desk<'_> {
                         Printed::Text(text) => text.clone(),
                         Printed::Stored(blob) => {
                             let mut bytes = Vec::new();
-                            self.line.get(&[blob], |_, from| from(&mut bytes))?;
+                            copy(self.line, blob, &mut bytes)?;
                             String::from_utf8(bytes)?
                         }
                     };
@@ -449,6 +480,16 @@ mod tests {
         let path = folder.0.join("list");
         fs::write(&path, "one\n\ntwo words\r\n").unwrap();
         assert_eq!(items(&format!("@{}", path.display())).unwrap(), ["one", "two words"]);
+    }
+
+    #[test]
+    fn what_comes_twice_is_written_once() {
+        let (mut to, mut written) = (Vec::new(), 0);
+        for parts in [&["ab", "cd"][..], &["a"], &["abc", "def", "g"]] {
+            let mut rest = Rest { to: &mut to, written: &mut written, passed: 0 };
+            parts.iter().for_each(|part| rest.write_all(part.as_bytes()).unwrap());
+        }
+        assert_eq!(to, b"abcdefg");
     }
 
     #[test]

@@ -17,6 +17,7 @@ use crate::board::Board;
 use crate::channel::{Channel, Host};
 use crate::id::Key;
 use crate::identity::Identity;
+use crate::line::is_silence;
 use crate::protocol::{Listed, Machine, PieceId, Reply, Request, Role};
 use crate::share::PART;
 use crate::store::{Blob, Store};
@@ -172,17 +173,32 @@ impl Coordinator {
     fn attend(&self, socket: TcpStream) -> Result<()> {
         let from = socket.peer_addr()?.ip();
         let mut channel = self.host.answer(socket)?;
-        let mut joined = false;
-        let ended = self.converse(&mut channel, from, &mut joined);
+        let (mut joined, mut watched) = (false, None);
+        let ended = self.converse(&mut channel, from, &mut joined, &mut watched);
         if joined {
             self.board().hung_up(channel.peer, Instant::now());
+        }
+        // Silence may be only the network, and then it goes on when it comes back.
+        if let (Some(job), Err(error)) = (watched, &ended)
+            && !is_silence(error)
+        {
+            self.board().unwatched(job, Instant::now());
         }
         ended
     }
 
-    fn converse(&self, channel: &mut Channel, from: IpAddr, joined: &mut bool) -> Result<()> {
+    fn converse(
+        &self,
+        channel: &mut Channel,
+        from: IpAddr,
+        joined: &mut bool,
+        watched: &mut Option<u64>,
+    ) -> Result<()> {
         loop {
             let request = channel.receive()?;
+            if let Request::Watch { job, .. } = &request {
+                *watched = Some(*job);
+            }
             *joined |= matches!(request, Request::Join(_));
             // Asked each time: somebody revoked is out at once.
             let role = self.role(channel.peer);

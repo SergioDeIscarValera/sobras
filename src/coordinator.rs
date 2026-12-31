@@ -237,7 +237,7 @@ impl Coordinator {
                 self.news.notify_all();
                 Reply::Ok
             }
-            Request::Next { holding, paused } => self.next(peer, &holding, paused),
+            Request::Next { holding, paused, trip } => self.next(peer, &holding, paused, trip),
             Request::Report { exited, done } => {
                 let mut board = self.board();
                 exited.into_iter().for_each(|id| board.exited(peer, id));
@@ -285,7 +285,7 @@ impl Coordinator {
         })
     }
 
-    fn next(&self, peer: Key, holding: &[PieceId], paused: bool) -> Reply {
+    fn next(&self, peer: Key, holding: &[PieceId], paused: bool, trip: f64) -> Reply {
         let start = Instant::now();
         let mut board = self.board();
         if !board.hear(peer, holding, start) {
@@ -293,8 +293,7 @@ impl Coordinator {
         }
         loop {
             let drop = board.unwanted(peer, holding);
-            let next = || if paused { None } else { board.next(peer) };
-            let pieces: Vec<_> = std::iter::from_fn(next).collect();
+            let pieces = if paused { Vec::new() } else { board.fill(peer, trip) };
             let left = PATIENCE.saturating_sub(start.elapsed());
             if !pieces.is_empty() || !drop.is_empty() || left.is_zero() {
                 return Reply::Work { pieces, drop };

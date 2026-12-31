@@ -102,6 +102,8 @@ pub enum Request {
         holding: Vec<PieceId>,
         /// It wants no more for now, and only asks whether to go on.
         paused: bool,
+        /// Seconds that a question and its answer take to travel.
+        trip: f64,
     },
     Report {
         /// The command ended and its threads are free, but its files are still on the way.
@@ -143,7 +145,7 @@ pub enum Reply {
     Unapproved,
     Refused(String),
     Work {
-        /// As many as it has room for.
+        /// As many as it has room for, and some to start when those end.
         pieces: Vec<Piece>,
         /// Pieces it holds that are no longer wanted.
         drop: Vec<PieceId>,

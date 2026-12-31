@@ -86,7 +86,7 @@ under 30 MB of memory for an idle agent.
 - [ ] Frames sized to each machine's measured speed
 - [ ] Progress, and a finished sequence or video at the end
 - [ ] Machines send each other the scene, instead of all asking the coordinator
-- [ ] The next piece is sent before the last one ends, to hide a slow network
+- [x] The next piece is sent before the last one ends, to hide a slow network
 
 **Closes at** 85 % efficiency on a real animation.
 

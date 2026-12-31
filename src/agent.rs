@@ -1,6 +1,6 @@
 //! The machine that works: it asks for pieces, runs them and sends what they made.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,6 +39,9 @@ pub struct Agent {
     /// What it has in hand, with the command once it runs.
     held: Mutex<HashMap<PieceId, Hold>>,
     turns: AtomicU64,
+    hands: Mutex<Hands>,
+    /// Microseconds that a question and its answer take to travel.
+    trip: AtomicU64,
     /// What the coordinator has to know, and a bell for whoever tells it.
     untold: Mutex<Vec<(Turn, News)>>,
     bell: Condvar,
@@ -61,6 +64,25 @@ struct Hold {
 struct Turn {
     id: PieceId,
     turn: u64,
+}
+
+/// The threads that nobody uses, and the pieces that wait for some.
+struct Hands {
+    free: usize,
+    waiting: VecDeque<(Piece, u64)>,
+}
+
+/// The threads of a command. Once it ends, the next one starts.
+struct Busy {
+    agent: Arc<Agent>,
+    threads: usize,
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.agent.hands().free += self.threads;
+        self.agent.start_waiting();
+    }
 }
 
 enum News {
@@ -107,6 +129,8 @@ impl Agent {
             limits,
             held: Mutex::default(),
             turns: AtomicU64::new(0),
+            hands: Mutex::new(Hands { free: threads, waiting: VecDeque::new() }),
+            trip: AtomicU64::new(0),
             untold: Mutex::default(),
             bell: Condvar::new(),
             fetching: Mutex::default(),
@@ -136,6 +160,21 @@ impl Agent {
         self.held.lock().expect("the list is never left broken")
     }
 
+    fn hands(&self) -> MutexGuard<'_, Hands> {
+        self.hands.lock().expect("the list is never left broken")
+    }
+
+    /// Asks something that is answered at once, and so tells how far the coordinator is.
+    fn timed<T>(&self, ask: impl FnOnce() -> Result<T>) -> Result<T> {
+        let start = Instant::now();
+        let answer = ask()?;
+        let (now, known) = (start.elapsed().as_micros() as u64, self.trip.load(Ordering::Relaxed));
+        // One slow answer is often somebody busy, and not a longer road.
+        let trip = if known == 0 || now < known { now } else { known + (now - known) / 8 };
+        self.trip.store(trip, Ordering::Relaxed);
+        Ok(answer)
+    }
+
     /// Ends what is running and gives it back, so that nobody waits for it.
     fn leave(self: Arc<Self>) {
         self.drop_all();
@@ -147,7 +186,7 @@ impl Agent {
 
     fn attend(self: &Arc<Self>) -> Result<()> {
         let mut channel = self.line.call()?;
-        match ask(&mut channel, &Request::Join(self.machine.clone()))? {
+        match self.timed(|| ask(&mut channel, &Request::Join(self.machine.clone())))? {
             Reply::Unapproved => {
                 self.drop_all();
                 let key = self.line.key().short();
@@ -172,16 +211,17 @@ impl Agent {
                 paused = reason;
             }
             let holding = self.held().keys().copied().collect();
-            let request = Request::Next { holding, paused: paused.is_some() };
+            let trip = self.trip.load(Ordering::Relaxed) as f64 / 1e6;
+            let request = Request::Next { holding, paused: paused.is_some(), trip };
             match ask(&mut channel, &request)? {
                 Reply::Work { pieces, drop } => {
                     drop.iter().for_each(|id| self.drop_piece(id));
                     for piece in pieces {
                         let turn = self.turns.fetch_add(1, Ordering::Relaxed);
                         self.held().insert(piece.id, Hold { turn, group: None });
-                        let agent = self.clone();
-                        thread::spawn(move || agent.perform(&piece, turn));
+                        self.hands().waiting.push_back((piece, turn));
                     }
+                    self.start_waiting();
                 }
                 Reply::Unapproved => {
                     self.drop_all();
@@ -192,6 +232,24 @@ impl Agent {
                     return Err(surprise());
                 }
             }
+        }
+    }
+
+    /// Starts the pieces that there are threads for, in the order they came.
+    fn start_waiting(self: &Arc<Self>) {
+        let mut hands = self.hands();
+        while let Some((piece, turn)) = hands.waiting.pop_front() {
+            if !self.holds(Turn { id: piece.id, turn }) {
+                continue;
+            }
+            let threads = piece.threads.min(self.machine.threads);
+            if threads > hands.free {
+                hands.waiting.push_front((piece, turn));
+                return;
+            }
+            hands.free -= threads;
+            let busy = Busy { agent: self.clone(), threads };
+            thread::spawn(move || busy.agent.clone().perform(&piece, turn, busy));
         }
     }
 
@@ -209,10 +267,10 @@ impl Agent {
         self.held().get(&id).is_some_and(|hold| hold.turn == turn)
     }
 
-    fn perform(&self, piece: &Piece, turn: u64) {
+    fn perform(&self, piece: &Piece, turn: u64, busy: Busy) {
         let turn = Turn { id: piece.id, turn };
         let outcome =
-            self.work(piece, turn).unwrap_or_else(|error| Outcome::Unable(error.to_string()));
+            self.work(piece, turn, busy).unwrap_or_else(|error| Outcome::Unable(error.to_string()));
         self.tell(turn, News::Done(outcome));
     }
 
@@ -247,7 +305,7 @@ impl Agent {
             }
             let report = Request::Report { exited, done };
             // If it does not get there, the coordinator gives the pieces to others.
-            let _ = self.persist(&ended, || self.line.ask(&report));
+            let _ = self.persist(&ended, || self.timed(|| self.line.ask(&report)));
             let mut held = self.held();
             for Turn { id, turn } in ended {
                 if held.get(&id).is_some_and(|hold| hold.turn == turn) {
@@ -271,7 +329,7 @@ impl Agent {
         }
     }
 
-    fn work(&self, piece: &Piece, turn: Turn) -> Result<Outcome> {
+    fn work(&self, piece: &Piece, turn: Turn, busy: Busy) -> Result<Outcome> {
         let scratch = Scratch(self.work.join(turn.turn.to_string()));
         let folder = scratch.0.join("piece");
         fs::create_dir_all(&folder)?;
@@ -292,6 +350,7 @@ impl Agent {
         }
         let code = running.wait()?;
         let seconds = start.elapsed().as_secs_f64();
+        drop(busy);
         if !self.holds(turn) {
             return Err("it was no longer wanted".into());
         }

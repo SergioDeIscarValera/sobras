@@ -141,24 +141,36 @@ def main():
     options = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     options.add_argument("program")
     options.add_argument("--distance", type=float, default=20, help="round trip of the slow network, in ms")
+    options.add_argument("--only", choices=PARTS, action="append", help="measure this part, and maybe others")
     options = options.parse_args()
-    with tempfile.TemporaryDirectory(prefix="sobras-measure-") as folder:
+    show("program", os.path.getsize(options.program) / 1e6, "MB")
+    # In memory, or it would measure the disk.
+    with tempfile.TemporaryDirectory(prefix="sobras-measure-", dir="/dev/shm") as folder:
         pool = Pool(options.program, folder)
         try:
-            measure(pool, options.distance, folder)
+            for part in options.only or PARTS:
+                PARTS[part](pool, options)
         finally:
             for program in pool.running.values():
                 program.kill()
                 program.wait()
 
 
-def measure(pool, distance, folder):
-    median = lambda ask: statistics.median(ask() for _ in range(5))
-    show("program", os.path.getsize(pool.program) / 1e6, "MB")
+def median(ask):
+    return statistics.median(ask() for _ in range(5))
+
+
+def many(pool, count, *more):
+    """Milliseconds that each of many pieces takes."""
+    command = more if "--" in more else (*more, "--", "true")
+    return pool.owner("run", "--each", f"1..{count}", *command)[0] / count * 1000
+
+
+def idle(pool, _):
     pool.join("near", 1)
-    before, start = {home: pool.cpu(home) for home in ("owner", "near")}, time.monotonic()
+    before, start = {home: pool.cpu(home) for home in NAMES}, time.monotonic()
     time.sleep(10)
-    for home, name in (("owner", "coordinator"), ("near", "worker")):
+    for home, name in NAMES.items():
         spent, woken = (now - then for now, then in zip(pool.cpu(home), before[home]))
         seconds = time.monotonic() - start
         own, whole = pool.memory(home)
@@ -166,49 +178,73 @@ def measure(pool, distance, folder):
         show(f"idle {name}, memory with shared pages", whole, "MB")
         show(f"idle {name}, processor", spent / seconds * 1000, "ms/s")
         show(f"idle {name}, times it wakes up", woken / seconds, "/s")
-
-    show("a job of one piece, start to end", median(lambda: pool.owner("run", "--", "true")[0]) * 1000, "ms")
-    count = 2000
-    many = lambda n, *more: pool.owner("run", "--each", f"1..{n}", *more, "--", "true")[0]
-    before = {home: pool.cpu(home)[0] for home in ("owner", "near")}
-    show("nearby, each piece on one thread", many(count) / count * 1000, "ms")
-    for home, name in (("owner", "coordinator"), ("near", "worker")):
-        show(f"  processor of the {name}", (pool.cpu(home)[0] - before[home]) / count * 1000, "ms")
-    for count in (500, 4000):
-        words = ["--to", f"made{count}", "--each", f"1..{count}", "--", "sh", "-c", "echo {} > {}"]
-        show(f"  when it makes a file, {count} of them", pool.owner("run", *words)[0] / count * 1000, "ms")
-    # The million is only listed: nobody waits for it to be done.
-    listed = pool.start("owner-job", ["run", "--each", "1..1000000", "--", "sleep", "9"], home="owner")
-    pool.wait(1, "pieces in hand")
-    show("a job of a million pieces, in the coordinator", pool.memory("owner")[0], "MB")
-    show("  and in the program that sent it", pool.memory("owner-job")[0], "MB")
-    listed.terminate()
     pool.leave("near")
-    # The job is only forgotten when nobody has asked about it for a while.
-    time.sleep(12)
+
+
+def pieces(pool, _):
     pool.join("near", 1)
-
-    size = 1_000_000_000
-    with open(f"{folder}/big", "wb") as file:
-        for _ in range(size // 1_000_000):
-            file.write(os.urandom(1_000_000))
-    send = pool.owner("run", "--input", "big", "--", "true")[0]
-    again = pool.owner("run", "--input", "big", "--", "true")[0]
-    back = pool.owner("run", "--input", "big", "--to", "back", "--", "cp", "big", "copy")[0]
-    show("1 GB to the coordinator and to the worker", send, "s")
-    show("the same file again", again, "s")
-    show("1 GB back, copied by the command", back, "s")
-    for home, name in (("owner", "coordinator"), ("near", "worker")):
-        show(f"{name}, memory of its own after that", pool.memory(home)[0], "MB")
+    show("a job of one piece, start to end", median(lambda: many(pool, 1)), "ms")
+    before = {home: pool.cpu(home)[0] for home in NAMES}
+    show("nearby, each piece on one thread", many(pool, 2000), "ms")
+    for home, name in NAMES.items():
+        show(f"  processor of the {name}", (pool.cpu(home)[0] - before[home]) / 2000 * 1000, "ms")
+    for count in (500, 4000):
+        command = ["--to", f"made{count}", "--", "sh", "-c", "echo {} > {}"]
+        show(f"  when it makes a file, {count} of them", many(pool, count, *command), "ms")
     pool.leave("near")
 
-    road = slow_road(("127.0.0.1", pool.port), distance / 2000)
+
+def files(pool, _):
+    pool.join("near", 1)
+    with open(f"{pool.folder}/big", "wb") as file:
+        for _ in range(500):
+            file.write(os.urandom(1_000_000))
+    before = {home: pool.cpu(home)[0] for home in NAMES}
+    ask = lambda *words: pool.owner("run", "--input", "big", *words)[0]
+    show("500 MB to the coordinator and to the worker", ask("--", "true"), "s")
+    show("the same file again", ask("--", "true"), "s")
+    show("500 MB back, copied by the command", ask("--to", "back", "--", "cp", "big", "copy"), "s")
+    for home, name in NAMES.items():
+        show(f"  processor of the {name} for all that", pool.cpu(home)[0] - before[home], "s")
+        show(f"  {name}, memory of its own after it", pool.memory(home)[0], "MB")
+    os.mkdir(f"{pool.folder}/small")
+    for number in range(1000):
+        Path(f"{pool.folder}/small/{number}").write_text(str(number))
+    show("a folder of 1000 small files", pool.owner("run", "--input", "small", "--", "true")[0], "s")
+    pool.leave("near")
+
+
+def far(pool, options):
+    road = slow_road(("127.0.0.1", pool.port), options.distance / 2000)
     for threads in (1, 12):
         pool.join(f"far{threads}", threads, road)
-        count = 100 * min(threads, 4)
-        each = many(count, "--threads", "1") / count * 1000
-        show(f"{distance:g} ms away, each piece on {threads} threads", each, "ms")
+        each = many(pool, 100 * min(threads, 4), "--threads", "1")
+        show(f"{options.distance:g} ms away, each piece on {threads} threads", each, "ms")
+        command = ["--threads", "1", "--to", "far", "--", "sh", "-c", "echo {} > {}"]
+        show("  when it makes a file", many(pool, 100 * min(threads, 4), *command), "ms")
+        if threads == 12:
+            os.mkdir(f"{pool.folder}/many")
+            for number in range(100):
+                Path(f"{pool.folder}/many/{number}").write_text(f"many {number}")
+            show("  a folder of 100 small files", pool.owner("run", "--input", "many", "--", "true")[0], "s")
         pool.leave(f"far{threads}")
+
+
+def million(pool, _):
+    pool.join("near", 1)
+    # It is only listed: nobody waits for it to be done.
+    pool.start("sender", ["run", "--each", "1..1000000", "--", "sleep", "9"], home="owner")
+    pool.wait(1, "pieces in hand")
+    show("a job of a million pieces, in the coordinator", pool.memory("owner")[0], "MB")
+    show("  and in the program that sent it", pool.memory("sender")[0], "MB")
+    pool.leave("sender")
+    pool.leave("near")
+    time.sleep(13)
+    show("  and in the coordinator once it is forgotten", pool.memory("owner")[0], "MB")
+
+
+NAMES = {"owner": "coordinator", "near": "worker"}
+PARTS = {"idle": idle, "pieces": pieces, "files": files, "far": far, "million": million}
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 pub mod awake;
 pub mod bench;
+pub mod channel;
 pub mod compare;
 pub mod id;
 pub mod identity;

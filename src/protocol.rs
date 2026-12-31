@@ -1,0 +1,158 @@
+//! What machines say to each other. One side asks and the other answers, one
+//! message each, and the bytes of a file follow the message that names it.
+
+use serde::{Deserialize, Serialize};
+
+use crate::id::{Hash, Key};
+use crate::store::{Blob, Named};
+
+pub const PORT: u16 = 7628;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Machine {
+    pub host: String,
+    pub os: String,
+    pub threads: usize,
+    /// Differs each time the program starts, so that a restart is noticed.
+    pub run: u64,
+}
+
+/// One command, run once for each item, with `{}` standing for the item.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Job {
+    pub command: Vec<String>,
+    pub items: Vec<String>,
+    pub inputs: Vec<Named>,
+    /// Threads of a machine that each piece takes, or all of them.
+    pub threads: Option<usize>,
+    pub os: Option<String>,
+    /// How many more times a piece that fails is tried.
+    pub retries: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PieceId {
+    pub job: u64,
+    pub index: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Piece {
+    pub id: PieceId,
+    pub command: Vec<String>,
+    pub inputs: Vec<Named>,
+    pub threads: usize,
+}
+
+/// What a command printed. Short text travels inside the message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Printed {
+    Text(String),
+    Stored(Blob),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Outcome {
+    Ended {
+        code: i32,
+        output: Printed,
+        errors: Printed,
+        files: Vec<Named>,
+        seconds: f64,
+    },
+    /// This machine cannot do it, and another one may.
+    Unable(String),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Finished {
+    pub index: usize,
+    /// Where it ran last, if it ran.
+    pub host: Option<String>,
+    pub tries: u32,
+    pub result: Result<Outcome, String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Listed {
+    pub key: Key,
+    pub role: Option<Role>,
+    pub machine: Option<Machine>,
+    /// Pieces in hand, if it is connected.
+    pub working: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Role {
+    /// Receives work.
+    Worker,
+    /// Also sends it, which is to run anything on every machine.
+    Sender,
+    /// Also says who comes in. Only the coordinator itself.
+    Owner,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Request {
+    Join(Machine),
+    /// Asks for work, and says what it already has. The answer may wait.
+    Next {
+        holding: Vec<PieceId>,
+        /// It wants no more for now, and only asks whether to go on.
+        paused: bool,
+    },
+    /// The command ended and its threads are free, but its files are still on the way.
+    Exited(PieceId),
+    Done {
+        id: PieceId,
+        outcome: Outcome,
+    },
+    Leave,
+
+    /// Which of these files does the coordinator lack?
+    Lacks(Vec<Hash>),
+    /// The bytes follow.
+    Put(Blob),
+    Get(Hash),
+
+    Submit(Job),
+    /// What finished after the first `seen`. It may wait.
+    Watch {
+        job: u64,
+        seen: usize,
+    },
+    Cancel(u64),
+
+    Machines,
+    Approve {
+        key: String,
+        role: Role,
+    },
+    Revoke {
+        key: String,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Reply {
+    Ok,
+    /// Known, but nobody has approved it yet.
+    Unapproved,
+    Refused(String),
+    Work {
+        /// As many as it has room for.
+        pieces: Vec<Piece>,
+        /// Pieces it holds that are no longer wanted.
+        drop: Vec<PieceId>,
+    },
+    Lacking(Vec<Hash>),
+    /// The bytes follow.
+    Bytes(Blob),
+    Job(u64),
+    Progress {
+        finished: Vec<Finished>,
+        running: usize,
+        machines: usize,
+    },
+    Machines(Vec<Listed>),
+}

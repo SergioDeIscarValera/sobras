@@ -1,9 +1,11 @@
 pub mod awake;
 pub mod bench;
+pub mod board;
 pub mod channel;
 pub mod compare;
 pub mod id;
 pub mod identity;
+pub mod protocol;
 pub mod report;
 pub mod store;
 

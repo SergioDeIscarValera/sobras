@@ -19,6 +19,7 @@ pub struct Machine {
     /// Differs each time the program starts, so that a restart is noticed.
     pub run: u64,
     /// The versions it has of the programs that a job may ask for.
+    #[serde(default)]
     pub programs: BTreeMap<String, BTreeSet<String>>,
 }
 

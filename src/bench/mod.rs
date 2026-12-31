@@ -1,6 +1,6 @@
 mod cpu;
 mod disk;
-mod gpu;
+pub mod gpu;
 mod memory;
 pub mod net;
 

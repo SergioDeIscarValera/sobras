@@ -189,6 +189,7 @@ pub fn run(line: Arc<Line>, shot: Shot) -> Result<bool> {
         os: None,
         program: Some(Program { name: BLENDER.into(), version: version.clone() }),
         warm: false,
+        pairs: false,
         retries: shot.retries,
     };
     let scene = match here.get(&version) {
@@ -217,14 +218,14 @@ pub fn run(line: Arc<Line>, shot: Shot) -> Result<bool> {
     };
     eprintln!("{} frames, with {}", items.len(), scene.engine);
     let Some((blender, video)) = video else {
-        return submit::run(line, Order { items, warm: true, ..order("work") });
+        return submit::run(line, Order { items, warm: true, pairs: true, ..order("work") });
     };
     let to = std::path::absolute(&shot.to)?;
     let image = |frame: &str| -> Result<PathBuf> {
         Ok(to.join(format!("{:04}{}", frame.parse::<i64>()?, scene.extension)))
     };
     let images = (0..items.len()).map(|at| image(items.get(at))).collect::<Result<Vec<_>>>()?;
-    let whole = submit::run(line, Order { items, warm: true, ..order("work") })?;
+    let whole = submit::run(line, Order { items, warm: true, pairs: true, ..order("work") })?;
     if whole {
         film(blender, &images, scene.rate, &video)?;
         eprintln!("{} is ready", video.display());

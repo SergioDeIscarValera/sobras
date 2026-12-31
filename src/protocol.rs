@@ -48,6 +48,8 @@ pub struct Job {
     pub program: Option<Program>,
     /// Whether the command stays open and is told the items one by one. See `warm`.
     pub warm: bool,
+    /// Whether a machine may do two pieces at once, if it finds that faster.
+    pub pairs: bool,
     /// How many more times a piece that fails is tried.
     pub retries: u32,
 }
@@ -67,6 +69,7 @@ pub struct Piece {
     pub item: Option<String>,
     /// Whether it needs files. Which ones is asked once for the whole job.
     pub inputs: bool,
+    pub pairs: bool,
     pub threads: usize,
 }
 
@@ -126,6 +129,8 @@ pub enum Request {
         holding: Vec<PieceId>,
         /// It wants no more for now, and only asks whether to go on.
         paused: bool,
+        /// The job of which it does two pieces at once.
+        paired: Option<u64>,
         /// Seconds that a question and its answer take to travel.
         trip: f64,
     },

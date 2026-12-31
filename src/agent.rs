@@ -16,6 +16,7 @@ use crate::id::Hash;
 use crate::identity::Identity;
 use crate::limits;
 use crate::line::{Line, Pool, accepted, ask, surprise};
+use crate::pair::{self, Pair};
 use crate::process::{self, Group};
 use crate::programs::BLENDER;
 use crate::protocol::{Machine, Outcome, PORT, Piece, PieceId, Printed, Reply, Request};
@@ -61,6 +62,10 @@ pub struct Agent {
     hands: Mutex<Hands>,
     /// Commands that stay open, while they have no piece.
     warm: Mutex<Vec<Warm>>,
+    /// Whether two pieces at once are worth it in the job in hand, and how many
+    /// open commands have one now.
+    pair: Mutex<Pair>,
+    telling: AtomicUsize,
     /// Microseconds that a question and its answer take to travel.
     trip: AtomicU64,
     /// What the coordinator has to know, and a bell for whoever tells it.
@@ -164,6 +169,8 @@ impl Agent {
             turns: AtomicU64::new(0),
             hands: Mutex::new(Hands { free: threads, waiting: VecDeque::new() }),
             warm: Mutex::default(),
+            pair: Mutex::new(Pair::new(0)),
+            telling: AtomicUsize::new(0),
             trip: AtomicU64::new(0),
             untold: Mutex::default(),
             bell: Condvar::new(),
@@ -194,6 +201,10 @@ impl Agent {
 
     fn held(&self) -> MutexGuard<'_, HashMap<PieceId, Hold>> {
         self.held.lock().expect("the list is never left broken")
+    }
+
+    fn pair(&self) -> MutexGuard<'_, Pair> {
+        self.pair.lock().expect("what is known is never left broken")
     }
 
     fn hands(&self) -> MutexGuard<'_, Hands> {
@@ -249,7 +260,8 @@ impl Agent {
             self.cool(|warm| warm.used.elapsed() < WARMTH);
             let holding = self.held().keys().copied().collect();
             let trip = self.trip.load(Ordering::Relaxed) as f64 / 1e6;
-            let request = Request::Next { holding, paused: paused.is_some(), trip };
+            let paired = self.pair().job();
+            let request = Request::Next { holding, paused: paused.is_some(), paired, trip };
             match ask(&mut channel, &request)? {
                 Reply::Work { pieces, drop, calls } => {
                     calls.into_iter().for_each(|call| self.visit(call));
@@ -382,7 +394,7 @@ impl Agent {
         // What another job left open takes memory that this one may need.
         self.cool(|warm| warm.job == piece.id.job);
         let (code, seconds, inputs) = match &piece.item {
-            Some(item) => self.tell_warm(turn, piece, item, &folder, files)?,
+            Some(item) => self.tell_warm(turn, piece, item, &folder, files, &busy)?,
             None => {
                 let inputs = self.furnish(turn, piece, &folder)?;
                 let start = Instant::now();
@@ -443,7 +455,10 @@ impl Agent {
         item: &str,
         folder: &Path,
         [mut output, mut errors]: [File; 2],
+        busy: &Busy,
     ) -> Result<(i32, f64, Arc<Vec<Named>>)> {
+        // Two that shared the machine are one too many when a piece takes it whole.
+        self.cool(|warm| warm.threads >= piece.threads);
         let open = self.warm.lock().expect("the list is never left broken").pop();
         let (mut warm, fresh) = match open {
             Some(warm) => (warm, false),
@@ -461,11 +476,18 @@ impl Agent {
         let ready = if fresh { warm.ready(&mut output)? } else { Ok(()) };
         // Loading is not part of what a piece takes: it is done once.
         let start = Instant::now();
+        let others = self.telling.fetch_add(1, Ordering::Relaxed);
         let ended = match ready {
-            Ok(()) => warm.work(item, folder, &mut output)?,
-            Err(code) => Err(code),
+            Ok(()) => warm.work(item, folder, &mut output),
+            Err(code) => Ok(Err(code)),
         };
-        let seconds = start.elapsed().as_secs_f64();
+        let still = self.telling.fetch_sub(1, Ordering::Relaxed) - 1;
+        let (ended, seconds) = (ended?, start.elapsed().as_secs_f64());
+        if piece.pairs {
+            let others = (others == still).then_some(others);
+            busy.agent.compare(&warm, ended == Ok(0), others, seconds);
+        }
+        warm.tried = true;
         if let Ok(0) = ended {
             output.set_len(0)?;
         } else {
@@ -478,6 +500,28 @@ impl Agent {
         }
         let code = ended.unwrap_or_else(|code| code);
         Ok((code, seconds, Arc::default()))
+    }
+
+    /// Learns from a piece whether two at once are worth it.
+    fn compare(self: &Arc<Self>, warm: &Warm, well: bool, others: Option<usize>, seconds: f64) {
+        let mut pair = self.pair();
+        if !pair.is_for(warm.job) {
+            *pair = Pair::new(warm.job);
+        }
+        if !well {
+            pair.trouble();
+        } else if let (Some(others), true) = (others, warm.tried)
+            && pair.note(others, seconds)
+        {
+            let (agent, job, number) = (self.clone(), warm.job, warm.number);
+            thread::spawn(move || {
+                let room = pair::room_for_another(number);
+                let mut pair = agent.pair();
+                if pair.is_for(job) {
+                    pair.answer(room);
+                }
+            });
+        }
     }
 
     /// The command of a piece, with the program it asks for where this machine has it.

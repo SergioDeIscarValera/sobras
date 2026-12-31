@@ -29,6 +29,8 @@ pub struct Order {
     pub os: Option<String>,
     pub program: Option<Program>,
     pub warm: bool,
+    /// Whether a machine may do two pieces at once.
+    pub pairs: bool,
     pub retries: u32,
 }
 
@@ -217,6 +219,7 @@ fn send(line: &Line, order: Order) -> Result<(u64, Items)> {
         os: order.os,
         program: order.program,
         warm: order.warm,
+        pairs: order.pairs,
         retries: order.retries,
     };
     let request = Request::Submit(job);

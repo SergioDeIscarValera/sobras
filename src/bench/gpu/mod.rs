@@ -5,7 +5,7 @@ mod session;
 
 use std::ffi::CStr;
 
-use ash::{Entry, Instance, khr, vk};
+use ash::{Entry, Instance, ext, khr, vk};
 
 use crate::Result;
 use crate::report::Gpu;
@@ -157,6 +157,43 @@ fn measure_all(software: bool, missing: &mut Vec<String>) -> Result<Vec<Gpu>> {
     // SAFETY: every session made from it is closed.
     unsafe { instance.destroy_instance(None) };
     measured
+}
+
+/// The memory of each card that has its own, and how much of it is free.
+pub fn memory() -> Vec<(u64, u64)> {
+    // SAFETY: the library is the Vulkan loader of the system, or it fails.
+    let Ok(entry) = (unsafe { Entry::load() }) else { return Vec::new() };
+    let application = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_2);
+    let options = vk::InstanceCreateInfo::default().application_info(&application);
+    // SAFETY: the options outlive the call, and the entry outlives the instance.
+    let Ok(instance) = (unsafe { entry.create_instance(&options, None) }) else {
+        return Vec::new();
+    };
+    let cards = worth_measuring(cards(&instance).unwrap_or_default(), false);
+    let own = cards
+        .iter()
+        .filter(|card| card.properties.device_type == vk::PhysicalDeviceType::DISCRETE_GPU);
+    let memory = own.filter_map(|card| {
+        // SAFETY: the instance is alive and the card comes from it.
+        let extensions =
+            unsafe { instance.enumerate_device_extension_properties(card.handle) }.ok()?;
+        let name = Ok(ext::memory_budget::NAME);
+        extensions.iter().find(|known| known.extension_name_as_c_str() == name)?;
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut all = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        // SAFETY: as above, and the card knows how to fill the budget.
+        unsafe { instance.get_physical_device_memory_properties2(card.handle, &mut all) };
+        let heaps = all.memory_properties;
+        let own = |heap: &vk::MemoryHeap| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
+        let heaps = heaps.memory_heaps_as_slice().iter().zip(budget.heap_budget);
+        // Some have a small window to the same memory, that would be counted twice.
+        let largest = heaps.filter(|(heap, _)| own(heap)).max_by_key(|(heap, _)| heap.size)?;
+        Some((largest.0.size, largest.1.min(largest.0.size)))
+    });
+    let memory = memory.collect();
+    // SAFETY: nothing made from it is alive.
+    unsafe { instance.destroy_instance(None) };
+    memory
 }
 
 pub fn measure(missing: &mut Vec<String>) -> Vec<Gpu> {

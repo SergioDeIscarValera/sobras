@@ -10,6 +10,7 @@ use sobras::coordinator::Coordinator;
 use sobras::id::Key;
 use sobras::identity::{Identity, home};
 use sobras::line::{Line, Pool, surprise};
+use sobras::pair;
 use sobras::programs::{self, BLENDER};
 use sobras::protocol::{PORT, Reply, Request, Role};
 use sobras::render::{self, Shot};
@@ -96,6 +97,9 @@ enum Command {
         #[arg(required = true)]
         reports: Vec<PathBuf>,
     },
+    /// Say how much memory the graphics cards have, and how much is free
+    #[command(name = pair::CARDS, hide = true)]
+    Cards,
     /// Wait for other machines to measure the network to this one
     Listen {
         /// The address and port to listen on
@@ -206,7 +210,9 @@ fn machines() -> Result<()> {
 }
 
 fn run(cli: Cli) -> Result<bool> {
-    if !matches!(cli.command, Command::Compare { .. } | Command::Machines) && !awake::stay() {
+    if !matches!(cli.command, Command::Compare { .. } | Command::Machines | Command::Cards)
+        && !awake::stay()
+    {
         eprintln!("this machine may go to sleep in the middle: keep it unlocked");
     }
     match cli.command {
@@ -243,6 +249,7 @@ fn run(cli: Cli) -> Result<bool> {
                 os: run.os,
                 program: None,
                 warm: run.warm,
+                pairs: false,
                 retries: run.retries,
             };
             return submit::run(Arc::new(line()?), order);
@@ -269,6 +276,11 @@ fn run(cli: Cli) -> Result<bool> {
             println!("\nreport    {}", out.display());
         }
         Command::Compare { reports } => compare::run(&reports)?,
+        Command::Cards => {
+            for (total, free) in bench::gpu::memory() {
+                println!("{total} {free}");
+            }
+        }
         Command::Listen { address } => bench::net::listen(&address)?,
     }
     Ok(true)

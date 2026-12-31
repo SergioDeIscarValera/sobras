@@ -29,6 +29,11 @@ struct Task<'a> {
 
 pub struct Warm {
     pub job: u64,
+    pub threads: usize,
+    /// The number that the system gave it.
+    pub number: u32,
+    /// Whether it did a piece. The first one takes longer.
+    pub tried: bool,
     /// When it did its last piece.
     pub used: Instant,
     /// Where its errors are.
@@ -57,15 +62,27 @@ impl Warm {
             let pipes = [Stdio::piped(), Stdio::piped(), file.into()];
             match process::start(&command, &folder, threads, pipes) {
                 Ok(mut running) => {
-                    let _ = sender.send(Ok((running.group(), running.pipes())));
+                    let _ = sender.send(Ok((running.number(), running.group(), running.pipes())));
                     let _ = last.send(running.wait());
                 }
                 Err(error) => drop(sender.send(Err(error))),
             }
         });
-        let (group, (to, from)) = started.recv().map_err(io::Error::other)??;
+        let (number, group, (to, from)) = started.recv().map_err(io::Error::other)??;
         let from = BufReader::new(from);
-        Ok(Self { job, used: Instant::now(), errors, group, to, from, ended, _scratch: scratch })
+        Ok(Self {
+            job,
+            threads,
+            number,
+            tried: false,
+            used: Instant::now(),
+            errors,
+            group,
+            to,
+            from,
+            ended,
+            _scratch: scratch,
+        })
     }
 
     pub fn group(&self) -> Group {

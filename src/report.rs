@@ -13,6 +13,9 @@ pub struct Report {
     pub busy_percent: f32,
     pub cpu: Cpu,
     pub memory: Memory,
+    pub disk: Option<Disk>,
+    /// What could not be measured, and why.
+    pub missing: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -40,6 +43,12 @@ pub struct Memory {
     pub read_gb_s: f64,
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct Disk {
+    pub write_gb_s: f64,
+    pub read_gb_s: f64,
+}
+
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let Self { machine, cpu, memory, .. } = self;
@@ -61,6 +70,16 @@ impl fmt::Display for Report {
             memory.available_bytes as f64 / GIB,
             memory.read_gb_s
         )?;
+        if let Some(disk) = &self.disk {
+            writeln!(
+                f,
+                "disk      write at {:.2} GB/s, read at {:.2} GB/s",
+                disk.write_gb_s, disk.read_gb_s
+            )?;
+        }
+        for missing in &self.missing {
+            writeln!(f, "missing   {missing}")?;
+        }
         if self.busy_percent > 10.0 {
             writeln!(
                 f,

@@ -234,6 +234,7 @@ name = "sobras"
 version = "0.0.0"
 dependencies = [
  "clap",
+ "libc",
  "serde",
  "serde_json",
  "sysinfo",

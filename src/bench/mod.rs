@@ -1,6 +1,8 @@
 mod cpu;
+mod disk;
 mod memory;
 
+use std::path::Path;
 use std::sync::Barrier;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -10,7 +12,7 @@ use sysinfo::System;
 use crate::Result;
 use crate::report::{Machine, Report};
 
-pub fn run() -> Result<Report> {
+pub fn run(folder: &Path) -> Result<Report> {
     let mut system = System::new()?;
     system.refresh_memory();
     system.refresh_cpu_all();
@@ -23,6 +25,9 @@ pub fn run() -> Result<Report> {
     let cpu = cpu::measure(&system, threads);
     eprintln!("measuring the memory");
     let memory = memory::measure(&system, threads);
+    eprintln!("measuring the disk");
+    let mut missing = Vec::new();
+    let disk = keep("disk", disk::measure(folder), &mut missing);
 
     Ok(Report {
         version: env!("CARGO_PKG_VERSION").into(),
@@ -34,7 +39,14 @@ pub fn run() -> Result<Report> {
         busy_percent,
         cpu,
         memory,
+        disk,
+        missing,
     })
+}
+
+/// A part that fails is a line in the report, not the end of it.
+fn keep<T>(part: &str, measured: Result<T>, missing: &mut Vec<String>) -> Option<T> {
+    measured.map_err(|error| missing.push(format!("{part}: {error}"))).ok()
 }
 
 /// Runs a worker on each thread at once and adds up their units per second.

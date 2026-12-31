@@ -40,6 +40,12 @@ jobs:
       - run: cargo build --locked --release
       - name: Measure the runner
         run: target/release/sobras bench --out report.json && cat report.json
+      - name: Run the shaders on a graphics card made of software
+        if: matrix.name == 'Linux'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends mesa-vulkan-drivers libvulkan1
+          SOBRAS_SOFTWARE_GPU=1 target/release/sobras bench --out software.json
+          jq -e '.gpus | length == 1 and .[0].gflops > 1 and .[0].read_gb_s > 0.1' software.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sobras-${{ matrix.name }}

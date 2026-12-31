@@ -1,0 +1,309 @@
+//! Files kept by the hash of what is in them, so that none travels twice.
+
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
+
+use serde::{Deserialize, Serialize};
+
+use crate::Result;
+use crate::id::{Hash, Id};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Blob {
+    pub hash: Hash,
+    pub size: u64,
+}
+
+/// A file with the name it has for a command: relative, with `/`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Named {
+    pub name: String,
+    pub blob: Blob,
+}
+
+pub struct Store {
+    folder: PathBuf,
+    /// Past this many bytes, what was used longest ago goes.
+    limit: u64,
+    next: AtomicU64,
+}
+
+/// Passes on what it is given, and hashes it.
+struct Hashing<W> {
+    inner: W,
+    hasher: blake3::Hasher,
+}
+
+impl<W: Write> Write for Hashing<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let count = self.inner.write(bytes)?;
+        self.hasher.update(&bytes[..count]);
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+pub fn blob_of(path: &Path) -> Result<Blob> {
+    let explain = |error| format!("cannot read {}: {error}", path.display());
+    let mut file = File::open(path).map_err(explain)?;
+    let mut hashing = Hashing { inner: std::io::sink(), hasher: blake3::Hasher::new() };
+    let mut chunk = vec![0; 256 * 1024];
+    let mut size = 0;
+    loop {
+        match file.read(&mut chunk).map_err(explain)? {
+            0 => break,
+            count => {
+                hashing.write_all(&chunk[..count])?;
+                size += count as u64;
+            }
+        }
+    }
+    Ok(Blob { hash: Id(*hashing.hasher.finalize().as_bytes()), size })
+}
+
+/// Lets `fill` write a file, and fails if it is not what was promised.
+pub fn receive(
+    path: &Path,
+    blob: &Blob,
+    fill: impl FnOnce(&mut dyn Write) -> Result<()>,
+) -> Result<()> {
+    let mut hashing = Hashing { inner: File::create(path)?, hasher: blake3::Hasher::new() };
+    fill(&mut hashing)?;
+    if hashing.hasher.finalize().as_bytes() != &blob.hash.0 {
+        return Err("a file arrived with other contents than promised".into());
+    }
+    Ok(())
+}
+
+/// Turns a name that came from another machine into a path inside a folder,
+/// whatever the system of either: no way up, no roots, no drives.
+pub fn inside(folder: &Path, name: &str) -> Result<PathBuf> {
+    let plain = |part: &str| {
+        !part.is_empty()
+            && !part.contains(['\\', ':', '\0'])
+            && matches!(
+                Path::new(part).components().collect::<Vec<_>>()[..],
+                [Component::Normal(_)]
+            )
+    };
+    if !name.split('/').all(plain) {
+        return Err(format!("refused a file named {name:?}").into());
+    }
+    Ok(name.split('/').fold(folder.to_path_buf(), |path, part| path.join(part)))
+}
+
+/// Every file under a folder, with its name relative to it. Links are left out.
+pub fn walk(folder: &Path) -> Result<Vec<(String, PathBuf)>> {
+    let mut found = Vec::new();
+    let mut pending = vec![(String::new(), folder.to_path_buf())];
+    while let Some((prefix, folder)) = pending.pop() {
+        for entry in fs::read_dir(folder)? {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else {
+                return Err(
+                    format!("{} has a name that is not text", entry.path().display()).into()
+                );
+            };
+            let name = format!("{prefix}{name}");
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                pending.push((format!("{name}/"), entry.path()));
+            } else if kind.is_file() {
+                found.push((name, entry.path()));
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+impl Store {
+    pub fn open(folder: PathBuf, limit: u64) -> Result<Self> {
+        fs::create_dir_all(&folder)?;
+        // What was half received when the program ended.
+        for (name, path) in walk(&folder)? {
+            if name.ends_with(".part") {
+                fs::remove_file(path)?;
+            }
+        }
+        Ok(Self { folder, limit, next: AtomicU64::new(0) })
+    }
+
+    pub fn path(&self, hash: &Hash) -> PathBuf {
+        self.folder.join(hash.to_string())
+    }
+
+    pub fn has(&self, hash: &Hash) -> bool {
+        self.path(hash).exists()
+    }
+
+    /// Lets `fill` write a file, and keeps it only if it is what was promised.
+    pub fn receive(
+        &self,
+        blob: &Blob,
+        fill: impl FnOnce(&mut dyn Write) -> Result<()>,
+    ) -> Result<()> {
+        let number = self.next.fetch_add(1, Ordering::Relaxed);
+        let part = self.folder.join(format!("{number}.part"));
+        let kept = receive(&part, blob, fill).and_then(|()| {
+            protect(&part)?;
+            Ok(fs::rename(&part, self.path(&blob.hash))?)
+        });
+        let _ = fs::remove_file(&part);
+        // Two threads may bring the same file: the second finds it in place.
+        if self.has(&blob.hash) { Ok(()) } else { kept }
+    }
+
+    /// Puts a file where a command will find it, without copying it if the
+    /// disk allows. It is read only: a command cannot change what others use.
+    pub fn place(&self, hash: &Hash, target: &Path) -> Result<()> {
+        if let Some(folder) = target.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        let source = self.path(hash);
+        let _ = touch(&source, SystemTime::now());
+        if fs::hard_link(&source, target).is_err() {
+            fs::copy(&source, target)?;
+        }
+        Ok(())
+    }
+
+    /// Removes the files used longest ago, but none that `needed` names.
+    pub fn trim(&self, needed: impl Fn(&Hash) -> bool) -> Result<()> {
+        let mut files = Vec::new();
+        for (name, path) in walk(&self.folder)? {
+            let Ok(hash) = name.parse::<Hash>() else { continue };
+            match fs::metadata(&path) {
+                Ok(data) => files.push((data.modified()?, data.len(), hash, path)),
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let mut total: u64 = files.iter().map(|(_, size, ..)| size).sum();
+        files.sort();
+        for (_, size, hash, path) in files {
+            if total <= self.limit {
+                break;
+            }
+            if !needed(&hash) {
+                fs::remove_file(path)?;
+                total -= size;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Sets when a file was last used, though it is read only.
+fn touch(path: &Path, time: SystemTime) -> std::io::Result<()> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        std::os::windows::fs::OpenOptionsExt::access_mode(&mut options, FILE_WRITE_ATTRIBUTES);
+    }
+    options.open(path)?.set_modified(time)
+}
+
+/// Anybody may read and run it, and nobody may write.
+fn protect(path: &Path) -> std::io::Result<()> {
+    let mut permissions = fs::metadata(path)?.permissions();
+    #[cfg(unix)]
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o555);
+    #[cfg(not(unix))]
+    permissions.set_readonly(true);
+    fs::set_permissions(path, permissions)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::identity::tests::Folder;
+
+    fn blob(contents: &[u8]) -> Blob {
+        Blob { hash: Id(*blake3::hash(contents).as_bytes()), size: contents.len() as u64 }
+    }
+
+    fn put(store: &Store, contents: &'static [u8]) -> Blob {
+        let blob = blob(contents);
+        store.receive(&blob, |file| Ok(file.write_all(contents)?)).unwrap();
+        blob
+    }
+
+    #[test]
+    fn keeps_what_was_promised_and_nothing_else() {
+        let folder = Folder::new();
+        let store = Store::open(folder.0.join("store"), 100).unwrap();
+        let good = put(&store, b"good");
+        let lie = store.receive(&blob(b"promised"), |file| Ok(file.write_all(b"other")?));
+        assert!(lie.is_err() && !store.has(&blob(b"promised").hash));
+        let names: Vec<_> =
+            walk(&folder.0.join("store")).unwrap().into_iter().map(|f| f.0).collect();
+        assert_eq!(names, [good.hash.to_string()]);
+        // Again, over a file that is read only.
+        put(&store, b"good");
+        store.place(&good.hash, &folder.0.join("work/scene.blend")).unwrap();
+        assert_eq!(blob_of(&folder.0.join("work/scene.blend")).unwrap(), good);
+    }
+
+    #[test]
+    fn a_command_cannot_change_a_kept_file() {
+        let folder = Folder::new();
+        let store = Store::open(folder.0.join("store"), 100).unwrap();
+        let kept = put(&store, b"kept");
+        let target = folder.0.join("input");
+        store.place(&kept.hash, &target).unwrap();
+        let written = File::options().write(true).open(&target);
+        // The administrator may write anywhere on Linux.
+        #[cfg(unix)]
+        // SAFETY: it only returns a number.
+        let powerful = unsafe { libc::geteuid() } == 0;
+        #[cfg(not(unix))]
+        let powerful = false;
+        assert!(written.is_err() || powerful);
+        fs::remove_file(target).unwrap();
+        assert!(store.has(&kept.hash));
+    }
+
+    #[test]
+    fn forgets_the_oldest_that_nobody_needs() {
+        let folder = Folder::new();
+        let store = Store::open(folder.0.clone(), 8).unwrap();
+        let blobs = [put(&store, b"aaaa"), put(&store, b"bbbb"), put(&store, b"cccc")];
+        for (age, blob) in blobs.iter().rev().enumerate() {
+            let time = SystemTime::now() - Duration::from_secs(60 * age as u64);
+            touch(&store.path(&blob.hash), time).unwrap();
+        }
+        store.trim(|hash| *hash == blobs[0].hash).unwrap();
+        assert_eq!(blobs.map(|blob| store.has(&blob.hash)), [true, false, true]);
+    }
+
+    #[test]
+    fn names_from_outside_stay_inside() {
+        let folder = Path::new("work");
+        assert_eq!(inside(folder, "a/b.png").unwrap(), folder.join("a").join("b.png"));
+        for name in [
+            "",
+            "/etc/passwd",
+            "../key",
+            "a/../../key",
+            "a//b",
+            "C:/x",
+            "a\\..\\b",
+            "./a",
+            "a/",
+            "nul:",
+        ] {
+            assert!(inside(folder, name).is_err(), "{name}");
+        }
+    }
+}

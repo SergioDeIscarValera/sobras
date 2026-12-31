@@ -32,6 +32,7 @@ pub struct Shot {
     pub version: Option<String>,
     pub incomplete: bool,
     pub retries: u32,
+    pub hosts: Vec<String>,
 }
 
 /// What a machine sees when it opens the scene.
@@ -190,6 +191,7 @@ pub fn run(line: Arc<Line>, shot: Shot) -> Result<bool> {
         threads: None,
         measured: false,
         os: None,
+        hosts: shot.hosts.clone(),
         program: Some(Program { name: BLENDER.into(), version: version.clone() }),
         warm: false,
         pairs: false,

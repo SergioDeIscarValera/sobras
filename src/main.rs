@@ -138,6 +138,9 @@ struct Run {
     /// Only on machines with this system: linux, windows or macos
     #[arg(long)]
     os: Option<String>,
+    /// Only on these machines, by the names that `sobras machines` gives: one,other
+    #[arg(long, value_delimiter = ',', value_name = "MACHINE")]
+    on: Vec<String>,
     /// The command stays open: it prints `@sobras ready`, reads one piece in each
     /// line, {"item": "7", "folder": "/for/its/files"}, and answers `@sobras 0`
     #[arg(long)]
@@ -169,6 +172,9 @@ struct Render {
     /// The version of Blender [default: the one that most machines have]
     #[arg(long, value_name = "VERSION")]
     blender: Option<String>,
+    /// Only on these machines, by the names that `sobras machines` gives: one,other
+    #[arg(long, value_delimiter = ',', value_name = "MACHINE")]
+    on: Vec<String>,
     /// Render even if files that the scene uses are missing, or a simulation is not baked
     #[arg(long)]
     incomplete: bool,
@@ -267,6 +273,7 @@ fn run(cli: Cli) -> Result<bool> {
                 threads: run.threads,
                 measured: run.threads.is_none() && !run.alone,
                 os: run.os,
+                hosts: run.on,
                 program: None,
                 warm: run.warm,
                 pairs: false,
@@ -284,6 +291,7 @@ fn run(cli: Cli) -> Result<bool> {
                 version: shot.blender,
                 incomplete: shot.incomplete,
                 retries: shot.retries,
+                hosts: shot.on,
             };
             return render::run(Arc::new(line()?), shot);
         }

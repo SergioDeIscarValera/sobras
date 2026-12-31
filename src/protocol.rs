@@ -54,6 +54,8 @@ pub struct Job {
     /// Whether to give each piece only what the first ones were seen to use.
     pub measured: bool,
     pub os: Option<String>,
+    /// Only on these machines, if there are any.
+    pub hosts: Vec<String>,
     /// What the first word of the command stands for, if not for itself.
     pub program: Option<Program>,
     /// Whether the command stays open and is told the items one by one. See `warm`.

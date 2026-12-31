@@ -63,6 +63,7 @@ asks for one at a time.
 - What travels between machines is packed with zstd if that makes it smaller.
 - Work runs behind the programs of whoever uses the machine, and none starts on
   battery. `sobras join --when-idle` also waits for the keyboard to rest.
+- `--on laptop,server` uses only those machines, by the names that `sobras machines` gives.
 - If you stop `sobras run`, or the machine with the queue restarts, the job ends.
 
 ### A range of numbers

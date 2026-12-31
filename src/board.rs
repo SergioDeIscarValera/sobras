@@ -760,7 +760,9 @@ impl Board {
 
 fn fits(work: &Work, key: &Key, machine: &Machine) -> bool {
     let program = work.job.program.as_ref();
-    work.job.os.as_ref().is_none_or(|os| *os == machine.os)
+    let hosts = &work.job.hosts;
+    (hosts.is_empty() || hosts.contains(&machine.host))
+        && work.job.os.as_ref().is_none_or(|os| *os == machine.os)
         && program.is_none_or(|program| has(machine, program))
         && (work.memory <= machine.memory || work.pace.contains_key(key))
         && !work.unable.contains_key(key)
@@ -776,6 +778,9 @@ fn gib(bytes: u64) -> String {
 
 /// What a machine lacks to do a job.
 fn lack(work: &Work, machine: &Machine) -> String {
+    if !work.job.hosts.is_empty() && !work.job.hosts.contains(&machine.host) {
+        return "it was not asked for".into();
+    }
     match &work.job.program {
         Some(program) if !has(machine, program) => match machine.programs.get(&program.name) {
             Some(versions) if !versions.is_empty() => {
@@ -814,6 +819,7 @@ mod tests {
             threads,
             measured: false,
             os: None,
+            hosts: Vec::new(),
             program: None,
             warm: false,
             pairs: false,
@@ -1232,6 +1238,19 @@ mod tests {
         let reason = finished[0].result.as_ref().unwrap_err();
         assert!(reason.contains("a: there is no blender"), "{reason}");
         assert!(reason.contains("b: it runs windows"), "{reason}");
+    }
+
+    #[test]
+    fn a_job_may_ask_for_some_machines() {
+        let (mut board, now) = pair();
+        let number = board.submit(Job { hosts: vec!["b".into()], ..job(2, None) }, now);
+        assert!(next(&mut board, A).is_none());
+        assert!(next(&mut board, B).is_some());
+        board.leave(B);
+        board.sweep(now);
+        let finished = results(&mut board, number, now);
+        let reason = finished[0].result.as_ref().unwrap_err();
+        assert!(reason.contains("a: it was not asked for"), "{reason}");
     }
 
     #[test]

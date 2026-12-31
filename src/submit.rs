@@ -35,6 +35,7 @@ pub struct Order {
     /// Whether to see what the pieces use, and do as many at once as fit.
     pub measured: bool,
     pub os: Option<String>,
+    pub hosts: Vec<String>,
     pub program: Option<Program>,
     pub warm: bool,
     /// Whether a machine may do two pieces at once.
@@ -249,6 +250,7 @@ fn send(line: &Line, order: Order) -> Result<(u64, Items)> {
         threads: order.threads,
         measured: order.measured,
         os: order.os,
+        hosts: order.hosts,
         program: order.program,
         warm: order.warm,
         pairs: order.pairs,

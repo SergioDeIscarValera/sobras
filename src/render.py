@@ -24,7 +24,10 @@ def missing():
         # Scenes point at the brushes that come with Blender, wherever it was.
         own = "/datafiles/assets/" in path.replace("\\", "/")
         # A name with a part to fill in stands for several files.
-        return path and not own and "<" not in path
+        return path and not own and "<" not in path and path not in texts
+
+    # Notes and scripts: none of them runs, nor shows in the image.
+    texts = {bpy.path.abspath(text.filepath, library=text.library) for text in bpy.data.texts}
 
     paths = filter(matters, bpy.utils.blend_paths(absolute=True, packed=False))
     return sorted({path for path in paths if not os.path.exists(path)})

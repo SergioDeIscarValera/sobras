@@ -1,3 +1,4 @@
+mod awake;
 mod bench;
 mod compare;
 mod report;
@@ -45,6 +46,9 @@ enum Command {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    if !matches!(cli.command, Command::Compare { .. }) && !awake::stay() {
+        eprintln!("this machine may go to sleep in the middle: keep it unlocked");
+    }
     match cli.command {
         Command::Bench { out, disk, peer } => {
             let report = bench::run(&disk, peer.as_deref())?;

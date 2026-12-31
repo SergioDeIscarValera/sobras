@@ -150,7 +150,7 @@ same one with several seeds. Their weights never cross the network while they le
 - [ ] A run that is cut goes on from its last checkpoint, on any machine
 - [ ] Warn when runs to be compared go to cards that calculate in a different precision
 - [x] The rows of a dataset labelled by a large model on every machine. Two cards of
-      different makes and precision labelled 77.0 rows a second together, and 76.0 adding
+      different age and precision labelled 77.0 rows a second together, and 76.0 adding
       what each one does alone. Of the 20 likeliest tokens of a row they agree on 19
 - [x] A machine that loses the network for a while goes on with its training
 - [ ] One training on several machines, that agree only now and then. To be measured

@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 
 pub const GIB: f64 = (1u64 << 30) as f64;
 
+/// Above this, in percent, other programs spoil the measurement.
+pub const BUSY: f32 = 10.0;
+
 /// What one machine can do. Rates are in decimal units: 1 GB/s is 10^9 bytes.
 #[derive(Serialize, Deserialize)]
 pub struct Report {
@@ -127,7 +130,7 @@ impl fmt::Display for Report {
         for missing in &self.missing {
             writeln!(f, "missing   {missing}")?;
         }
-        if self.busy_percent > 10.0 {
+        if self.busy_percent > BUSY {
             writeln!(
                 f,
                 "warning   other programs kept the processor {:.0} % busy: it can do more than this",

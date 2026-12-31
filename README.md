@@ -65,8 +65,9 @@ asks for one at a time.
 - Work runs behind the programs of whoever uses the machine, and none starts on
   battery. `sobras join --when-idle` also waits for the keyboard to rest.
 - `--on laptop,server` uses only those machines, by the names that `sobras machines` gives.
-- If you stop `sobras run`, or the machine with the queue restarts, the job ends. If it is
-  only the network, `sobras run` has five minutes to come back.
+- If you stop `sobras run`, or the machine with the queue restarts, the job ends. If the
+  network goes silent, `sobras run` has five minutes to come back. If its connection is
+  closed, ten seconds, because that is also how it looks when somebody stops it.
 
 ### Train several models at once
 

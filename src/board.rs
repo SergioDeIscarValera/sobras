@@ -1,0 +1,582 @@
+//! Decides who does what. It knows nothing of networks or clocks: it is told
+//! what happened and when, so that every way of failing can be tested.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
+
+use crate::id::{Hash, Key};
+use crate::protocol::{Finished, Job, Machine, Outcome, Piece, PieceId, Printed};
+
+/// After this long without a word, a machine is gone, and so is whoever
+/// waited for a job.
+pub const GONE: Duration = Duration::from_secs(10);
+/// When its connection breaks, it has only this long to call again.
+const RETURN: Duration = Duration::from_secs(3);
+/// A piece that takes down this many machines is not given to one more.
+const MOST_LOSSES: u32 = 5;
+/// As many results as fit well in one message.
+const BATCH: usize = 1000;
+
+struct Seat {
+    machine: Machine,
+    /// When it will be given up for lost.
+    until: Instant,
+    /// The pieces it has, and the threads that each still takes.
+    holding: HashMap<PieceId, usize>,
+    /// Pieces it has just ended, and may still name until it knows we know.
+    ended: HashSet<PieceId>,
+}
+
+impl Seat {
+    fn free(&self) -> usize {
+        self.machine.threads.saturating_sub(self.holding.values().sum())
+    }
+}
+
+#[derive(Default)]
+struct Progress {
+    tries: u32,
+    losses: u32,
+    failed_on: HashSet<Key>,
+    last_host: Option<String>,
+    queued: bool,
+    finished: bool,
+}
+
+struct Work {
+    job: Job,
+    queue: VecDeque<usize>,
+    pieces: Vec<Progress>,
+    finished: Vec<Finished>,
+    /// Machines that cannot do this job, and why.
+    unable: HashMap<Key, String>,
+    watched: Instant,
+}
+
+impl Work {
+    /// Puts a piece back, first in line if somebody already waited for it.
+    fn enqueue(&mut self, index: usize, first: bool) {
+        let piece = &mut self.pieces[index];
+        if piece.queued || piece.finished {
+            return;
+        }
+        piece.queued = true;
+        if first { self.queue.push_front(index) } else { self.queue.push_back(index) }
+    }
+
+    fn take(&mut self, position: usize) -> Option<usize> {
+        let index = self.queue.remove(position)?;
+        self.pieces[index].queued = false;
+        Some(index)
+    }
+
+    fn finish(&mut self, index: usize, result: Result<Outcome, String>) {
+        if self.pieces[index].queued {
+            let position = self.queue.iter().position(|&queued| queued == index);
+            position.and_then(|position| self.take(position));
+        }
+        let piece = &mut self.pieces[index];
+        piece.finished = true;
+        let (host, tries) = (piece.last_host.clone(), piece.tries);
+        self.finished.push(Finished { index, host, tries, result });
+    }
+
+    fn lose(&mut self, index: usize) {
+        let piece = &mut self.pieces[index];
+        piece.losses += 1;
+        if piece.losses < MOST_LOSSES {
+            self.enqueue(index, true);
+        } else {
+            self.finish(index, Err(format!("{MOST_LOSSES} machines went away while they did it")));
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Board {
+    seats: HashMap<Key, Seat>,
+    jobs: BTreeMap<u64, Work>,
+    last_job: u64,
+}
+
+impl Board {
+    /// Numbers its jobs from here on. A result that was on its way when the
+    /// coordinator restarted must not pass for one of a new job.
+    pub fn starting_at(last_job: u64) -> Self {
+        Self { last_job, ..Self::default() }
+    }
+
+    pub fn join(&mut self, key: Key, machine: Machine, now: Instant) {
+        if self.seats.get(&key).is_some_and(|seat| seat.machine.run != machine.run) {
+            self.leave(key);
+        }
+        self.seats.entry(key).and_modify(|seat| seat.until = now + GONE).or_insert_with(|| Seat {
+            machine,
+            until: now + GONE,
+            holding: HashMap::new(),
+            ended: HashSet::new(),
+        });
+    }
+
+    /// Its connection broke: it was switched off, or the network blinked.
+    pub fn hung_up(&mut self, key: Key, now: Instant) {
+        if let Some(seat) = self.seats.get_mut(&key) {
+            seat.until = seat.until.min(now + RETURN);
+        }
+    }
+
+    /// Takes a machine off, and puts what it was doing back in the queue.
+    pub fn leave(&mut self, key: Key) {
+        let Some(seat) = self.seats.remove(&key) else { return };
+        for id in seat.holding.into_keys() {
+            self.lose(id);
+        }
+    }
+
+    fn lose(&mut self, id: PieceId) {
+        if let Some(work) = self.jobs.get_mut(&id.job)
+            && !work.pieces[id.index].finished
+        {
+            work.lose(id.index);
+        }
+    }
+
+    pub fn submit(&mut self, job: Job, now: Instant) -> u64 {
+        self.last_job += 1;
+        let count = job.items.len();
+        let work = Work {
+            queue: (0..count).collect(),
+            pieces: (0..count).map(|_| Progress { queued: true, ..Default::default() }).collect(),
+            finished: Vec::with_capacity(count),
+            unable: HashMap::new(),
+            watched: now,
+            job,
+        };
+        self.jobs.insert(self.last_job, work);
+        self.last_job
+    }
+
+    pub fn cancel(&mut self, job: u64) {
+        self.jobs.remove(&job);
+        for seat in self.seats.values_mut() {
+            seat.holding.retain(|id, _| id.job != job);
+        }
+    }
+
+    /// Notes what a machine says it holds, or returns false if it has to join.
+    pub fn hear(&mut self, key: Key, holding: &[PieceId], now: Instant) -> bool {
+        let Some(seat) = self.seats.get_mut(&key) else { return false };
+        seat.until = now + GONE;
+        seat.ended.retain(|id| holding.contains(id));
+        // It was given these and does not have them: the answer never arrived.
+        let missing: Vec<PieceId> =
+            seat.holding.keys().filter(|id| !holding.contains(id)).copied().collect();
+        for id in missing {
+            seat.holding.remove(&id);
+            // It did nothing wrong, so this is not one of its losses.
+            if let Some(work) = self.jobs.get_mut(&id.job) {
+                work.enqueue(id.index, true);
+            }
+        }
+        true
+    }
+
+    /// Which of the pieces a machine holds are no longer wanted from it.
+    pub fn unwanted(&self, key: Key, holding: &[PieceId]) -> Vec<PieceId> {
+        let wanted = |id: &PieceId| {
+            let seat = self.seats.get(&key);
+            seat.is_some_and(|seat| seat.holding.contains_key(id) || seat.ended.contains(id))
+        };
+        holding.iter().filter(|id| !wanted(id)).copied().collect()
+    }
+
+    /// The command of a piece ended, and its threads can take another.
+    pub fn exited(&mut self, key: Key, id: PieceId) {
+        if let Some(threads) = self.seats.get_mut(&key).and_then(|seat| seat.holding.get_mut(&id)) {
+            *threads = 0;
+        }
+    }
+
+    /// The next piece for a machine, if it has room for one.
+    pub fn next(&mut self, key: Key) -> Option<Piece> {
+        let seat = self.seats.get(&key)?;
+        let (all, free) = (seat.machine.threads, seat.free());
+        for (&number, work) in &mut self.jobs {
+            if work.queue.is_empty() || !fits(work, &key, &seat.machine) {
+                continue;
+            }
+            let threads = work.job.threads.unwrap_or(all).clamp(1, all);
+            if threads > free {
+                // Later jobs wait too, or small ones would keep this one out for ever.
+                return None;
+            }
+            let others: Vec<&Key> = self
+                .seats
+                .iter()
+                .filter(|(other, seat)| **other != key && fits(work, other, &seat.machine))
+                .map(|(other, _)| other)
+                .collect();
+            // A piece that failed here goes elsewhere, if there is an elsewhere.
+            let suits = |index: &usize| {
+                let failed = &work.pieces[*index].failed_on;
+                !failed.contains(&key) || others.iter().all(|other| failed.contains(other))
+            };
+            let Some(position) = work.queue.iter().position(suits) else { continue };
+            let index = work.take(position)?;
+            let id = PieceId { job: number, index };
+            work.pieces[index].last_host = Some(seat.machine.host.clone());
+            let item = &work.job.items[index];
+            let piece = Piece {
+                id,
+                command: work.job.command.iter().map(|word| word.replace("{}", item)).collect(),
+                inputs: work.job.inputs.clone(),
+                threads,
+            };
+            let seat = self.seats.get_mut(&key)?;
+            seat.holding.insert(id, threads);
+            seat.ended.remove(&id);
+            return Some(piece);
+        }
+        None
+    }
+
+    pub fn done(&mut self, key: Key, id: PieceId, outcome: Outcome) {
+        let host = self.seats.get_mut(&key).map(|seat| {
+            if seat.holding.remove(&id).is_some() {
+                seat.ended.insert(id);
+            }
+            seat.machine.host.clone()
+        });
+        let Some(work) = self.jobs.get_mut(&id.job) else { return };
+        // A machine given up for lost may still finish first. The work is good.
+        if work.pieces.get(id.index).is_none_or(|piece| piece.finished) {
+            return;
+        }
+        let elsewhere = self.seats.values().any(|seat| seat.holding.contains_key(&id));
+        let piece = &mut work.pieces[id.index];
+        match outcome {
+            Outcome::Unable(reason) => {
+                work.unable.insert(key, reason);
+                if !elsewhere {
+                    work.enqueue(id.index, true);
+                }
+            }
+            Outcome::Ended { code, .. } => {
+                piece.tries += 1;
+                piece.last_host = host.or(piece.last_host.take());
+                if code == 0 || piece.tries > work.job.retries {
+                    work.finish(id.index, Ok(outcome));
+                    // Nobody else needs to go on with it.
+                    for seat in self.seats.values_mut() {
+                        seat.holding.remove(&id);
+                    }
+                } else {
+                    piece.failed_on.insert(key);
+                    if !elsewhere {
+                        work.enqueue(id.index, false);
+                    }
+                }
+            }
+        }
+        self.give_up_impossible();
+    }
+
+    /// Ends the pieces that no machine here can do, instead of waiting for ever.
+    fn give_up_impossible(&mut self) {
+        for work in self.jobs.values_mut() {
+            let nobody = !self.seats.is_empty()
+                && !self.seats.iter().any(|(key, seat)| fits(work, key, &seat.machine));
+            if nobody && !work.queue.is_empty() {
+                let mut reasons: Vec<String> = self
+                    .seats
+                    .iter()
+                    .map(|(key, seat)| {
+                        let reason = work.unable.get(key).cloned();
+                        let reason =
+                            reason.unwrap_or_else(|| format!("it runs {}", seat.machine.os));
+                        format!("{}: {reason}", seat.machine.host)
+                    })
+                    .collect();
+                reasons.sort();
+                let reason = format!("no machine can do it ({})", reasons.join("; "));
+                while let Some(index) = work.take(0) {
+                    work.finish(index, Err(reason.clone()));
+                }
+            }
+        }
+    }
+
+    /// Forgets the machines and the watchers that went silent. Returns the machines.
+    pub fn sweep(&mut self, now: Instant) -> Vec<(Key, Machine)> {
+        let gone: Vec<(Key, Machine)> = self
+            .seats
+            .iter()
+            .filter(|(_, seat)| now > seat.until)
+            .map(|(key, seat)| (*key, seat.machine.clone()))
+            .collect();
+        for (key, _) in &gone {
+            self.leave(*key);
+        }
+        let abandoned: Vec<u64> = self
+            .jobs
+            .iter()
+            .filter(|(_, work)| now.saturating_duration_since(work.watched) > GONE)
+            .map(|(number, _)| *number)
+            .collect();
+        for job in abandoned {
+            self.cancel(job);
+        }
+        self.give_up_impossible();
+        gone
+    }
+
+    /// What finished in a job after the first `seen`, and how many run now.
+    pub fn watch(&mut self, job: u64, seen: usize, now: Instant) -> Option<(Vec<Finished>, usize)> {
+        let work = self.jobs.get_mut(&job)?;
+        work.watched = now;
+        let news = work.finished.iter().skip(seen).take(BATCH).cloned().collect();
+        let mine = |seat: &Seat| seat.holding.keys().filter(|id| id.job == job).count();
+        Some((news, self.seats.values().map(mine).sum()))
+    }
+
+    pub fn machines(&self) -> impl Iterator<Item = (Key, &Machine, usize)> {
+        self.seats.iter().map(|(key, seat)| (*key, &seat.machine, seat.holding.len()))
+    }
+
+    /// The files of the jobs that are still open.
+    pub fn needed(&self) -> HashSet<Hash> {
+        let mut needed = HashSet::new();
+        for work in self.jobs.values() {
+            needed.extend(work.job.inputs.iter().map(|input| input.blob.hash));
+            for finished in &work.finished {
+                if let Ok(Outcome::Ended { output, errors, files, .. }) = &finished.result {
+                    needed.extend(files.iter().map(|file| file.blob.hash));
+                    for printed in [output, errors] {
+                        if let Printed::Stored(blob) = printed {
+                            needed.insert(blob.hash);
+                        }
+                    }
+                }
+            }
+        }
+        needed
+    }
+}
+
+fn fits(work: &Work, key: &Key, machine: &Machine) -> bool {
+    work.job.os.as_ref().is_none_or(|os| *os == machine.os) && !work.unable.contains_key(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::id::Id;
+
+    const A: Key = Id([1; 32]);
+    const B: Key = Id([2; 32]);
+
+    fn machine(host: &str, os: &str) -> Machine {
+        Machine { host: host.into(), os: os.into(), threads: 8, run: 1 }
+    }
+
+    fn job(items: usize, threads: Option<usize>) -> Job {
+        Job {
+            command: vec!["work".into(), "--on={}".into()],
+            items: (1..=items).map(|item| item.to_string()).collect(),
+            inputs: Vec::new(),
+            threads,
+            os: None,
+            retries: 1,
+        }
+    }
+
+    fn ended(code: i32) -> Outcome {
+        let nothing = || Printed::Text(String::new());
+        Outcome::Ended { code, output: nothing(), errors: nothing(), files: vec![], seconds: 1.0 }
+    }
+
+    /// A board with two machines, `a` and `b`.
+    fn pair() -> (Board, Instant) {
+        let (mut board, now) = (Board::default(), Instant::now());
+        board.join(A, machine("a", "linux"), now);
+        board.join(B, machine("b", "windows"), now);
+        (board, now)
+    }
+
+    fn results(board: &mut Board, job: u64, now: Instant) -> Vec<Finished> {
+        board.watch(job, 0, now).unwrap().0
+    }
+
+    #[test]
+    fn gives_each_machine_as_much_as_it_has_room_for() {
+        let (mut board, now) = pair();
+        let number = board.submit(job(4, Some(4)), now);
+        let first = board.next(A).unwrap();
+        assert_eq!(first.command, ["work", "--on=1"]);
+        assert_eq!(first.id, PieceId { job: number, index: 0 });
+        assert_eq!(board.next(A).unwrap().id.index, 1);
+        assert!(board.next(A).is_none());
+        // One that needs a whole machine waits for both halves.
+        board.submit(job(1, None), now);
+        let halves = [board.next(B).unwrap().id, board.next(B).unwrap().id];
+        board.exited(B, halves[0]);
+        assert!(board.next(B).is_none());
+        board.exited(B, halves[1]);
+        assert_eq!(board.next(B).unwrap().threads, 8);
+    }
+
+    #[test]
+    fn work_of_a_machine_that_goes_silent_is_done_by_another() {
+        let (mut board, now) = pair();
+        let number = board.submit(job(2, None), now);
+        let lost = board.next(A).unwrap().id;
+        let kept = board.next(B).unwrap().id;
+        let later = now + GONE + Duration::from_secs(1);
+        assert!(board.hear(B, &[kept], later));
+        board.watch(number, 0, later).unwrap();
+        assert_eq!(board.sweep(later)[0].1.host, "a");
+        board.done(B, kept, ended(0));
+        let again = board.next(B).unwrap().id;
+        assert_eq!(again, lost);
+        board.done(B, again, ended(0));
+        assert_eq!(results(&mut board, number, later).len(), 2);
+    }
+
+    #[test]
+    fn a_broken_connection_is_noticed_sooner_unless_it_calls_again() {
+        let (mut board, now) = pair();
+        board.hung_up(A, now);
+        board.hung_up(B, now);
+        assert!(board.sweep(now + RETURN).is_empty());
+        assert!(board.hear(B, &[], now + RETURN));
+        let gone = board.sweep(now + RETURN + Duration::from_millis(1));
+        assert_eq!(gone.iter().map(|(key, _)| *key).collect::<Vec<_>>(), [A]);
+    }
+
+    #[test]
+    fn a_result_counts_once_even_if_the_lost_machine_comes_back_with_it() {
+        let (mut board, now) = pair();
+        let number = board.submit(job(1, None), now);
+        let id = board.next(A).unwrap().id;
+        board.leave(A);
+        assert_eq!(board.next(B).unwrap().id, id);
+        board.join(A, machine("a", "linux"), now);
+        board.done(A, id, ended(0));
+        // Whoever still does it is told to stop.
+        assert_eq!(board.unwanted(B, &[id]), [id]);
+        board.done(B, id, ended(0));
+        assert_eq!(results(&mut board, number, now).len(), 1);
+    }
+
+    #[test]
+    fn a_machine_is_not_told_to_drop_what_it_has_just_ended() {
+        let (mut board, now) = pair();
+        board.submit(job(2, Some(1)), now);
+        let id = board.next(A).unwrap().id;
+        board.done(A, id, ended(0));
+        assert_eq!(board.unwanted(A, &[id]), []);
+        // Once it has forgotten the piece, so does the board.
+        board.hear(A, &[], now);
+        assert_eq!(board.unwanted(A, &[id]), [id]);
+    }
+
+    #[test]
+    fn a_failure_is_tried_again_on_another_machine() {
+        let (mut board, now) = pair();
+        let number = board.submit(job(1, None), now);
+        let id = board.next(A).unwrap().id;
+        board.done(A, id, ended(1));
+        assert!(board.next(A).is_none());
+        assert_eq!(board.next(B).unwrap().id, id);
+        board.done(B, id, ended(1));
+        let finished = &results(&mut board, number, now)[0];
+        assert_eq!((finished.tries, finished.host.as_deref()), (2, Some("b")));
+    }
+
+    #[test]
+    fn alone_a_machine_tries_again_what_it_failed() {
+        let (mut board, now) = pair();
+        board.leave(B);
+        board.submit(job(1, None), now);
+        let id = board.next(A).unwrap().id;
+        board.done(A, id, ended(1));
+        assert_eq!(board.next(A).unwrap().id, id);
+    }
+
+    #[test]
+    fn says_why_when_no_machine_can_do_it() {
+        let (mut board, now) = pair();
+        let mut linux = job(3, Some(1));
+        linux.os = Some("linux".into());
+        let number = board.submit(linux, now);
+        assert!(board.next(B).is_none());
+        let id = board.next(A).unwrap().id;
+        board.done(A, id, Outcome::Unable("there is no blender".into()));
+        let finished = results(&mut board, number, now);
+        assert_eq!(finished.len(), 3);
+        let reason = finished[0].result.as_ref().unwrap_err();
+        assert!(reason.contains("a: there is no blender"), "{reason}");
+        assert!(reason.contains("b: it runs windows"), "{reason}");
+    }
+
+    #[test]
+    fn a_piece_that_takes_machines_down_is_stopped() {
+        let (mut board, now) = pair();
+        let number = board.submit(job(1, None), now);
+        for _ in 0..MOST_LOSSES {
+            board.join(A, machine("a", "linux"), now);
+            board.next(A).unwrap();
+            board.leave(A);
+        }
+        assert!(results(&mut board, number, now)[0].result.is_err());
+        assert!(board.next(B).is_none());
+    }
+
+    #[test]
+    fn an_answer_that_never_arrived_is_not_a_loss() {
+        let (mut board, now) = pair();
+        board.submit(job(1, None), now);
+        for _ in 0..MOST_LOSSES * 2 {
+            let id = board.next(A).unwrap().id;
+            assert!(board.hear(A, &[], now));
+            assert_eq!(board.next(B).unwrap().id, id);
+            assert!(board.hear(B, &[], now));
+        }
+    }
+
+    #[test]
+    fn a_restart_gives_its_work_back_and_a_new_connection_does_not() {
+        let (mut board, now) = pair();
+        board.submit(job(1, None), now);
+        let id = board.next(A).unwrap().id;
+        board.join(A, machine("a", "linux"), now);
+        assert!(board.next(B).is_none());
+        board.join(A, Machine { run: 2, ..machine("a", "linux") }, now);
+        assert_eq!(board.next(B).unwrap().id, id);
+    }
+
+    #[test]
+    fn a_hundred_thousand_pieces_cost_nothing() {
+        let (mut board, now) = pair();
+        let number = board.submit(job(100_000, Some(1)), now);
+        while let Some(piece) = board.next(A) {
+            board.done(A, piece.id, ended(0));
+        }
+        assert_eq!(board.jobs[&number].finished.len(), 100_000);
+        assert!(now.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_job_nobody_waits_for_ends() {
+        let (mut board, now) = pair();
+        let number = board.submit(job(2, None), now);
+        let id = board.next(A).unwrap().id;
+        let later = now + GONE + Duration::from_secs(1);
+        assert!(board.hear(A, &[id], later) && board.hear(B, &[], later));
+        assert_eq!(board.unwanted(A, &[id]), []);
+        board.sweep(later);
+        assert!(board.watch(number, 0, later).is_none());
+        assert_eq!(board.unwanted(A, &[id]), [id]);
+        assert!(board.next(B).is_none());
+    }
+}

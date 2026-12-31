@@ -83,8 +83,13 @@ under 30 MB of memory for an idle agent.
 `sobras render scene.blend` spreads frames over the pool with Blender.
 
 - [x] Same Blender version checked on every machine
-- [ ] Frames sized to each machine's measured speed
-- [ ] Progress, and a finished sequence or video at the end
+- [x] A scene opened once on each machine, and frames given one by one. The plan
+      was to give more frames at a time to fast machines, to load less often.
+      Blender now stays open, so nothing is loaded twice, and a machine that dies
+      loses one frame
+- [x] The last frames left to the fast machines, when a slow one would be late
+- [x] Progress, and a finished sequence at the end
+- [ ] A video at the end
 - [ ] Machines send each other the scene, instead of all asking the coordinator
 - [x] The next piece is sent before the last one ends, to hide a slow network
 

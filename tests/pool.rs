@@ -53,7 +53,7 @@ impl Pool {
         thread::spawn(move || lines.for_each(drop));
         let programs = vec![("owner".into(), serve)];
         let mut pool = Self { folder, address, key, programs };
-        machines.iter().for_each(|machine| pool.join(machine));
+        machines.iter().for_each(|machine| pool.join(machine, &[]));
         pool.wait_for(machines.len(), "asks to join");
         for line in pool.machines() {
             assert!(pool.owner(&["approve", &line[..8]]).status.success());
@@ -62,9 +62,10 @@ impl Pool {
         pool
     }
 
-    fn join(&mut self, machine: &str) {
+    fn join(&mut self, machine: &str, more: &[&str]) {
         let program = sobras(&self.folder.join(machine))
             .args(["join", &self.address, &self.key, "--threads", "2", "--on-battery"])
+            .args(more)
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
@@ -218,6 +219,52 @@ fn a_command_that_stays_open_does_every_piece() {
     });
     // The fifth took it down, and was tried again in a new one after the others.
     assert_eq!(turns.collect::<Vec<_>>(), ["1", "2", "3", "4", "1", "1", "2", "3"]);
+}
+
+/// With a program that says what Blender would, because CI has none.
+#[cfg(unix)]
+#[test]
+fn renders_the_frames_of_a_scene_with_the_blender_that_a_machine_has() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut pool = Pool::with(&[]);
+    let blender = pool.folder.join("blender");
+    let script = r#"#!/bin/sh
+        [ "$1" = --version ] && echo "Blender 0.1.2 LTS" && exit
+        [ -f scene.blend ] && [ -f sobras-render.py ] || exit 1
+        for mode; do true; done
+        if [ $mode = look ]; then
+            missing=; [ -f wood.png ] || missing='"/x/wood.png"'
+            echo "@sobras {\"frames\": [2, 8, 3], \"engine\": \"CYCLES\", \"missing\": [$missing]}"
+            exit
+        fi
+        echo @sobras ready
+        while read -r line; do
+            item=${line#*:\"}; item=${item%%\"*}; folder=${line##*:\"}; folder=${folder%%\"*}
+            echo image > "$folder/000$item.png"; echo @sobras 0
+        done"#;
+    fs::write(&blender, script).unwrap();
+    fs::set_permissions(&blender, fs::Permissions::from_mode(0o755)).unwrap();
+    for file in ["scene.blend", "wood.png"] {
+        fs::write(pool.folder.join("here").join(file), "x").unwrap();
+    }
+    pool.join("a", &["--blender", blender.to_str().unwrap()]);
+    pool.wait_for(1, "asks to join");
+    let key = pool.machines()[0][..8].to_owned();
+    assert!(pool.owner(&["approve", &key]).status.success());
+    pool.wait_for(1, "Blender 0.1.2");
+    pool.wait_for(1, "idle");
+
+    let render = ["render", "scene.blend", "--blender", "0.1.2", "--to", "out"];
+    let output = pool.owner(&render);
+    assert!(!output.status.success());
+    assert!(text(&output.stderr).contains("/x/wood.png"), "{}", text(&output.stderr));
+
+    let output = pool.owner(&[&render[..], &["--input", "wood.png"]].concat());
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let images = fs::read_dir(pool.folder.join("here/out")).unwrap().flatten();
+    let mut names: Vec<_> = images.map(|image| image.file_name().into_string().unwrap()).collect();
+    names.sort();
+    assert_eq!(names, ["0002.png", "0005.png", "0008.png"]);
 }
 
 /// A machine that says goodbye takes what its commands started with it.

@@ -110,6 +110,15 @@ impl Line {
         })
     }
 
+    /// Sends a short text that is in no file.
+    pub fn put_text(&self, blob: &Blob, text: &str) -> Result<()> {
+        self.with(|channel| {
+            channel.send(&Request::Put(blob.clone()))?;
+            channel.send_bytes(text.as_bytes(), blob.size)?;
+            accepted(channel.receive()?).map(drop)
+        })
+    }
+
     /// Sends the files that the coordinator does not have yet.
     pub fn put_missing<'a>(&self, files: impl Iterator<Item = (&'a Blob, &'a Path)>) -> Result<()> {
         let files: Vec<_> = files.collect();

@@ -1,0 +1,168 @@
+//! Spreads the frames of a Blender scene over the pool.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use serde::Deserialize;
+
+use crate::Result;
+use crate::items::Items;
+use crate::line::{Line, surprise};
+use crate::programs::BLENDER;
+use crate::protocol::{Listed, Outcome, Printed, Program, Reply, Request};
+use crate::submit::{self, Order};
+
+const SCRIPT: &str = include_str!("render.py");
+/// What Blender ends with when the script fails.
+const FAILED: &str = "3";
+
+pub struct Shot {
+    pub scene: PathBuf,
+    pub frames: Option<String>,
+    pub inputs: Vec<PathBuf>,
+    pub to: PathBuf,
+    pub version: Option<String>,
+    pub incomplete: bool,
+    pub retries: u32,
+}
+
+/// What a machine sees when it opens the scene.
+#[derive(Deserialize)]
+struct Scene {
+    frames: [i64; 3],
+    engine: String,
+    missing: Vec<String>,
+}
+
+/// The version that most machines have, or the newest of those.
+fn choose(machines: &[Listed], wanted: Option<String>) -> Result<String> {
+    let mut count = BTreeMap::new();
+    let here = machines.iter().filter(|one| one.working.is_some());
+    let here: Vec<_> = here.filter_map(|one| one.machine.as_ref()).collect();
+    for version in here.iter().filter_map(|machine| machine.programs.get(BLENDER)).flatten() {
+        *count.entry(version).or_insert(0) += 1;
+    }
+    let number = |version: &str| -> Vec<u32> {
+        version.split('.').map(|part| part.parse().unwrap_or(0)).collect()
+    };
+    let most = count.iter().max_by_key(|(version, count)| (**count, number(version)));
+    let version = match (wanted, most) {
+        (Some(wanted), _) if count.contains_key(&wanted) => wanted,
+        (Some(wanted), _) => return Err(format!("no machine here has Blender {wanted}").into()),
+        (None, Some((version, _))) => version.to_string(),
+        (None, None) => {
+            return Err(
+                "no machine here has Blender: `sobras join --blender PATH` says where".into()
+            );
+        }
+    };
+    eprintln!("with Blender {version}, on {} machines", count[&version]);
+    for machine in here {
+        let versions = machine.programs.get(BLENDER).into_iter().flatten();
+        let versions: Vec<_> = versions.map(String::as_str).collect();
+        if !versions.contains(&version.as_str()) {
+            let has = if versions.is_empty() { "none".into() } else { versions.join(" and ") };
+            eprintln!("  {} stays out: it has {has}", machine.host);
+        }
+    }
+    Ok(version)
+}
+
+fn look(line: &Line, order: Order) -> Result<Scene> {
+    let finished = submit::ask(line, order)?;
+    let Outcome::Ended { code, output, errors, .. } = finished.result? else {
+        return Err(surprise());
+    };
+    let text = |printed| match printed {
+        Printed::Text(text) => text,
+        Printed::Stored(_) => String::new(),
+    };
+    let (output, errors) = (text(output), text(errors));
+    let answer = output.lines().find_map(|line| line.strip_prefix("@sobras "));
+    match answer {
+        Some(answer) if code == 0 => Ok(serde_json::from_str(answer)?),
+        _ => Err(format!("Blender could not open the scene:\n{output}{errors}").into()),
+    }
+}
+
+pub fn run(line: Arc<Line>, shot: Shot) -> Result<bool> {
+    let Reply::Machines(machines) = line.ask(&Request::Machines)? else { return Err(surprise()) };
+    let version = choose(&machines, shot.version)?;
+    let name = shot.scene.file_name().and_then(|name| name.to_str());
+    let name = name.ok_or("the scene has no usable name")?;
+    let order = |mode: &str| Order {
+        command: [
+            BLENDER,
+            "--background",
+            // Whatever each user has changed in their Blender stays out.
+            "--factory-startup",
+            // Or a name that starts with a dash would be an option.
+            &format!("./{name}"),
+            "--python-exit-code",
+            FAILED,
+            "--python",
+            "sobras-render.py",
+            "--",
+            &version,
+            mode,
+        ]
+        .map(Into::into)
+        .into(),
+        items: Items::from_iter([""]),
+        inputs: [&shot.scene].into_iter().chain(&shot.inputs).cloned().collect(),
+        script: Some(("sobras-render.py", SCRIPT)),
+        to: shot.to.clone(),
+        threads: None,
+        os: None,
+        program: Some(Program { name: BLENDER.into(), version: version.clone() }),
+        warm: false,
+        retries: shot.retries,
+    };
+    let scene = look(&line, order("look"))?;
+    if !scene.missing.is_empty() && !shot.incomplete {
+        return Err(format!(
+            "the scene uses files that were not sent. Pack them in Blender, or add --input:\n  {}",
+            scene.missing.join("\n  ")
+        )
+        .into());
+    }
+    let [first, last, step] = scene.frames;
+    let items = match shot.frames {
+        Some(frames) => submit::items(&frames)?,
+        None => (first..=last).step_by(step.max(1) as usize).map(|at| at.to_string()).collect(),
+    };
+    eprintln!("{} frames, with {}", items.len(), scene.engine);
+    submit::run(line, Order { items, warm: true, ..order("work") })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::id::Id;
+    use crate::protocol::Machine;
+
+    fn machine(host: &str, versions: &[&str]) -> Listed {
+        let versions = versions.iter().map(|version| version.to_string()).collect();
+        let machine = Machine {
+            host: host.into(),
+            os: "linux".into(),
+            threads: 8,
+            run: 1,
+            programs: BTreeMap::from([(BLENDER.into(), versions)]),
+        };
+        Listed { key: Id([1; 32]), role: None, machine: Some(machine), working: Some(0) }
+    }
+
+    #[test]
+    fn takes_the_version_that_most_machines_have() {
+        let mut pool = vec![machine("a", &["5.3.0"]), machine("b", &["5.3.1", "5.3.0"])];
+        assert_eq!(choose(&pool, None).unwrap(), "5.3.0");
+        assert_eq!(choose(&pool, Some("5.3.1".into())).unwrap(), "5.3.1");
+        assert!(choose(&pool, Some("5.2.0".into())).is_err());
+        pool[0].working = None;
+        assert_eq!(choose(&pool, None).unwrap(), "5.3.1");
+        assert_eq!(choose(&[machine("a", &["5.9.0", "5.10.0"])], None).unwrap(), "5.10.0");
+        assert!(choose(&[machine("a", &[])], None).is_err());
+    }
+}

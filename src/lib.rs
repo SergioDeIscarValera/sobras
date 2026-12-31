@@ -13,6 +13,7 @@ pub mod line;
 pub mod process;
 pub mod programs;
 pub mod protocol;
+pub mod render;
 pub mod report;
 pub mod store;
 pub mod submit;

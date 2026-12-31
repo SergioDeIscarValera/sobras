@@ -19,6 +19,12 @@ pub struct Blob {
     pub size: u64,
 }
 
+impl Blob {
+    pub fn of(contents: &[u8]) -> Self {
+        Self { hash: Id(*blake3::hash(contents).as_bytes()), size: contents.len() as u64 }
+    }
+}
+
 /// A file with the name it has for a command: relative, with `/`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Named {
@@ -255,12 +261,8 @@ mod tests {
     use super::*;
     use crate::identity::tests::Folder;
 
-    fn blob(contents: &[u8]) -> Blob {
-        Blob { hash: Id(*blake3::hash(contents).as_bytes()), size: contents.len() as u64 }
-    }
-
     fn put(store: &Store, contents: &'static [u8]) -> Blob {
-        let blob = blob(contents);
+        let blob = Blob::of(contents);
         store.receive(&blob, |file| Ok(file.write_all(contents)?)).unwrap();
         blob
     }
@@ -270,8 +272,8 @@ mod tests {
         let folder = Folder::new();
         let store = Store::open(folder.0.join("store"), 100).unwrap();
         let good = put(&store, b"good");
-        let lie = store.receive(&blob(b"promised"), |file| Ok(file.write_all(b"other")?));
-        assert!(lie.is_err() && !store.has(&blob(b"promised").hash));
+        let lie = store.receive(&Blob::of(b"promised"), |file| Ok(file.write_all(b"other")?));
+        assert!(lie.is_err() && !store.has(&Blob::of(b"promised").hash));
         let names: Vec<_> =
             walk(&folder.0.join("store")).unwrap().into_iter().map(|f| f.0).collect();
         assert_eq!(names, [good.hash.to_string()]);

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Sender, channel};
 use std::thread;
@@ -54,6 +54,31 @@ pub fn items(text: &str) -> Result<Items> {
 /// The files to send, with the name each one will have. A folder brings
 /// everything under it, and keeps its own name.
 fn gather(inputs: &[PathBuf]) -> Result<Vec<(Named, PathBuf)>> {
+    names(inputs)?
+        .into_iter()
+        .map(|(name, path)| Ok((Named { name, blob: blob_of(&path)? }, path)))
+        .collect()
+}
+
+/// Puts the files where a command would find them in another machine, without
+/// copying them if the system allows.
+pub fn lay_out(inputs: &[PathBuf], folder: &Path) -> Result<()> {
+    for (name, path) in names(inputs)? {
+        let target = inside(folder, &name)?;
+        if let Some(folder) = target.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(path, target)?;
+        #[cfg(not(unix))]
+        if fs::hard_link(&path, &target).is_err() {
+            fs::copy(path, target)?;
+        }
+    }
+    Ok(())
+}
+
+fn names(inputs: &[PathBuf]) -> Result<Vec<(String, PathBuf)>> {
     let mut files = Vec::new();
     for input in inputs {
         let explain = |error| format!("{}: {error}", input.display());
@@ -72,10 +97,7 @@ fn gather(inputs: &[PathBuf]) -> Result<Vec<(Named, PathBuf)>> {
     if let Some((twice, _)) = files.iter().find(|(name, _)| !names.insert(name.clone())) {
         return Err(format!("two inputs are called {twice}").into());
     }
-    files
-        .into_iter()
-        .map(|(name, path)| Ok((Named { name, blob: blob_of(&path)? }, path)))
-        .collect()
+    Ok(files)
 }
 
 enum News {

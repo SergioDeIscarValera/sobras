@@ -1,5 +1,6 @@
 mod cpu;
 mod disk;
+mod gpu;
 mod memory;
 pub mod net;
 
@@ -33,6 +34,8 @@ pub fn run(folder: &Path, peer: Option<&str>) -> Result<Report> {
         eprintln!("measuring the network to {peer}");
         keep("network", net::measure(peer), &mut missing)
     });
+    eprintln!("measuring the graphics");
+    let gpus = gpu::measure(&mut missing);
 
     Ok(Report {
         version: env!("CARGO_PKG_VERSION").into(),
@@ -46,6 +49,7 @@ pub fn run(folder: &Path, peer: Option<&str>) -> Result<Report> {
         memory,
         disk,
         link,
+        gpus,
         missing,
     })
 }

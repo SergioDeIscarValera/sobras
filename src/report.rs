@@ -15,6 +15,7 @@ pub struct Report {
     pub memory: Memory,
     pub disk: Option<Disk>,
     pub link: Option<Link>,
+    pub gpus: Vec<Gpu>,
     /// What could not be measured, and why.
     pub missing: Vec<String>,
 }
@@ -61,6 +62,21 @@ pub struct Link {
     pub down_mb_s: f64,
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct Gpu {
+    pub name: String,
+    /// Integrated ones share the memory, and its speed, with the processor.
+    pub kind: String,
+    pub driver: String,
+    pub memory_bytes: u64,
+    pub gflops: f64,
+    pub read_gb_s: f64,
+    /// Can compute with 16-bit floats.
+    pub half_floats: bool,
+    /// Has units for multiplying matrices, open to Vulkan.
+    pub matrix_units: bool,
+}
+
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let Self { machine, cpu, memory, .. } = self;
@@ -94,6 +110,18 @@ impl fmt::Display for Report {
                 f,
                 "network   up {:.1} MB/s, down {:.1} MB/s, round trip {:.2} ms, 1 in 20 over {:.2} ms",
                 link.up_mb_s, link.down_mb_s, link.round_trip_ms, link.slow_round_trip_ms
+            )?;
+        }
+        for gpu in &self.gpus {
+            writeln!(f, "graphics  {}, {}, {}", gpu.name, gpu.kind, gpu.driver)?;
+            writeln!(
+                f,
+                "          {:.0} GFLOPS, {:.1} GiB, read at {:.1} GB/s{}{}",
+                gpu.gflops,
+                gpu.memory_bytes as f64 / GIB,
+                gpu.read_gb_s,
+                if gpu.half_floats { ", half floats" } else { "" },
+                if gpu.matrix_units { ", matrix units" } else { "" }
             )?;
         }
         for missing in &self.missing {

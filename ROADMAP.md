@@ -1,0 +1,134 @@
+# Roadmap
+
+Sobras turns a pile of unrelated computers into one place to send heavy work.
+Linux and Windows, NVIDIA, AMD and Intel, desktops and laptops, all in one pool.
+
+It does not merge several GPUs into one: a home network is thousands of times
+slower than local memory. It splits work into pieces, and gives each machine
+the pieces it can finish.
+
+## The number that matters
+
+    efficiency = pool throughput / sum of each machine's throughput alone
+
+Each milestone closes on a measurement, taken on real machines. The targets
+below are goals set before any code exists. When a measurement proves one
+wrong, change it here and say why.
+
+## Design
+
+- **One binary, `sobras`.** The same file is agent, coordinator and command line.
+- **Agents pull work.** A fast machine asks more often. A slow one never holds
+  the rest back.
+- **The coordinator moves decisions, not data.** Machines send files to each
+  other directly, addressed by hash, and never fetch the same one twice.
+- **Any machine can vanish.** A laptop lid closes, its pieces go to another.
+- **Every machine has its own key.** This software runs code remotely, so
+  nothing joins without approval and all traffic is encrypted.
+
+### Four ways to run a piece of work
+
+| Kind | For | Speed | Portability |
+|---|---|---|---|
+| Engine | Blender, llama.cpp, FFmpeg | That of the engine | Where the engine runs |
+| Native | A program built per platform | Full | One build per platform |
+| GPU kernel | CUDA, or Vulkan elsewhere | Full on CUDA, to be measured on Vulkan | Most GPUs |
+| WebAssembly | Small portable jobs | Slower than native | Everywhere, sandboxed |
+
+### Languages
+
+| Layer | Language | Reason |
+|---|---|---|
+| Agent, coordinator, network | Rust | No garbage collector, one binary, Linux and Windows, direct calls to C and CUDA |
+| GPU kernels | CUDA C++, and shaders for Vulkan | This is where the heavy work happens |
+| CPU kernels | Rust with SIMD, then C | AVX2 or AVX-512, chosen at run time |
+| Hot spots | Assembly | Only when a profile shows the compiler left speed behind |
+
+Blood was considered. It is pre-alpha, promises no compatibility before 1.0,
+its Windows support is experimental and its cryptography is unaudited. It can
+be tried later on an isolated kernel, against the Rust version.
+
+## Milestones
+
+### 0. Know the machines
+
+`sobras bench` detects and measures CPU, GPU, memory and disk, and the network
+between two machines.
+
+- [ ] Builds for Linux and Windows from one codebase
+- [ ] Detects NVIDIA, AMD and Intel GPUs
+- [ ] Writes one comparable report per machine
+
+**Closes when** one Linux and one Windows machine have both reported.
+
+### 1. One pool
+
+Machines join with a key, pull commands, and return results and files.
+
+- [ ] Join, approve and revoke a machine
+- [ ] Queue, retries and file transfer by hash
+- [ ] Limits per machine: pause on battery, or while somebody is using it
+
+**Closes when** a machine is switched off mid-job and the result is still
+complete. Targets: under 5 ms of overhead per piece on a wired network, and
+under 30 MB of memory for an idle agent.
+
+### 2. Render
+
+`sobras render scene.blend` spreads frames over the pool with Blender.
+
+- [ ] Same Blender version checked on every machine
+- [ ] Frames sized to each machine's measured speed
+- [ ] Progress, and a finished sequence or video at the end
+
+**Closes at** 85 % efficiency on a real animation.
+
+### 3. Mathematics
+
+Parameter sweeps, simulations and searches, on CPU and GPU.
+
+- [ ] Split a range or a list, and combine the results
+- [ ] CUDA and Vulkan versions of the same kernel
+- [ ] Native CPU kernels, and WebAssembly for portable ones
+- [ ] The same piece run on two machines, to catch wrong results
+
+**Closes at** 85 % efficiency, with each kernel within 10 % of a hand-tuned
+program on the same single machine.
+
+### 4. AI, many requests
+
+One address, compatible with the OpenAI API, in front of every machine.
+
+- [ ] llama.cpp managed on each machine, with a model that fits it
+- [ ] Requests routed by load and by what is already in memory
+- [ ] Batch jobs over thousands of prompts
+
+**Closes at** 80 % efficiency on a batch job.
+
+### 5. AI, models too large for one machine
+
+Layers of one model spread over several machines.
+
+- [ ] llama.cpp RPC inside the encrypted channel: upstream calls it fragile and
+      insecure, so it is never exposed to the network
+- [ ] Layers placed by memory, speed and latency
+- [ ] Refuses, with the reason, when the network makes it pointless
+
+**Closes when** a model that fits on no single machine answers, with its
+tokens per second published. The gain is size, not speed. Wired machines only.
+
+### 6. Anything
+
+- [ ] Rust and Python libraries: `pool.map(function, data)`
+- [ ] Jobs made of steps that depend on each other
+- [ ] Containers, where the machine supports them
+
+**Closes when** a job nobody planned for runs without changing Sobras.
+
+### 7. For other people
+
+- [ ] Web panel with machines, jobs and live efficiency
+- [ ] Installers, signed updates and macOS
+- [ ] Documentation, and published benchmarks
+
+**Closes when** somebody else builds a pool with the documentation alone.

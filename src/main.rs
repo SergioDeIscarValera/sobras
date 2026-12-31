@@ -146,6 +146,9 @@ struct Render {
     /// Where to leave the images
     #[arg(long, default_value = ".", value_name = "FOLDER")]
     to: PathBuf,
+    /// Put the images together in a video too, with the Blender of this machine
+    #[arg(long, value_name = "FILE.mp4")]
+    video: Option<PathBuf>,
     /// The version of Blender [default: the one that most machines have]
     #[arg(long, value_name = "VERSION")]
     blender: Option<String>,
@@ -250,6 +253,7 @@ fn run(cli: Cli) -> Result<bool> {
                 frames: shot.frames,
                 inputs: shot.input,
                 to: shot.to,
+                video: shot.video,
                 version: shot.blender,
                 incomplete: shot.incomplete,
                 retries: shot.retries,

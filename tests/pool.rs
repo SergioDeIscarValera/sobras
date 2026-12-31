@@ -230,12 +230,16 @@ fn renders_the_frames_of_a_scene_with_the_blender_that_a_machine_has() {
     let blender = pool.folder.join("blender");
     let script = r#"#!/bin/sh
         [ "$1" = --version ] && echo "Blender 0.1.2 LTS" && exit
+        if [ "$5" = --python-expr ]; then
+            read -r line; video=${line##*:\"}; echo "$line" > "${video%%\"*}"
+            exit
+        fi
         [ -f scene.blend ] && [ -f sobras-render.py ] || exit 1
         for mode; do true; done
         if [ $mode = look ]; then
             missing=; [ -f wood.png ] || missing='"/x/wood.png"'
             unbaked=; [ -f cache ] || unbaked='"Flag: Cloth"'
-            echo "@sobras {\"frames\": [2, 8, 3], \"engine\": \"CYCLES\", \"missing\": [$missing], \"unbaked\": [$unbaked]}"
+            echo "@sobras {\"frames\": [2, 8, 3], \"engine\": \"CYCLES\", \"rate\": 24.0, \"extension\": \".png\", \"missing\": [$missing], \"unbaked\": [$unbaked]}"
             exit
         fi
         echo @sobras ready
@@ -265,8 +269,17 @@ fn renders_the_frames_of_a_scene_with_the_blender_that_a_machine_has() {
     assert!(!output.status.success());
     assert!(text(&output.stderr).contains("Flag: Cloth"), "{}", text(&output.stderr));
 
-    let output = pool.owner(&[&render[..], &["--input", "cache"]].concat());
+    let render = [&render[..], &["--input", "cache", "--video"]].concat();
+    let output = pool.owner(&[&render[..], &["film.mov"]].concat());
+    assert!(!output.status.success());
+
+    let path = format!("{}:{}", pool.folder.display(), std::env::var("PATH").unwrap());
+    let mut command = pool.command("owner", &[&render[..], &["film.mp4"]].concat());
+    let output = command.env("PATH", path).output().unwrap();
     assert!(output.status.success(), "{}", text(&output.stderr));
+    let film = fs::read_to_string(pool.folder.join("here/film.mp4")).unwrap();
+    let at = ["0002.png", "0005.png", "0008.png"].map(|name| film.find(name).unwrap());
+    assert!(at.is_sorted() && film.contains("24.0"), "{film}");
     let images = fs::read_dir(pool.folder.join("here/out")).unwrap().flatten();
     let mut names: Vec<_> = images.map(|image| image.file_name().into_string().unwrap()).collect();
     names.sort();

@@ -94,12 +94,14 @@ def unbaked():
 
 
 def look():
+    make_images()
     say(
         json.dumps(
             {
                 "frames": [scene.frame_start, scene.frame_end, scene.frame_step],
                 "engine": render.engine,
                 "rate": render.fps / render.fps_base,
+                "extension": render.file_extension,
                 "missing": missing(),
                 "unbaked": unbaked(),
             }
@@ -126,18 +128,27 @@ def use_graphics_card():
     scene.cycles.device = "CPU"
 
 
+def make_images():
+    """Each frame is one file, even in a scene that is set to make a video."""
+    render.use_file_extension = True
+    settings = render.image_settings
+    # Until Blender 5.0 only the format says that it is a video.
+    if getattr(settings, "media_type", None) == "VIDEO":
+        settings.media_type = "IMAGE"
+        settings.file_format = "PNG"
+    elif settings.file_format in ("FFMPEG", "AVI_JPEG", "AVI_RAW"):
+        settings.file_format = "PNG"
+
+
 def prepare():
+    make_images()
     if render.engine == "CYCLES":
         use_graphics_card()
     # What does not change from one frame to the next stays in memory.
     render.use_persistent_data = True
-    render.use_file_extension = True
     threads = int(os.environ["SOBRAS_THREADS"])
     if threads < os.cpu_count():
         render.threads_mode, render.threads = "FIXED", threads
-    if render.image_settings.media_type == "VIDEO":
-        render.image_settings.media_type = "IMAGE"
-        render.image_settings.file_format = "PNG"
 
 
 def work():

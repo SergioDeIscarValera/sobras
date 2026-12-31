@@ -1,6 +1,6 @@
 //! The machine that works: it asks for pieces, runs them and sends what they made.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,6 +13,7 @@ use crate::identity::Identity;
 use crate::limits;
 use crate::line::{Line, Pool, accepted, ask, surprise};
 use crate::process::{self, Group};
+use crate::programs::BLENDER;
 use crate::protocol::{Machine, Outcome, Piece, PieceId, Printed, Reply, Request};
 use crate::store::{Blob, Named, Store, blob_of, inside, walk};
 
@@ -35,6 +36,7 @@ pub struct Agent {
     store: Store,
     work: PathBuf,
     machine: Machine,
+    blenders: BTreeMap<String, PathBuf>,
     limits: Limits,
     /// What it has in hand, with the command once it runs.
     held: Mutex<HashMap<PieceId, Hold>>,
@@ -107,6 +109,7 @@ impl Agent {
         threads: usize,
         limits: Limits,
         room: u64,
+        blenders: BTreeMap<String, PathBuf>,
     ) -> Result<Arc<Self>> {
         let alone = File::create(home.join("agent.lock"))?;
         alone.try_lock().map_err(|_| "Sobras is already working on this machine")?;
@@ -125,7 +128,9 @@ impl Agent {
                 os: std::env::consts::OS.into(),
                 threads,
                 run,
+                programs: BTreeMap::from([(BLENDER.into(), blenders.keys().cloned().collect())]),
             },
+            blenders,
             limits,
             held: Mutex::default(),
             turns: AtomicU64::new(0),
@@ -338,7 +343,7 @@ impl Agent {
         let printed = [scratch.0.join("output"), scratch.0.join("errors")];
         let start = Instant::now();
         let running = process::start(
-            &piece.command,
+            &self.command(piece)?,
             &folder,
             File::create(&printed[0])?,
             File::create(&printed[1])?,
@@ -375,6 +380,17 @@ impl Agent {
         let [output, errors] = printed.map(|path| self.printed(turn, &path));
         let files = made.into_iter().map(|(file, _)| file).collect();
         Ok(Outcome::Ended { code, output: output?, errors: errors?, files, seconds })
+    }
+
+    /// The command of a piece, with the program it asks for where this machine has it.
+    fn command(&self, piece: &Piece) -> Result<Vec<String>> {
+        let mut command = piece.command.clone();
+        if let (Some(program), Some(first)) = (&piece.program, command.first_mut()) {
+            let path = self.blenders.get(&program.version).filter(|_| program.name == BLENDER);
+            let path = path.and_then(|path| path.to_str());
+            *first = path.ok_or("it is not the version that was asked for")?.into();
+        }
+        Ok(command)
     }
 
     /// Puts the files of a piece where its command will look for them.

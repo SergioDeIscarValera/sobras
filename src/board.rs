@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::id::{Hash, Key};
-use crate::protocol::{Finished, Job, Machine, Outcome, Piece, PieceId, Printed};
+use crate::protocol::{Finished, Job, Machine, Outcome, Piece, PieceId, Printed, Program};
 use crate::store::Named;
 
 /// After this long without a word, a machine is gone, and so is whoever
@@ -339,6 +339,7 @@ impl Board {
             let piece = Piece {
                 id,
                 command: work.job.command.iter().map(|word| word.replace("{}", item)).collect(),
+                program: work.job.program.clone(),
                 inputs: !work.job.inputs.is_empty(),
                 threads,
             };
@@ -408,8 +409,7 @@ impl Board {
                     .iter()
                     .map(|(key, seat)| {
                         let reason = work.unable.get(key).cloned();
-                        let reason =
-                            reason.unwrap_or_else(|| format!("it runs {}", seat.machine.os));
+                        let reason = reason.unwrap_or_else(|| lack(&work.job, &seat.machine));
                         format!("{}: {reason}", seat.machine.host)
                     })
                     .collect();
@@ -488,7 +488,28 @@ impl Board {
 }
 
 fn fits(work: &Work, key: &Key, machine: &Machine) -> bool {
-    work.job.os.as_ref().is_none_or(|os| *os == machine.os) && !work.unable.contains_key(key)
+    let program = work.job.program.as_ref();
+    work.job.os.as_ref().is_none_or(|os| *os == machine.os)
+        && program.is_none_or(|program| has(machine, program))
+        && !work.unable.contains_key(key)
+}
+
+fn has(machine: &Machine, program: &Program) -> bool {
+    machine.programs.get(&program.name).is_some_and(|versions| versions.contains(&program.version))
+}
+
+/// What a machine lacks to do a job.
+fn lack(job: &Job, machine: &Machine) -> String {
+    match &job.program {
+        Some(program) if !has(machine, program) => match machine.programs.get(&program.name) {
+            Some(versions) if !versions.is_empty() => {
+                let versions: Vec<_> = versions.iter().map(String::as_str).collect();
+                format!("it has {} {}", program.name, versions.join(" and "))
+            }
+            _ => format!("it has no {}", program.name),
+        },
+        _ => format!("it runs {}", machine.os),
+    }
 }
 
 #[cfg(test)]
@@ -501,7 +522,7 @@ mod tests {
     const B: Key = Id([2; 32]);
 
     fn machine(host: &str, os: &str) -> Machine {
-        Machine { host: host.into(), os: os.into(), threads: 8, run: 1 }
+        Machine { host: host.into(), os: os.into(), threads: 8, run: 1, programs: BTreeMap::new() }
     }
 
     fn job(items: usize, threads: Option<usize>) -> Job {
@@ -511,6 +532,7 @@ mod tests {
             inputs: Vec::new(),
             threads,
             os: None,
+            program: None,
             retries: 1,
         }
     }
@@ -646,6 +668,28 @@ mod tests {
         let reason = finished[0].result.as_ref().unwrap_err();
         assert!(reason.contains("a: there is no blender"), "{reason}");
         assert!(reason.contains("b: it runs windows"), "{reason}");
+    }
+
+    #[test]
+    fn only_the_same_version_of_a_program_will_do() {
+        let (mut board, now) = pair();
+        let with = |run, versions: &[&str]| {
+            let versions = versions.iter().map(|version| version.to_string()).collect();
+            let programs = BTreeMap::from([("blender".into(), versions)]);
+            Machine { run, programs, ..machine("a", "linux") }
+        };
+        let mut render = job(2, None);
+        render.program = Some(Program { name: "blender".into(), version: "5.3.0".into() });
+        board.join(A, with(2, &["5.3.0", "5.3.1"]), now);
+        board.submit(render.clone(), now);
+        assert!(next(&mut board, B).is_none());
+        assert_eq!(next(&mut board, A).unwrap().program, render.program);
+        board.join(A, with(3, &["5.3.1"]), now);
+        let number = board.submit(render, now);
+        board.sweep(now);
+        let finished = results(&mut board, number, now);
+        let reason = finished[0].result.as_ref().unwrap_err();
+        assert!(reason.contains("a: it has blender 5.3.1; b: it has no blender"), "{reason}");
     }
 
     #[test]

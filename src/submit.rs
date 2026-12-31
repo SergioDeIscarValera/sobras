@@ -185,6 +185,7 @@ pub fn run(line: Arc<Line>, order: Order) -> Result<bool> {
         inputs: inputs.into_iter().map(|(file, _)| file).collect(),
         threads: order.threads,
         os: order.os,
+        program: None,
         retries: order.retries,
     };
     let request = Request::Submit(job);

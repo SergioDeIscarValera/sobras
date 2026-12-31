@@ -159,6 +159,31 @@ fn measure_all(software: bool, missing: &mut Vec<String>) -> Result<Vec<Gpu>> {
     measured
 }
 
+/// Lends the cards of this machine, open to work with them.
+pub fn with_cards<T>(
+    work: impl FnOnce(&Instance, Vec<(vk::PhysicalDevice, String)>) -> Result<T>,
+) -> Result<T> {
+    // SAFETY: the library is the Vulkan loader of the system, or it fails.
+    let entry = unsafe { Entry::load() }.map_err(|_| "there is no Vulkan driver")?;
+    let application = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_2);
+    let options = vk::InstanceCreateInfo::default().application_info(&application);
+    // SAFETY: the options outlive the call, and the entry outlives the instance.
+    let instance = unsafe { entry.create_instance(&options, None) }
+        .map_err(|error| format!("Vulkan did not start: {error}"))?;
+    let software = std::env::var_os(SOFTWARE).is_some();
+    let done = cards(&instance).and_then(|cards| {
+        let cards = worth_measuring(cards, software).into_iter();
+        let old = |card: &Card| card.properties.api_version < vk::API_VERSION_1_2;
+        work(
+            &instance,
+            cards.filter(|card| !old(card)).map(|card| (card.handle, card.name())).collect(),
+        )
+    });
+    // SAFETY: whoever had the cards closed what they opened.
+    unsafe { instance.destroy_instance(None) };
+    done
+}
+
 /// The memory of each card that has its own, and how much of it is free.
 pub fn memory() -> Vec<(u64, u64)> {
     // SAFETY: the library is the Vulkan loader of the system, or it fails.

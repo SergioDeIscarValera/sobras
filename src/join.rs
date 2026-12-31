@@ -15,7 +15,7 @@ pub enum Join {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Number {
+pub enum Number {
     /// Exact, or it is an error.
     Whole(i128),
     /// With what the sum has lost by rounding.
@@ -40,7 +40,7 @@ impl Number {
         }
     }
 
-    fn join(self, other: Self, how: Join) -> Result<Self> {
+    pub fn join(self, other: Self, how: Join) -> Result<Self> {
         if let (Self::Whole(one), Self::Whole(two)) = (self, other) {
             return Ok(Self::Whole(match how {
                 Join::Sum => one.checked_add(two).ok_or("the sum does not fit in 128 bits")?,
@@ -92,7 +92,14 @@ impl Total {
 
     pub fn add(&mut self, text: &str) -> Result<()> {
         let read = |line: &str| line.split_whitespace().map(Number::read).collect::<Result<_>>();
-        let lines: Vec<Vec<Number>> = text.lines().map(read).collect::<Result<_>>()?;
+        self.add_lines(text.lines().map(read).collect::<Result<_>>()?)
+    }
+
+    pub fn add_number(&mut self, number: Number) -> Result<()> {
+        self.add_lines(vec![vec![number]])
+    }
+
+    fn add_lines(&mut self, lines: Vec<Vec<Number>>) -> Result<()> {
         let Some(known) = &mut self.lines else {
             self.lines = Some(lines);
             return Ok(());

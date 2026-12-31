@@ -20,6 +20,10 @@ const STARTS: f64 = 50.0;
 /// each has to be asked for and told.
 const FEWEST_STARTS: f64 = 2.0;
 const LEAST: f64 = 0.02;
+/// Until a piece of another size is done, nobody knows if a number takes long or
+/// the command does. One this many times larger tells, if it does not take too long.
+const TRY: u64 = 2;
+const TOO_LONG: f64 = 15.0;
 /// A piece may be this many times the largest that a machine has done.
 const GROWTH: f64 = 64.0;
 
@@ -36,7 +40,7 @@ impl Span {
     }
 
     /// Takes the first ones, as many as there are up to `count`.
-    fn cut(&mut self, count: u64) -> Self {
+    pub fn take(&mut self, count: u64) -> Self {
         let middle = self.from + count.min(self.count());
         let first = Self { from: self.from, to: middle };
         self.from = middle;
@@ -45,7 +49,7 @@ impl Span {
 
     /// Splits it in two, or not if it is not longer than that.
     pub fn halves(mut self, count: u64) -> (Self, Option<Self>) {
-        let first = self.cut(count);
+        let first = self.take(count);
         (first, (self.count() > 0).then_some(self))
     }
 }
@@ -158,6 +162,13 @@ impl Slicer {
             others += if other == *key || !busy { 0.0 } else { speed };
         }
         let rest = left as f64;
+        let (fewest, seconds) = pace.least;
+        if fewest == pace.most && seconds < TOO_LONG {
+            let more = if seconds < SECONDS[0] { GROWTH as u64 } else { TRY };
+            // If there is a lot for all, and not at the end.
+            let mine = (rest * pace.speed / total.max(pace.speed)) as u64;
+            return Some(fewest.saturating_mul(more).min(mine).max(1).min(left.max(1)));
+        }
         let least = (pace.start * FEWEST_STARTS).max(LEAST);
         if others > 0.0 && rest / others < pace.start + least.min(rest / pace.speed) {
             return None;
@@ -175,7 +186,7 @@ impl Slicer {
     }
 
     pub fn take(&mut self, count: u64) -> Span {
-        self.rest.cut(count)
+        self.rest.take(count)
     }
 }
 
@@ -245,6 +256,14 @@ mod tests {
             assert!(pieces < 200, "{pieces}");
             assert!((worked[0] - worked[1]).abs() < 1.5, "{worked:?}");
         }
+    }
+
+    #[test]
+    fn a_command_that_is_slow_to_start_is_not_a_number_that_takes_long() {
+        let machines = [(FAST, 300.0, 3.0), (SLOW, 1000.0, 0.5)];
+        let (end, _, pieces) = race(100_000, machines);
+        assert!(end < 100_000.0 / 1300.0 * 1.25, "{end}");
+        assert!(pieces < 40, "{pieces}");
     }
 
     #[test]

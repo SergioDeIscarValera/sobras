@@ -3,8 +3,10 @@
 //!
 //! The program says `@sobras ready` in a line. Then each line it reads is a
 //! piece, `{"item": "7", "folder": "/where/to/leave/files"}`, and it answers
-//! `@sobras 0`, or another code if the piece failed. What else it prints is
-//! kept only if something goes wrong.
+//! `@sobras 0`, or another code if the piece failed. Before that, `@sobras print 42`
+//! prints a line for whoever asked. What else it prints is kept only if something
+//! goes wrong. In place of being ready, `@sobras unable why` leaves the pieces for
+//! other machines.
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
@@ -21,6 +23,8 @@ use crate::need::{Gauge, Need, Spent};
 use crate::process::{self, Group};
 
 const MARK: &str = "@sobras ";
+const PRINT: &str = "print ";
+const UNABLE: &str = "unable ";
 
 #[derive(Serialize)]
 struct Task<'a> {
@@ -45,6 +49,8 @@ pub struct Warm {
     group: Group,
     to: ChildStdin,
     from: BufReader<ChildStdout>,
+    /// What the last piece printed for whoever asked.
+    said: Vec<u8>,
     ended: Receiver<io::Result<(i32, Spent)>>,
     _scratch: Scratch,
 }
@@ -86,6 +92,7 @@ impl Warm {
             group,
             to,
             from,
+            said: Vec::new(),
             ended,
             _scratch: scratch,
         })
@@ -95,9 +102,17 @@ impl Warm {
         self.group.clone()
     }
 
+    pub fn said(&self) -> &[u8] {
+        &self.said
+    }
+
     /// Waits until it can take pieces, or returns the code it ended with.
     pub fn ready(&mut self, chatter: &mut File) -> io::Result<Result<(), i32>> {
-        let ready = self.listen(chatter)?.map(drop);
+        let ready = self.listen(chatter)?;
+        if let Some(reason) = ready.as_ref().ok().and_then(|answer| answer.strip_prefix(UNABLE)) {
+            return Err(io::Error::other(reason.to_owned()));
+        }
+        let ready = ready.map(drop);
         // What it took to start is not of any piece.
         self.cpu = self.group.spent().cpu;
         Ok(ready)
@@ -129,6 +144,7 @@ impl Warm {
         folder: &Path,
         chatter: &mut File,
     ) -> io::Result<Result<i32, i32>> {
+        self.said.clear();
         let mut line = serde_json::to_vec(&Task { item, folder })?;
         line.push(b'\n');
         // If it is not there to read it, it will not be there to answer either.
@@ -150,6 +166,10 @@ impl Warm {
                 return Ok(Err(if code == 0 { 1 } else { code }));
             }
             if let Some(answer) = line.strip_prefix(MARK.as_bytes()) {
+                if let Some(said) = answer.strip_prefix(PRINT.as_bytes()) {
+                    self.said.extend(said);
+                    continue;
+                }
                 return Ok(Ok(String::from_utf8_lossy(answer).trim().to_owned()));
             }
             chatter.write_all(&line)?;
@@ -185,6 +205,7 @@ mod tests {
             }
             let made = Path::new(task["folder"].as_str().unwrap()).join("made");
             std::fs::write(made, item).unwrap();
+            println!("@sobras print for {item}");
             println!("did {item}\n@sobras {}", if item == "bad" { 4 } else { 0 });
         }
     }
@@ -207,6 +228,7 @@ mod tests {
         for (item, code) in [("1", 0), ("bad", 4), ("ñ \"2\"", 0)] {
             assert_eq!(warm.work(item, &folder.0, &mut chatter).unwrap(), Ok(code));
             assert_eq!(std::fs::read_to_string(folder.0.join("made")).unwrap(), item);
+            assert_eq!(warm.said(), format!("for {item}\n").as_bytes());
         }
         let chatter = std::fs::read_to_string(folder.0.join("chatter")).unwrap();
         assert!(chatter.contains("loading") && chatter.contains("did bad"), "{chatter}");

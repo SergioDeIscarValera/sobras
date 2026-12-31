@@ -9,6 +9,7 @@ pub mod id;
 pub mod identity;
 pub mod items;
 pub mod join;
+pub mod kernel;
 pub mod limits;
 pub mod line;
 pub mod need;

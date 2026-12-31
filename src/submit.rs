@@ -19,6 +19,8 @@ use crate::store::{Blob, Named, blob_of, inside, receive, walk};
 
 /// How many pieces have their files brought together.
 const BATCH: usize = 100;
+/// Letters of what a piece is about, when it has to be named.
+const LONGEST: usize = 100;
 
 pub struct Order {
     pub command: Vec<String>,
@@ -48,9 +50,8 @@ pub struct Order {
     pub skip: Vec<String>,
     /// Whether to show what the pieces print before they end.
     pub follow: bool,
-    /// The numbers that the command has in hand at once, if it is to be told a piece
-    /// before it ends the last one.
-    pub overlap: u64,
+    /// Pieces that the command does at once, if it stays open and does several.
+    pub lanes: usize,
 }
 
 /// Reads a list of items: `1..100`, `01..100`, `a,b,c` or `@file`, one a line.
@@ -242,6 +243,11 @@ impl Desk<'_> {
             Some(span) => span.to_string(),
             None => self.items.get(finished.index).into(),
         };
+        // It may be a whole question.
+        let item = match item.char_indices().nth(LONGEST) {
+            Some((end, _)) => format!("{}, {}...", finished.index + 1, &item[..end]),
+            None => item,
+        };
         let name = if item.is_empty() { "it".into() } else { format!("piece {item}") };
         self.taken += 1;
         self.again += finished.tries.saturating_sub(1);
@@ -317,7 +323,7 @@ fn send(line: &Line, order: Order) -> Result<(u64, Items)> {
         env: order.env,
         skip: order.skip,
         follow: order.follow,
-        overlap: order.overlap,
+        lanes: order.lanes,
     };
     let request = Request::Submit(job);
     let Reply::Job(number) = line.ask(&request)? else { return Err(surprise()) };

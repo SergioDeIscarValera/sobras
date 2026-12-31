@@ -127,8 +127,8 @@ sobras ask Qwen3-1.7B-Q8_0.gguf questions.txt > answers.jsonl
 
 The model goes to each machine the first time, and stays there. The answers come in the
 order of the questions, a line of JSON for each. A line may also be a whole request of the
-OpenAI chat API, with its own messages and options. Each machine answers 64 at once, and
-starts the next ones before the last ones end; `--at-once` changes it.
+OpenAI chat API, with its own messages and options. Each machine answers 64 at once,
+and gets another as soon as one ends; `--at-once` changes it.
 
 ### A range of numbers
 

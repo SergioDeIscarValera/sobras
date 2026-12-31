@@ -12,6 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::Result;
+use crate::board::once;
 use crate::channel::{Channel, Host};
 use crate::id::Hash;
 use crate::identity::Identity;
@@ -85,7 +86,7 @@ pub struct Agent {
     hands: Mutex<Hands>,
     /// Commands that stay open, while they have no piece or can take another.
     warm: Mutex<Vec<Arc<Warm>>>,
-    /// Pieces that overlap wait here for the first one to open their command.
+    /// Pieces that share a command wait here for the first one to open it.
     opening: Mutex<()>,
     /// Whether two pieces at once are worth it in the job in hand, and how many
     /// open commands have one now.
@@ -116,7 +117,7 @@ pub struct Agent {
 struct Hold {
     turn: u64,
     group: Option<Group>,
-    /// Whether the command may have other pieces of the same job.
+    /// Whether its command does others of its job at the same time.
     shared: bool,
 }
 
@@ -137,23 +138,25 @@ struct Hands {
 
 impl Hands {
     fn threads(&self) -> usize {
-        self.running.values().map(|run| run.threads).sum()
+        once(self.running.values().map(|run| (run.id.job, run.shared, run.threads))).sum()
     }
 
     fn memory(&self) -> u64 {
-        self.running.values().map(|run| run.memory).sum()
+        once(self.running.values().map(|run| (run.id.job, run.shared, run.memory))).sum()
     }
 
     /// The memory that they take now, as far as it was seen.
     fn taken(&self) -> u64 {
         let seen = |run: &Run| if run.looked.is_some() { run.need.memory } else { run.memory };
-        self.running.values().map(seen).sum()
+        once(self.running.values().map(|run| (run.id.job, run.shared, seen(run)))).sum()
     }
 }
 
 /// A command that runs, or that is about to.
 struct Run {
     id: PieceId,
+    /// Whether its command does others of its job at the same time.
+    shared: bool,
     threads: usize,
     /// What it uses, or what others of its job did.
     memory: u64,
@@ -400,7 +403,7 @@ impl Agent {
                     for piece in pieces {
                         let turn = self.turns.fetch_add(1, Ordering::Relaxed);
                         self.held()
-                            .insert(piece.id, Hold { turn, group: None, shared: piece.overlap });
+                            .insert(piece.id, Hold { turn, group: None, shared: piece.shared });
                         self.hands().waiting.push_back((piece, turn));
                     }
                     self.start_waiting();
@@ -426,22 +429,21 @@ impl Agent {
             }
             let threads = piece.threads.min(self.machine.threads);
             let room = self.room.load(Ordering::Relaxed);
-            // One that overlaps with others takes no more memory than they do.
             let mut running = hands.running.values();
-            let shares = piece.overlap && running.any(|run| run.id.job == piece.id.job);
-            let memory = if shares { 0 } else { piece.memory };
+            let joins = piece.shared && running.any(|run| run.id.job == piece.id.job);
             // Alone it always starts: nobody could make more room for it.
-            if !hands.running.is_empty()
+            if !(hands.running.is_empty() || joins)
                 && (threads + hands.threads() > self.machine.threads
-                    || memory + hands.memory() > room)
+                    || piece.memory + hands.memory() > room)
             {
                 hands.waiting.push_front((piece, turn));
                 return;
             }
             let run = Run {
                 id: piece.id,
+                shared: piece.shared,
                 threads,
-                memory,
+                memory: piece.memory,
                 measured: piece.measured,
                 since: Instant::now(),
                 base: None,
@@ -818,11 +820,11 @@ impl Agent {
     ) -> Result<(i32, f64, Option<Need>)> {
         // Two that shared the machine are one too many when a piece takes it whole.
         self.cool(|warm| warm.threads >= piece.threads);
-        let alone = piece.overlap.then(|| self.opening.lock().expect("it holds nothing"));
+        let alone = piece.shared.then(|| self.opening.lock().expect("it holds nothing"));
         if !self.holds(turn) {
             return Err("it was no longer wanted".into());
         }
-        let open = if piece.overlap { self.opened().last().cloned() } else { self.opened().pop() };
+        let open = if piece.shared { self.opened().last().cloned() } else { self.opened().pop() };
         let fresh = open.is_none();
         let warm = match open {
             Some(warm) => warm,
@@ -843,13 +845,13 @@ impl Agent {
             ready = warm.ready(&mut output)?;
             self.begin(turn, *ready.as_ref().unwrap_or(&0.0), false);
         }
-        if piece.overlap && fresh && ready.is_ok() {
+        if piece.shared && fresh && ready.is_ok() {
             self.opened().push(warm.clone());
         }
         drop(alone);
         // Loading is not part of what a piece takes: it is done once.
         let others = self.telling.fetch_add(1, Ordering::Relaxed);
-        let told = ready.map(|_| warm.work(item, folder, &mut output));
+        let told = ready.map(|_| warm.work(item, folder, piece.shared, &mut output));
         let still = self.telling.fetch_sub(1, Ordering::Relaxed) - 1;
         let told = told.unwrap_or_else(|code| Ok(Told::ended(code)))?;
         if piece.pairs {
@@ -868,7 +870,7 @@ impl Agent {
         // If this one was no longer wanted, the command was ended with it.
         if told.code.is_err() {
             self.opened().retain(|open| !Arc::ptr_eq(open, &warm));
-        } else if self.grip(turn, None) && !piece.overlap {
+        } else if self.grip(turn, None) && !piece.shared {
             self.opened().push(warm);
         }
         Ok((told.code.unwrap_or_else(|code| code), told.seconds, told.need))

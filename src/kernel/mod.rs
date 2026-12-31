@@ -79,7 +79,7 @@ pub fn run(line: Arc<Line>, search: Search) -> Result<bool> {
         env: Vec::new(),
         skip: Vec::new(),
         follow: false,
-        overlap: 0,
+        lanes: 0,
     };
     submit::run(line, order)
 }

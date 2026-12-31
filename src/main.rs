@@ -115,9 +115,9 @@ enum Command {
     /// Do the pieces of a kernel, told one by one
     #[command(name = kernel::WORK, hide = true)]
     Kernel { kernel: PathBuf, join: Join },
-    /// Answer the questions of a range, told one by one
+    /// Answer questions for a model, told one by one
     #[command(name = model::WORK, hide = true)]
-    Model { model: PathBuf, file: PathBuf, tokens: u32, at_once: usize },
+    Model { model: PathBuf, at_once: usize },
     /// Wait for other machines to measure the network to this one
     Listen {
         /// The address and port to listen on
@@ -387,7 +387,7 @@ fn run(cli: Cli) -> Result<bool> {
                 env: run.env,
                 skip: run.skip,
                 follow: run.follow,
-                overlap: 0,
+                lanes: 0,
             };
             return submit::run(Arc::new(line()?), order);
         }
@@ -401,9 +401,7 @@ fn run(cli: Cli) -> Result<bool> {
                 Questions { model, file: questions, tokens, at_once, hosts: on, retries };
             return model::run(Arc::new(line()?), questions);
         }
-        Command::Model { model, file, tokens, at_once } => {
-            model::work(&model, &file, tokens, at_once)?;
-        }
+        Command::Model { model, at_once } => model::work(&model, at_once)?,
         Command::Kernel { kernel, join } => kernel::work(&kernel, join)?,
         Command::Render(shot) => {
             let shot = Shot {

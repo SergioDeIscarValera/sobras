@@ -6,7 +6,7 @@ use std::io::{BufRead, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -19,10 +19,9 @@ use crate::items::Items;
 use crate::line::Line;
 use crate::programs::{SOBRAS, VERSION, variable};
 use crate::protocol::Program;
-use crate::span::Span;
 use crate::submit::{self, Order};
 
-/// What `sobras` is called with to answer the questions of a range.
+/// What `sobras` is called with to answer questions.
 pub const WORK: &str = "model";
 /// The name that a machine gives to its llama.cpp server, and the one it has in PATH.
 const SERVER: (&str, &str) = ("llama", "llama-server");
@@ -39,22 +38,19 @@ pub struct Questions {
 
 /// Shares the questions out, and prints the answers in their order.
 pub fn run(line: Arc<Line>, questions: Questions) -> Result<bool> {
-    let count = read(&questions.file)?.len() as u64;
-    if count == 0 {
+    let items: Items = read(&questions.file, questions.tokens)?;
+    if items.is_empty() {
         return Err(format!("{} has no questions", questions.file.display()).into());
     }
-    let name = |path: &Path| {
-        let name = path.file_name().and_then(|name| name.to_str());
-        name.map(|name| format!("./{name}")).ok_or("a file has no usable name")
-    };
-    let (model, file) = (name(&questions.model)?, name(&questions.file)?);
-    let (tokens, at_once) = (questions.tokens.to_string(), questions.at_once.to_string());
+    let name = questions.model.file_name().and_then(|name| name.to_str());
+    let name = format!("./{}", name.ok_or("the model has no usable name")?);
+    let at_once = questions.at_once.to_string();
     let order = Order {
-        command: [SOBRAS, WORK, &model, &file, &tokens, &at_once].map(Into::into).into(),
-        items: Items::default(),
-        split: Some(Span { from: 0, to: count }),
+        command: [SOBRAS, WORK, &name, &at_once].map(Into::into).into(),
+        items,
+        split: None,
         join: None,
-        inputs: vec![questions.model, questions.file],
+        inputs: vec![questions.model],
         script: None,
         to: ".".into(),
         threads: None,
@@ -69,15 +65,16 @@ pub fn run(line: Arc<Line>, questions: Questions) -> Result<bool> {
         env: Vec::new(),
         skip: Vec::new(),
         follow: false,
-        overlap: questions.at_once as u64,
+        lanes: questions.at_once,
     };
     submit::run(line, order)
 }
 
 /// The questions of a file, one in each line that has something.
-fn read(path: &Path) -> Result<Vec<String>> {
+fn read(path: &Path, tokens: u32) -> Result<Items> {
     let text = fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    Ok(text.lines().filter(|line| !line.trim().is_empty()).map(Into::into).collect())
+    let lines = text.lines().filter(|line| !line.trim().is_empty());
+    Ok(lines.map(|line| request(line, tokens)).collect())
 }
 
 /// What to send to the server for a line: a request of the OpenAI API as it is, or
@@ -115,18 +112,12 @@ fn answer(code: u32, body: &str) -> Value {
 
 #[derive(Deserialize)]
 struct Task {
+    id: u64,
     item: String,
 }
 
-/// A question, its place in its piece, and where its answer goes.
-type Asked<'a> = (usize, &'a str, Sender<(usize, Result<Value>)>);
-/// Those of a piece, as they come.
-type Answers = Receiver<(usize, Result<Value>)>;
-
-/// Answers the questions that it is told, as `warm` says. Those of the next piece
-/// start as soon as there is room for them, before the last one ends.
-pub fn work(model: &Path, file: &Path, tokens: u32, at_once: usize) -> Result<()> {
-    let questions = read(file)?;
+/// Answers the questions that it is told, several at once, as `warm` says.
+pub fn work(model: &Path, at_once: usize) -> Result<()> {
     let server = match Server::open(model, at_once) {
         Ok(server) => server,
         Err(reason) => {
@@ -135,66 +126,31 @@ pub fn work(model: &Path, file: &Path, tokens: u32, at_once: usize) -> Result<()
         }
     };
     println!("@sobras ready");
-    let (asks, asked) = channel::<Asked>();
-    let (pieces, told) = channel();
+    let (asks, asked) = channel::<Task>();
     let asked = Mutex::new(asked);
     thread::scope(|scope| {
         for _ in 0..at_once {
             scope.spawn(|| {
                 let next = || asked.lock().expect("a list is never left broken").recv();
-                while let Ok((place, line, to)) = next() {
-                    let _ = to.send((place, server.ask(line, tokens)));
+                while let Ok(Task { id, item }) = next() {
+                    let (code, print) = match server.ask(&item) {
+                        Ok(answer) => (0, format!("{answer}\n")),
+                        Err(error) => {
+                            eprintln!("{error}");
+                            (1, String::new())
+                        }
+                    };
+                    println!("@sobras {}", json!({ "id": id, "code": code, "print": print }));
                 }
             });
         }
-        let teller = scope.spawn(|| tell(told));
-        let heard = hear(&questions, asks, pieces);
-        teller.join().expect("it does not panic").and(heard)
-    })
-}
-
-/// Hands out the questions of each piece that it is told, until there are no more.
-fn hear<'a>(
-    questions: &'a [String],
-    asks: Sender<Asked<'a>>,
-    pieces: Sender<Answers>,
-) -> Result<()> {
-    for line in std::io::stdin().lock().lines() {
-        let task: Task = serde_json::from_str(&line?)?;
-        let span: Span = task.item.parse()?;
-        let some = questions.get(span.from as usize..span.to as usize);
-        let (to, answers) = channel();
-        for (place, line) in some.ok_or("no such question")?.iter().enumerate() {
-            asks.send((place, line, to.clone())).map_err(|_| "nobody asks")?;
+        // Whoever asks is gone when there are no more lines, and they end with it.
+        let asks = asks;
+        for line in std::io::stdin().lock().lines() {
+            asks.send(serde_json::from_str(&line?)?)?;
         }
-        pieces.send(answers).map_err(|_| "nobody tells")?;
-    }
-    Ok(())
-}
-
-/// Tells the answers of each piece, in the order of the questions.
-fn tell(pieces: Receiver<Answers>) -> Result<()> {
-    for answers in pieces {
-        let mut answers: Vec<_> = answers.into_iter().collect();
-        answers.sort_by_key(|(place, _)| *place);
-        let answers: Result<Vec<_>> = answers.into_iter().map(|(_, answer)| answer).collect();
-        let mut to = std::io::stdout().lock();
-        let code = match answers {
-            Ok(answers) => {
-                for answer in answers {
-                    writeln!(to, "@sobras print {answer}")?;
-                }
-                0
-            }
-            Err(error) => {
-                eprintln!("{error}");
-                1
-            }
-        };
-        writeln!(to, "@sobras {code}")?;
-        to.flush()?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 struct Server {
@@ -236,8 +192,8 @@ impl Server {
 
     /// Answers a question. One that the server refuses has an error for an answer,
     /// because it would be refused everywhere.
-    fn ask(&self, line: &str, tokens: u32) -> Result<Value> {
-        let (code, body) = self.post("POST", "/v1/chat/completions", &request(line, tokens))?;
+    fn ask(&self, request: &str) -> Result<Value> {
+        let (code, body) = self.post("POST", "/v1/chat/completions", request)?;
         if code >= 500 {
             return Err(format!("the llama.cpp server failed: {body}").into());
         }

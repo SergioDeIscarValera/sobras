@@ -1,6 +1,6 @@
 //! The machine that works: it asks for pieces, runs them and sends what they made.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Seek, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -20,10 +20,10 @@ use crate::line::{Line, Pool, accepted, ask, surprise};
 use crate::need::{Gauge, Memory, Need, Spent, spare};
 use crate::pair::{self, Pair, Then};
 use crate::process::{self, Group};
-use crate::programs::{BLENDER, SOBRAS, VERSION};
+use crate::programs::{Programs, SOBRAS, VERSION};
 use crate::protocol::{Machine, Outcome, PORT, Piece, PieceId, Printed, Reply, Request};
 use crate::share::{self, LARGE, Share};
-use crate::store::{Blob, Named, Store, blob_of, inside, walk};
+use crate::store::{Blob, Named, Store, blob_of, inside, matches, walk};
 use crate::swarm::Neighbour;
 use crate::warm::Warm;
 
@@ -72,7 +72,7 @@ pub struct Agent {
     store: Store,
     work: PathBuf,
     machine: Machine,
-    blenders: BTreeMap<String, PathBuf>,
+    programs: Programs,
     limits: Limits,
     /// What it has in hand, with the command once it runs.
     held: Mutex<HashMap<PieceId, Hold>>,
@@ -222,8 +222,9 @@ impl Agent {
         threads: usize,
         limits: Limits,
         room: u64,
-        blenders: BTreeMap<String, PathBuf>,
+        mut programs: Programs,
     ) -> Result<Arc<Self>> {
+        programs.insert(SOBRAS.into(), [(VERSION.into(), std::env::current_exe()?)].into());
         let alone = File::create(home.join("agent.lock"))?;
         alone.try_lock().map_err(|_| "Sobras is already working on this machine")?;
         let work = home.join("work");
@@ -251,14 +252,14 @@ impl Agent {
                 os: std::env::consts::OS.into(),
                 threads,
                 run,
-                programs: BTreeMap::from([
-                    (BLENDER.into(), blenders.keys().cloned().collect()),
-                    (SOBRAS.into(), BTreeSet::from([VERSION.into()])),
-                ]),
+                programs: programs
+                    .iter()
+                    .map(|(name, versions)| (name.clone(), versions.keys().cloned().collect()))
+                    .collect(),
                 port,
                 memory: total - spare(total).min(total),
             },
-            blenders,
+            programs,
             limits,
             held: Mutex::default(),
             turns: AtomicU64::new(0),
@@ -641,8 +642,10 @@ impl Agent {
                 let start = Instant::now();
                 let [output, errors] = files.map(Stdio::from);
                 let pipes = [Stdio::null(), output, errors];
-                let running = process::start(&self.command(piece)?, &folder, piece.threads, pipes)
-                    .map_err(|error| format!("cannot run {}: {error}", piece.command[0]))?;
+                let command = self.command(piece)?;
+                let running =
+                    process::start(&command, &folder, &piece.env, piece.threads, pipes)
+                        .map_err(|error| format!("cannot run {}: {error}", piece.command[0]))?;
                 self.grip(turn, Some(running.group()));
                 self.begin(turn, 0.0, false);
                 let ((code, mut spent), seconds) = (running.wait()?, start.elapsed().as_secs_f64());
@@ -663,7 +666,8 @@ impl Agent {
         }
         let given: HashSet<&str> = inputs.iter().map(|input| input.name.as_str()).collect();
         let mut made = walk(&folder)?;
-        made.retain(|(name, _)| !given.contains(name.as_str()));
+        let skip = |name: &str| piece.skip.iter().any(|pattern| matches(pattern, name));
+        made.retain(|(name, _)| !given.contains(name.as_str()) && !skip(name));
         let mut long = false;
         for path in &printed {
             long |= fs::metadata(path)?.len() > SHORT;
@@ -725,8 +729,8 @@ impl Agent {
                 let place = scratch.0.join("piece");
                 fs::create_dir_all(&place)?;
                 self.furnish(turn, piece, &place)?;
-                let warm =
-                    Warm::start(piece.id.job, self.command(piece)?, place, piece.threads, scratch);
+                let (job, command, env) = (piece.id.job, self.command(piece)?, piece.env.clone());
+                let warm = Warm::start(job, command, place, env, piece.threads, scratch);
                 (warm.map_err(|error| format!("cannot run {}: {error}", piece.command[0]))?, true)
             }
         };
@@ -796,13 +800,8 @@ impl Agent {
     fn command(&self, piece: &Piece) -> Result<Vec<String>> {
         let mut command = piece.command.clone();
         if let (Some(program), Some(first)) = (&piece.program, command.first_mut()) {
-            let own = std::env::current_exe().ok().filter(|_| program.version == VERSION);
-            let path = match program.name.as_str() {
-                BLENDER => self.blenders.get(&program.version),
-                SOBRAS => own.as_ref(),
-                _ => None,
-            };
-            let path = path.and_then(|path| path.to_str());
+            let versions = self.programs.get(&program.name);
+            let path = versions.and_then(|versions| versions.get(&program.version)?.to_str());
             *first = path.ok_or("it is not the version that was asked for")?.into();
         }
         Ok(command)

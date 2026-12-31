@@ -494,3 +494,34 @@ fn says_which_piece_failed_and_why() {
     let output = pool.owner(&["run", "--", "no-such-program"]);
     assert!(text(&output.stderr).contains("cannot run no-such-program"));
 }
+
+/// As several trainings do: each machine has its own Python, each run its options, and
+/// only the small files are worth the road.
+#[test]
+fn each_machine_uses_its_own_program_with_the_options_of_each_run() {
+    let mut pool = Pool::with(&["a"]);
+    let shell = if cfg!(windows) { std::env::var("ComSpec").unwrap() } else { "/bin/sh".into() };
+    pool.kill("a");
+    pool.join("a", &["--program", &format!("tool={shell}")]);
+    pool.wait_for(1, ", tool: idle");
+    let here = pool.folder.join("here");
+    fs::write(here.join("runs"), "one 0.1\ntwo \"0.2 0.3\"\n").unwrap();
+    let (script, start) = if cfg!(windows) {
+        let text = "@echo %RATE% %1 %~2\r\n@echo x>%1.txt\r\n@echo x>%1.big\r\n";
+        (("run.bat", text), &["/C", "run.bat"][..])
+    } else {
+        (("run.sh", "echo $RATE $1 $2; echo x > $1.txt; echo x > $1.big"), &["run.sh"][..])
+    };
+    fs::write(here.join(script.0), script.1).unwrap();
+    let run = ["run", "--each", "@runs", "--input", script.0, "--to", "out", "--skip", "*.big"];
+    let more = ["--env", "RATE=a=b", "--program", "tool", "--"];
+    let output = pool.owner(&[&run[..], &more, start, &["{words}"]].concat());
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), "a=b one 0.1\na=b two 0.2 0.3\n");
+    let made = fs::read_dir(here.join("out")).unwrap();
+    let mut made: Vec<_> = made.map(|file| file.unwrap().file_name()).collect();
+    made.sort();
+    assert_eq!(made, ["one.txt", "two.txt"]);
+    let output = pool.owner(&["run", "--program", "other", "--", "x"]);
+    assert!(text(&output.stderr).contains("it has no other"), "{}", text(&output.stderr));
+}

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::check::{Answer, agreed, judge, may};
 use crate::id::{Hash, Key};
+use crate::items::{WORDS, words};
 use crate::need::Need;
 use crate::protocol::{Finished, Job, Machine, Outcome, Piece, PieceId, Printed, Program};
 use crate::span::{Slicer, Span};
@@ -157,7 +158,12 @@ impl Work {
         let command = self.job.command.iter();
         let Some(span) = self.spans.get(index) else {
             let item = self.job.items.get(index);
-            return (command.map(|word| word.replace("{}", item)).collect(), item.into());
+            // Whoever sent it checked that they can be cut.
+            let fill = |word: &String| match word.as_str() {
+                WORDS => words(item).unwrap_or_default(),
+                _ => vec![word.replace("{}", item)],
+            };
+            return (command.flat_map(fill).collect(), item.into());
         };
         let (from, to) = (span.from.to_string(), (span.to - 1).to_string());
         let fill = |word: &String| word.replace("{from}", &from).replace("{to}", &to);
@@ -621,6 +627,8 @@ impl Board {
                 threads,
                 measured: work.job.measured && !work.needs.contains_key(&key),
                 memory: work.memory,
+                env: work.job.env.clone(),
+                skip: work.job.skip.clone(),
             };
             let seat = self.seats.get_mut(&key)?;
             seat.holding.insert(id, Held { order: seat.given, threads });
@@ -942,6 +950,8 @@ mod tests {
             pairs: false,
             retries: 1,
             check: 0.0,
+            env: Vec::new(),
+            skip: Vec::new(),
         }
     }
 

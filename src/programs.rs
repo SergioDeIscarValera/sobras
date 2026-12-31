@@ -4,10 +4,31 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::Result;
+
 pub const BLENDER: &str = "blender";
 /// This same program, which does the pieces of a kernel. All have to agree on how.
 pub const SOBRAS: &str = "sobras";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The programs of a machine by name, and where it has each version. One that
+/// whoever uses the machine gave a name to has no version.
+pub type Programs = BTreeMap<String, BTreeMap<String, PathBuf>>;
+
+/// Reads `name=/where/it/is`. It has to be there, or each piece would find out.
+pub fn named(text: &str) -> Result<(String, PathBuf)> {
+    let (name, path) = text.split_once('=').ok_or("it goes as name=/path/to/program")?;
+    if name.is_empty() || [BLENDER, SOBRAS].contains(&name) {
+        return Err(format!("a program cannot be called \"{name}\"").into());
+    }
+    // Without following links: a Python in an environment is one, and knows by its
+    // own name which packages are its.
+    let path = std::path::absolute(path)?;
+    if !path.is_file() {
+        return Err(format!("{} is not a file", path.display()).into());
+    }
+    Ok((name.into(), path))
+}
 
 /// Every version of Blender here, with where it is: those it is told about,
 /// the one in PATH and, on Windows, those that its installer left.
@@ -49,6 +70,8 @@ fn read_version(text: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use crate::identity::tests::Folder;
 
@@ -58,6 +81,19 @@ mod tests {
         assert_eq!(read_version(text).as_deref(), Some("5.2.1"));
         assert_eq!(read_version("Blender quit\n"), None);
         assert_eq!(read_version(""), None);
+    }
+
+    #[test]
+    fn a_program_has_a_name_and_is_there() {
+        let folder = Folder::new();
+        let path = folder.0.join("python=3");
+        fs::write(&path, "").unwrap();
+        let read = named(&format!("torch={}", path.display())).unwrap();
+        assert_eq!(read, ("torch".into(), path.clone()));
+        for wrong in ["torch", "=here", "torch=nowhere"] {
+            assert!(named(wrong).is_err(), "{wrong}");
+        }
+        assert!(named(&format!("blender={}", path.display())).is_err());
     }
 
     #[test]

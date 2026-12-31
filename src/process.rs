@@ -16,6 +16,7 @@ pub struct Running {
 pub fn start(
     command: &[String],
     folder: &Path,
+    env: &[(String, String)],
     threads: usize,
     pipes: [Stdio; 3],
 ) -> io::Result<Running> {
@@ -25,6 +26,7 @@ pub fn start(
     let mut command =
         if program.contains(['/', '\\']) { Command::new(path) } else { Command::new(program) };
     let [input, output, errors] = pipes;
+    command.envs(env.iter().map(|(name, value)| (name, value)));
     command.env("SOBRAS_THREADS", threads.to_string());
     // Some programs ask this variable where they are, and it would say where we are.
     #[cfg(unix)]
@@ -344,7 +346,7 @@ mod tests {
 
     fn run(folder: &Folder, command: &[String]) -> io::Result<Running> {
         let file = |name| std::fs::File::create(folder.0.join(name)).unwrap().into();
-        start(command, &folder.0, 1, [Stdio::null(), file("out"), file("err")])
+        start(command, &folder.0, &[], 1, [Stdio::null(), file("out"), file("err")])
     }
 
     #[test]

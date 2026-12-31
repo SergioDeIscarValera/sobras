@@ -76,6 +76,8 @@ pub fn run(line: Arc<Line>, search: Search) -> Result<bool> {
         pairs: false,
         retries: search.retries,
         check: search.check,
+        env: Vec::new(),
+        skip: Vec::new(),
     };
     submit::run(line, order)
 }

@@ -33,6 +33,31 @@ impl Items {
     }
 }
 
+/// What stands in a command for the arguments that are in the item.
+pub const WORDS: &str = "{words}";
+
+/// The arguments in a text, cut where there are spaces. Quotes, of either kind, keep
+/// what is inside in one.
+pub fn words(text: &str) -> Result<Vec<String>, String> {
+    let (mut words, mut word, mut open) = (Vec::new(), None::<String>, None);
+    for letter in text.chars() {
+        match (open, letter) {
+            (Some(quote), _) if letter == quote => open = None,
+            (None, '"' | '\'') => {
+                open = Some(letter);
+                word.get_or_insert_default();
+            }
+            (None, _) if letter.is_whitespace() => words.extend(word.take()),
+            _ => word.get_or_insert_default().push(letter),
+        }
+    }
+    if open.is_some() {
+        return Err(format!("a quote is never closed: {text}"));
+    }
+    words.extend(word);
+    Ok(words)
+}
+
 impl<T: AsRef<str>> FromIterator<T> for Items {
     fn from_iter<I: IntoIterator<Item = T>>(items: I) -> Self {
         let mut all = Self::default();
@@ -80,5 +105,15 @@ mod tests {
         assert_eq!(text, serde_json::to_string(&list).unwrap());
         assert_eq!(serde_json::from_str::<Items>(&text).unwrap(), items);
         assert!(serde_json::from_str::<Items>("[1]").is_err());
+    }
+
+    #[test]
+    fn cuts_a_text_into_arguments() {
+        let cut = words(r#"--rate 2e-4  --name "two words" --note='say "hi"' '' C:\new"#).unwrap();
+        let expected =
+            ["--rate", "2e-4", "--name", "two words", "--note=say \"hi\"", "", "C:\\new"];
+        assert_eq!(cut, expected);
+        assert!(words(" ").unwrap().is_empty());
+        assert!(words("--name 'two").is_err());
     }
 }

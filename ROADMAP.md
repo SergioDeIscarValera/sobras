@@ -139,7 +139,24 @@ Other programs share out a range too. Lean proved that every number up to 400000
 reaches 1 by the rule of Collatz, in 290 theorems made on the three machines and
 joined in one: 36 minutes of processor in 1 minute and 56 seconds.
 
-### 4. AI, many requests
+### 4. AI, training
+
+Several trainings at once, a whole one on each machine: the variants of a model, or the
+same one with several seeds. Their weights never cross the network while they learn.
+
+- [x] Each machine says where its own Python is, and jobs ask for it by name
+- [x] Each run with its own options, and only the files that are wanted come back
+- [ ] See how a long run goes before it ends
+- [ ] A run that is cut goes on from its last checkpoint, on any machine
+- [ ] Warn when runs to be compared go to cards that calculate in a different precision
+- [ ] The rows of a dataset labelled by a large model on every machine
+- [ ] One training on several machines, that agree only now and then. To be measured
+      before it is promised: the network carries in seconds what a card does in one
+
+**Closes when** the trainings of a real project, shared out, give the same quality as on
+the machine that did them alone, at 85 % efficiency.
+
+### 5. AI, many requests
 
 One address, compatible with the OpenAI API, in front of every machine.
 
@@ -149,7 +166,7 @@ One address, compatible with the OpenAI API, in front of every machine.
 
 **Closes at** 80 % efficiency on a batch job.
 
-### 5. AI, models too large for one machine
+### 6. AI, models too large for one machine
 
 Layers of one model spread over several machines.
 
@@ -161,7 +178,7 @@ Layers of one model spread over several machines.
 **Closes when** a model that fits on no single machine answers, with its
 tokens per second published. The gain is size, not speed. Wired machines only.
 
-### 6. Anything
+### 7. Anything
 
 - [ ] Rust and Python libraries: `pool.map(function, data)`
 - [ ] Jobs made of steps that depend on each other
@@ -169,7 +186,7 @@ tokens per second published. The gain is size, not speed. Wired machines only.
 
 **Closes when** a job nobody planned for runs without changing Sobras.
 
-### 7. For other people
+### 8. For other people
 
 - [ ] Web panel with machines, jobs and live efficiency
 - [ ] Installers, signed updates and macOS

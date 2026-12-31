@@ -472,6 +472,7 @@ fn answers_as_the_openai_api_at_one_address() {
         let mut answer = String::new();
         socket.read_to_string(&mut answer).unwrap();
         let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+        assert!(head.contains("X-Sobras-Machine: ") || !body.contains("choices"), "{head}");
         (head.split(' ').nth(1).unwrap().parse::<u32>().unwrap(), body.to_owned())
     };
     let heads = "Authorization: Bearer secret\r\nContent-Type: application/json\r\n";

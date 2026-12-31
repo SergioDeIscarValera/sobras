@@ -79,11 +79,11 @@ pub fn serve(line: Arc<Line>, address: Address) -> Result<()> {
         let mut last = String::new();
         for answer in opened {
             match answer {
-                (200, _) => {
+                Reached { code: 200, .. } => {
                     println!("answering at http://{listen}/v1");
                     return;
                 }
-                (_, body) => last = body.to_string(),
+                Reached { body, .. } => last = body.to_string(),
             }
         }
         eprintln!("no machine could open the model: {last}");
@@ -108,8 +108,23 @@ pub fn serve(line: Arc<Line>, address: Address) -> Result<()> {
 
 /// Those that wait for the answer to a piece, in the order of the pieces.
 type Waiting = Mutex<HashMap<usize, Sender<Reached>>>;
-/// The code and the body of an answer.
-type Reached = (u32, Value);
+
+/// An answer, and the machine that gave it.
+struct Reached {
+    code: u32,
+    body: Value,
+    host: Option<String>,
+}
+
+impl Reached {
+    fn here(code: u32, body: Value) -> Self {
+        Self { code, body, host: None }
+    }
+
+    fn failed(code: u32, why: &str) -> Self {
+        Self::here(code, json!({ "error": { "message": why, "type": "sobras" } }))
+    }
+}
 
 struct Ask {
     item: String,
@@ -154,7 +169,9 @@ fn give(line: &Line, job: u64, waiting: &Waiting) -> Result<()> {
                     Err(reason) => Err(reason.into()),
                 };
                 // Whoever asked may have left.
-                let reached = reached.unwrap_or_else(|why| (503, failure(&why.to_string())));
+                let mut reached =
+                    reached.unwrap_or_else(|why| Reached::failed(503, &why.to_string()));
+                reached.host = finished.host;
                 to.map(|to| to.send(reached));
             }
         }
@@ -165,7 +182,7 @@ fn give(line: &Line, job: u64, waiting: &Waiting) -> Result<()> {
 fn read(line: &Line, output: Printed) -> Result<Reached> {
     let mut whole: Value = serde_json::from_str(&text(line, output)?)?;
     let code = whole["code"].as_u64().ok_or_else(surprise)?;
-    Ok((code as u32, whole["body"].take()))
+    Ok(Reached::here(code as u32, whole["body"].take()))
 }
 
 fn text(line: &Line, printed: Printed) -> Result<String> {
@@ -177,10 +194,6 @@ fn text(line: &Line, printed: Printed) -> Result<String> {
             Ok(String::from_utf8(bytes)?)
         }
     }
-}
-
-fn failure(why: &str) -> Value {
-    json!({ "error": { "message": why, "type": "sobras" } })
 }
 
 struct Desk {
@@ -206,16 +219,17 @@ impl Desk {
         let (mut from, mut to) = (BufReader::new(socket.try_clone()?), socket);
         while let Some(call) = hear(&mut from, &mut to)? {
             let stays = call.heads.get("connection").is_none_or(|how| *how != "close");
-            let (code, body, stream) = self.reply(&call);
+            let (Reached { code, body, host }, stream) = self.reply(&call);
             let (kind, body) = match stream {
                 true => ("text/event-stream", pour(&body)),
                 false => ("application/json", body.to_string()),
             };
             let after = if stays { "keep-alive" } else { "close" };
+            let host = host.map_or(String::new(), |host| format!("X-Sobras-Machine: {host}\r\n"));
             write!(
                 to,
                 "HTTP/1.1 {code} {}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
-                 Connection: {after}\r\n\r\n{body}",
+                 Connection: {after}\r\n{host}\r\n{body}",
                 if code == 200 { "OK" } else { "Error" },
                 body.len()
             )?;
@@ -226,19 +240,20 @@ impl Desk {
         Ok(())
     }
 
-    /// The code and the body of an answer, and whether it goes as a stream.
-    fn reply(&self, call: &Call) -> (u32, Value, bool) {
-        let refuse = |code, why| (code, failure(why), false);
+    /// An answer, and whether it goes as a stream.
+    fn reply(&self, call: &Call) -> (Reached, bool) {
+        let refuse = |code, why| (Reached::failed(code, why), false);
+        let tell = |body| (Reached::here(200, body), false);
         let given = call.heads.get("authorization").and_then(|text| text.strip_prefix("Bearer "));
         if self.key.as_ref().is_some_and(|key| !given.is_some_and(|given| is_same(key, given))) {
             return refuse(401, "the key is not the one of this address");
         }
         let path = call.path.split('?').next().unwrap_or_default();
         match (call.how.as_str(), path) {
-            ("GET", "/health") => (200, json!({ "status": "ok" }), false),
+            ("GET", "/health") => tell(json!({ "status": "ok" })),
             ("GET", "/v1/models") => {
                 let model = json!({ "id": self.name, "object": "model", "owned_by": "sobras" });
-                (200, json!({ "object": "list", "data": [model] }), false)
+                tell(json!({ "object": "list", "data": [model] }))
             }
             ("POST", "/v1/chat/completions" | "/v1/completions") => {
                 // A web page that somebody visits cannot say this without permission.
@@ -251,11 +266,12 @@ impl Desk {
                 };
                 let stream = body.remove("stream") == Some(true.into());
                 let options = body.remove("stream_options");
-                let (code, mut answer) = self.ask(path, &body.into());
+                let mut reached = self.ask(path, &body.into());
                 if stream && options.is_none_or(|options| options["include_usage"] != true) {
-                    answer.as_object_mut().map(|answer| answer.remove("usage"));
+                    reached.body.as_object_mut().map(|body| body.remove("usage"));
                 }
-                (code, answer, stream && code == 200)
+                let stream = stream && reached.code == 200;
+                (reached, stream)
             }
             (_, "/health" | "/v1/models" | "/v1/chat/completions" | "/v1/completions") => {
                 refuse(405, "that is asked in another way")
@@ -268,7 +284,7 @@ impl Desk {
     fn ask(&self, path: &str, body: &Value) -> Reached {
         let item = json!({ "path": path, "body": body }).to_string();
         let (to, reached) = channel();
-        let gone = |_| (503, failure("the pool is gone"));
+        let gone = |_| Reached::failed(503, "the pool is gone");
         if self.asks.send(Ask { item, to }).is_err() {
             return gone(());
         }

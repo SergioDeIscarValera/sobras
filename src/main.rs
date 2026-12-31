@@ -217,7 +217,17 @@ fn run(cli: Cli) -> Result<bool> {
     Ok(true)
 }
 
+/// Large blocks go back to the system when they are freed. By default glibc
+/// keeps them once it has seen one, and a program that waits would keep them for ever.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn give_memory_back() {
+    // SAFETY: it is the first thing that runs, with no other thread, and only sets a number.
+    unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 1 << 20) };
+}
+
 fn main() -> ExitCode {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    give_memory_back();
     match run(Cli::parse()) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,

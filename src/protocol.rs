@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::id::{Hash, Key};
 use crate::items::Items;
+use crate::need::Need;
 use crate::store::{Blob, Named};
 use crate::swarm::Neighbour;
 
@@ -25,6 +26,9 @@ pub struct Machine {
     /// Where it answers other machines that want parts of a file.
     #[serde(default)]
     pub port: u16,
+    /// The most that it may lend.
+    #[serde(default)]
+    pub memory: u64,
 }
 
 /// A program that has to be the same in every machine, or the parts of a
@@ -43,6 +47,8 @@ pub struct Job {
     pub inputs: Vec<Named>,
     /// Threads of a machine that each piece takes, or all of them.
     pub threads: Option<usize>,
+    /// Whether to give each piece only what the first ones were seen to use.
+    pub measured: bool,
     pub os: Option<String>,
     /// What the first word of the command stands for, if not for itself.
     pub program: Option<Program>,
@@ -71,6 +77,10 @@ pub struct Piece {
     pub inputs: bool,
     pub pairs: bool,
     pub threads: usize,
+    /// Whether its threads are a guess, to change once it is seen what it uses.
+    pub measured: bool,
+    /// The most that others of its job were seen to use.
+    pub memory: u64,
 }
 
 /// What a command printed. Short text travels inside the message.
@@ -88,7 +98,11 @@ pub enum Outcome {
         errors: Printed,
         files: Vec<Named>,
         seconds: f64,
+        need: Option<Need>,
     },
+    /// The machine ran out of memory and stopped it. It, or another at its side,
+    /// was using this much.
+    Squeezed { memory: u64, alone: bool },
     /// This machine cannot do it, and another one may.
     Unable(String),
 }
@@ -131,12 +145,16 @@ pub enum Request {
         paused: bool,
         /// The job of which it does two pieces at once.
         paired: Option<u64>,
+        /// Memory for pieces, with what they use now.
+        room: u64,
         /// Seconds that a question and its answer take to travel.
         trip: f64,
     },
     Report {
         /// The command ended and its threads are free, but its files are still on the way.
         exited: Vec<PieceId>,
+        /// What pieces that go on were seen to use.
+        needs: Vec<(PieceId, Need)>,
         done: Vec<(PieceId, Outcome)>,
     },
     Leave,

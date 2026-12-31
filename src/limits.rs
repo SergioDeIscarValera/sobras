@@ -37,7 +37,7 @@ fn is_on_battery_in(folder: &std::path::Path) -> bool {
 
 /// The session manager knows when the last key was pressed.
 #[cfg(target_os = "linux")]
-fn is_used() -> bool {
+pub fn is_used() -> bool {
     let manager = ["org.freedesktop.login1", "/org/freedesktop/login1"];
     std::process::Command::new("busctl")
         .args([
@@ -61,7 +61,7 @@ fn is_on_battery() -> bool {
 }
 
 #[cfg(windows)]
-fn is_used() -> bool {
+pub fn is_used() -> bool {
     use windows_sys::Win32::System::SystemInformation::GetTickCount;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     const QUIET_MS: u32 = 5 * 60 * 1000;
@@ -77,7 +77,7 @@ fn is_on_battery() -> bool {
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-fn is_used() -> bool {
+pub fn is_used() -> bool {
     false
 }
 

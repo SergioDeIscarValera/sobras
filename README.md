@@ -38,7 +38,7 @@ Back on the first one:
 ```bash
 sobras machines                        # who is here, and who asks to come in
 sobras approve cc500d39
-sobras run --each 1..300 --threads 1 --input primes.py -- python3 primes.py {}
+sobras run --each 1..300 --input primes.py -- python3 primes.py {}
 ```
 
 The command runs once for each item, in an empty folder with its inputs. What it
@@ -46,6 +46,15 @@ prints comes out in the order of the items, and the files it makes land where yo
 are, or in `--to`. The programs it needs have to be on the machines: one that
 lacks them says so, and the others do its part.
 
+Nobody has to say how much a piece takes. In each machine the first one runs alone,
+and Sobras sees what threads and memory it uses, and whether it uses the graphics card.
+Then it does as many at once as fit there. `--threads 4` says it by hand, and `--alone`
+asks for one at a time.
+
+- A piece does not go to a machine without memory for it. If the memory runs out all
+  the same, some pieces are stopped before the system has to choose what to end, and
+  done later or somewhere else.
+- One that uses the graphics card runs alone: the memory of the card is not watched.
 - A machine that dies or loses the network has its pieces done by another.
 - A piece that fails is tried twice more, on another machine if there is one.
 - A file travels once to each machine, however many pieces need it. One of 8 MB or

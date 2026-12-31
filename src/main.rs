@@ -119,9 +119,12 @@ struct Run {
     /// Where to leave the files the command makes
     #[arg(long, default_value = ".", value_name = "FOLDER")]
     to: PathBuf,
-    /// Threads each piece uses [default: a whole machine]
+    /// Threads each piece uses [default: what the first ones are seen to use]
     #[arg(long)]
     threads: Option<usize>,
+    /// Only one piece at a time in each machine
+    #[arg(long, conflicts_with = "threads")]
+    alone: bool,
     /// Only on machines with this system: linux, windows or macos
     #[arg(long)]
     os: Option<String>,
@@ -246,6 +249,7 @@ fn run(cli: Cli) -> Result<bool> {
                 script: None,
                 to: run.to,
                 threads: run.threads,
+                measured: run.threads.is_none() && !run.alone,
                 os: run.os,
                 program: None,
                 warm: run.warm,

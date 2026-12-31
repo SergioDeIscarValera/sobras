@@ -146,7 +146,7 @@ impl Work {
         if let Some(threads) = self.job.threads {
             return threads.clamp(1, all);
         }
-        if seat.paired == Some(number) {
+        if seat.paired == Some(number) || self.job.overlap > 0 {
             return (all / 2).max(1);
         }
         let need = self.needs.get(key).filter(|_| self.job.measured);
@@ -156,7 +156,9 @@ impl Work {
     /// The pieces that a machine can do at once.
     fn at_once(&self, number: u64, key: &Key, seat: &Seat) -> usize {
         let threads = seat.machine.threads / self.threads_in(number, key, seat);
-        let memory = seat.room.checked_div(self.memory).unwrap_or(u64::MAX) as usize;
+        // Pieces that overlap are in one command, with its memory.
+        let memory = if self.job.overlap > 0 { 0 } else { self.memory };
+        let memory = seat.room.checked_div(memory).unwrap_or(u64::MAX) as usize;
         let most = self.most.get(key).map_or(usize::MAX, |(most, _)| *most);
         threads.min(memory).min(most).max(1)
     }
@@ -432,7 +434,7 @@ impl Board {
             pieces: vec![Progress { queued: true, ..Default::default() }; count],
             spans: Vec::new(),
             void: 0,
-            slicer: job.split.map(Slicer::new),
+            slicer: job.split.map(|split| Slicer::new(split, job.overlap.max(1))),
             finished: VecDeque::new(),
             seen: 0,
             made: Vec::new(),
@@ -707,6 +709,7 @@ impl Board {
                 env: work.job.env.clone(),
                 skip: work.job.skip.clone(),
                 follow: work.job.follow,
+                overlap: work.job.overlap > 0,
             };
             let seat = self.seats.get_mut(&key)?;
             seat.holding.insert(id, Held { order: seat.given, threads });
@@ -1046,6 +1049,7 @@ mod tests {
             env: Vec::new(),
             skip: Vec::new(),
             follow: false,
+            overlap: 0,
         }
     }
 

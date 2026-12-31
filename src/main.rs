@@ -215,7 +215,7 @@ struct Ask {
     #[arg(long, default_value_t = 1024)]
     tokens: u32,
     /// Questions that each machine answers at once
-    #[arg(long, default_value_t = 16)]
+    #[arg(long, default_value_t = 64)]
     at_once: usize,
     /// Only on these machines, by the names that `sobras machines` gives: one,other
     #[arg(long, value_delimiter = ',', value_name = "MACHINE")]
@@ -387,6 +387,7 @@ fn run(cli: Cli) -> Result<bool> {
                 env: run.env,
                 skip: run.skip,
                 follow: run.follow,
+                overlap: 0,
             };
             return submit::run(Arc::new(line()?), order);
         }

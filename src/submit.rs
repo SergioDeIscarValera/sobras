@@ -48,6 +48,9 @@ pub struct Order {
     pub skip: Vec<String>,
     /// Whether to show what the pieces print before they end.
     pub follow: bool,
+    /// The numbers that the command has in hand at once, if it is to be told a piece
+    /// before it ends the last one.
+    pub overlap: u64,
 }
 
 /// Reads a list of items: `1..100`, `01..100`, `a,b,c` or `@file`, one a line.
@@ -314,6 +317,7 @@ fn send(line: &Line, order: Order) -> Result<(u64, Items)> {
         env: order.env,
         skip: order.skip,
         follow: order.follow,
+        overlap: order.overlap,
     };
     let request = Request::Submit(job);
     let Reply::Job(number) = line.ask(&request)? else { return Err(surprise()) };

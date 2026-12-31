@@ -112,12 +112,14 @@ struct Pace {
 /// The part of the range that nobody has yet, and how fast each machine goes.
 pub struct Slicer {
     pub rest: Span,
+    /// The numbers to give to a machine of which nothing is known.
+    first: u64,
     paces: HashMap<Key, Pace>,
 }
 
 impl Slicer {
-    pub fn new(rest: Span) -> Self {
-        Self { rest, paces: HashMap::new() }
+    pub fn new(rest: Span, first: u64) -> Self {
+        Self { rest, first, paces: HashMap::new() }
     }
 
     /// Notes what a machine took to do a piece.
@@ -160,7 +162,9 @@ impl Slicer {
         left: u64,
         all: impl Iterator<Item = (Key, usize, bool)>,
     ) -> Option<u64> {
-        let Some(pace) = self.paces.get(key) else { return Some(1) };
+        let Some(pace) = self.paces.get(key) else {
+            return Some(self.first.min(left.max(1)));
+        };
         let (mut total, mut others, mut unknown) = (0.0, 0.0, false);
         for (other, pieces, busy) in all {
             let speed = self.paces.get(&other).map_or(0.0, |pace| pace.speed) * pieces as f64;
@@ -219,7 +223,7 @@ mod tests {
 
     #[test]
     fn nobody_takes_much_until_the_others_are_known() {
-        let mut slicer = Slicer::new(Span { from: 0, to: 1 << 30 });
+        let mut slicer = Slicer::new(Span { from: 0, to: 1 << 30 }, 1);
         for count in [1, 64, 4096, 1 << 18] {
             slicer.note(SLOW, count, count as f64 / 1e8);
         }
@@ -248,7 +252,7 @@ mod tests {
     /// Two machines do a range, each with its speed and what it takes to start.
     /// Returns the seconds, those that each one worked, and the pieces.
     fn race(count: u64, machines: [(Key, f64, f64); 2]) -> (f64, [f64; 2], usize) {
-        let mut slicer = Slicer::new(Span { from: 0, to: count });
+        let mut slicer = Slicer::new(Span { from: 0, to: count }, 1);
         let (mut clock, mut worked, mut pieces) = ([0.0f64; 2], [0.0f64; 2], 0);
         let mut hand: [Option<(u64, f64)>; 2] = [None; 2];
         let mut done = 0;
@@ -302,7 +306,7 @@ mod tests {
 
     #[test]
     fn two_that_are_slow_to_start_do_not_wait_for_each_other() {
-        let mut slicer = Slicer::new(Span { from: 0, to: 1000 });
+        let mut slicer = Slicer::new(Span { from: 0, to: 1000 }, 1);
         for key in [FAST, SLOW] {
             slicer.note(key, 1, 0.5);
             slicer.note(key, 100_000, 1.5);

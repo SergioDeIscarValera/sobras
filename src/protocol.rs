@@ -74,6 +74,9 @@ pub struct Job {
     pub skip: Vec<String>,
     /// Whether to tell what the pieces print before they end.
     pub follow: bool,
+    /// The numbers that a command that stays open has in hand at once. If there are
+    /// any, it is told a piece before it ends the last one.
+    pub overlap: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -100,6 +103,7 @@ pub struct Piece {
     pub env: Vec<(String, String)>,
     pub skip: Vec<String>,
     pub follow: bool,
+    pub overlap: bool,
 }
 
 /// What a command printed. Short text travels inside the message.

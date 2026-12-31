@@ -1,12 +1,12 @@
 //! Many questions for a language model. Each machine opens the model with the
 //! llama.cpp server that it has, and answers as many at once as it was told.
 
-use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufRead, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -69,6 +69,7 @@ pub fn run(line: Arc<Line>, questions: Questions) -> Result<bool> {
         env: Vec::new(),
         skip: Vec::new(),
         follow: false,
+        overlap: questions.at_once as u64,
     };
     submit::run(line, order)
 }
@@ -117,24 +118,68 @@ struct Task {
     item: String,
 }
 
-/// Answers the questions that it is told, as `warm` says.
+/// A question, its place in its piece, and where its answer goes.
+type Asked<'a> = (usize, &'a str, Sender<(usize, Result<Value>)>);
+/// Those of a piece, as they come.
+type Answers = Receiver<(usize, Result<Value>)>;
+
+/// Answers the questions that it is told, as `warm` says. Those of the next piece
+/// start as soon as there is room for them, before the last one ends.
 pub fn work(model: &Path, file: &Path, tokens: u32, at_once: usize) -> Result<()> {
     let questions = read(file)?;
-    let mut server = match Server::open(model, at_once) {
+    let server = match Server::open(model, at_once) {
         Ok(server) => server,
         Err(reason) => {
             println!("@sobras unable {reason}");
             return Ok(());
         }
     };
-    let mut to = std::io::stdout().lock();
-    writeln!(to, "@sobras ready")?;
-    to.flush()?;
+    println!("@sobras ready");
+    let (asks, asked) = channel::<Asked>();
+    let (pieces, told) = channel();
+    let asked = Mutex::new(asked);
+    thread::scope(|scope| {
+        for _ in 0..at_once {
+            scope.spawn(|| {
+                let next = || asked.lock().expect("a list is never left broken").recv();
+                while let Ok((place, line, to)) = next() {
+                    let _ = to.send((place, server.ask(line, tokens)));
+                }
+            });
+        }
+        let teller = scope.spawn(|| tell(told));
+        let heard = hear(&questions, asks, pieces);
+        teller.join().expect("it does not panic").and(heard)
+    })
+}
+
+/// Hands out the questions of each piece that it is told, until there are no more.
+fn hear<'a>(
+    questions: &'a [String],
+    asks: Sender<Asked<'a>>,
+    pieces: Sender<Answers>,
+) -> Result<()> {
     for line in std::io::stdin().lock().lines() {
         let task: Task = serde_json::from_str(&line?)?;
         let span: Span = task.item.parse()?;
-        let some = questions.get(span.from as usize..span.to as usize).ok_or("no such question")?;
-        let code = match server.ask(some, tokens, at_once) {
+        let some = questions.get(span.from as usize..span.to as usize);
+        let (to, answers) = channel();
+        for (place, line) in some.ok_or("no such question")?.iter().enumerate() {
+            asks.send((place, line, to.clone())).map_err(|_| "nobody asks")?;
+        }
+        pieces.send(answers).map_err(|_| "nobody tells")?;
+    }
+    Ok(())
+}
+
+/// Tells the answers of each piece, in the order of the questions.
+fn tell(pieces: Receiver<Answers>) -> Result<()> {
+    for answers in pieces {
+        let mut answers: Vec<_> = answers.into_iter().collect();
+        answers.sort_by_key(|(place, _)| *place);
+        let answers: Result<Vec<_>> = answers.into_iter().map(|(_, answer)| answer).collect();
+        let mut to = std::io::stdout().lock();
+        let code = match answers {
             Ok(answers) => {
                 for answer in answers {
                     writeln!(to, "@sobras print {answer}")?;
@@ -189,41 +234,14 @@ impl Server {
         Ok(server)
     }
 
-    /// Answers some questions, in their order. A question that the server refuses has
-    /// an error in its place, because it would be refused everywhere.
-    fn ask(&mut self, some: &[String], tokens: u32, at_once: usize) -> Result<Vec<Value>> {
-        let pending: Mutex<VecDeque<_>> = Mutex::new(some.iter().enumerate().collect());
-        let next = || pending.lock().expect("a list is never left broken").pop_front();
-        let server = &*self;
-        let answered = thread::scope(|scope| {
-            let asks: Vec<_> = (0..at_once.min(some.len()))
-                .map(|_| {
-                    scope.spawn(|| {
-                        let mut answers = Vec::new();
-                        while let Some((index, line)) = next() {
-                            let (code, body) = server.post(
-                                "POST",
-                                "/v1/chat/completions",
-                                &request(line, tokens),
-                            )?;
-                            if code >= 500 {
-                                return Err(format!("the llama.cpp server failed: {body}").into());
-                            }
-                            answers.push((index, answer(code, &body)));
-                        }
-                        Ok(answers)
-                    })
-                })
-                .collect();
-            asks.into_iter().map(|ask| ask.join().expect("it does not panic")).collect()
-        });
-        let answered: Vec<Result<Vec<(usize, Value)>>> = answered;
-        let mut answers = Vec::new();
-        for some in answered {
-            answers.extend(some?);
+    /// Answers a question. One that the server refuses has an error for an answer,
+    /// because it would be refused everywhere.
+    fn ask(&self, line: &str, tokens: u32) -> Result<Value> {
+        let (code, body) = self.post("POST", "/v1/chat/completions", &request(line, tokens))?;
+        if code >= 500 {
+            return Err(format!("the llama.cpp server failed: {body}").into());
         }
-        answers.sort_by_key(|(index, _)| *index);
-        Ok(answers.into_iter().map(|(_, answer)| answer).collect())
+        Ok(answer(code, &body))
     }
 
     /// Asks the server something. It is in this machine, so a connection costs nothing.

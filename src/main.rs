@@ -26,19 +26,29 @@ enum Command {
         /// The folder whose disk is measured, with up to 1 GiB that is removed after
         #[arg(long, default_value = ".")]
         disk: PathBuf,
+        /// Measure the network too, to a machine that runs `sobras listen`
+        #[arg(long, value_name = "ADDRESS")]
+        peer: Option<String>,
+    },
+    /// Wait for other machines to measure the network to this one
+    Listen {
+        /// The address and port to listen on
+        #[arg(default_value_t = format!("0.0.0.0:{}", bench::net::PORT))]
+        address: String,
     },
 }
 
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Command::Bench { out, disk } => {
-            let report = bench::run(&disk)?;
+        Command::Bench { out, disk, peer } => {
+            let report = bench::run(&disk, peer.as_deref())?;
             let out = out.unwrap_or_else(|| format!("sobras-{}.json", report.machine.host).into());
             std::fs::write(&out, serde_json::to_string_pretty(&report)? + "\n")
                 .map_err(|error| format!("cannot write {}: {error}", out.display()))?;
             print!("{report}");
             println!("\nreport    {}", out.display());
         }
+        Command::Listen { address } => bench::net::listen(&address)?,
     }
     Ok(())
 }

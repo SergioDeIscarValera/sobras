@@ -14,6 +14,7 @@ pub struct Report {
     pub cpu: Cpu,
     pub memory: Memory,
     pub disk: Option<Disk>,
+    pub link: Option<Link>,
     /// What could not be measured, and why.
     pub missing: Vec<String>,
 }
@@ -49,6 +50,17 @@ pub struct Disk {
     pub read_gb_s: f64,
 }
 
+/// The network from this machine to another. Up is from this one to the peer.
+#[derive(Serialize, Deserialize)]
+pub struct Link {
+    pub peer: String,
+    pub round_trip_ms: f64,
+    /// One round trip in twenty is slower than this.
+    pub slow_round_trip_ms: f64,
+    pub up_mb_s: f64,
+    pub down_mb_s: f64,
+}
+
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let Self { machine, cpu, memory, .. } = self;
@@ -75,6 +87,13 @@ impl fmt::Display for Report {
                 f,
                 "disk      write at {:.2} GB/s, read at {:.2} GB/s",
                 disk.write_gb_s, disk.read_gb_s
+            )?;
+        }
+        if let Some(link) = &self.link {
+            writeln!(
+                f,
+                "network   up {:.1} MB/s, down {:.1} MB/s, round trip {:.2} ms, 1 in 20 over {:.2} ms",
+                link.up_mb_s, link.down_mb_s, link.round_trip_ms, link.slow_round_trip_ms
             )?;
         }
         for missing in &self.missing {

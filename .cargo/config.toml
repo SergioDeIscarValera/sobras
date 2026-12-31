@@ -1,0 +1,5 @@
+[env]
+# AWS-LC measures the jitter of the processor to seed its random numbers, and
+# that costs 25 ms each time a program starts. Without it the seed comes from
+# the operating system and the processor's own generator.
+AWS_LC_SYS_NO_JITTER_ENTROPY = "1"

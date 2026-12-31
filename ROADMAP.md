@@ -15,6 +15,10 @@ Each milestone closes on a measurement, taken on real machines. The targets
 below are goals set before any code exists. When a measurement proves one
 wrong, change it here and say why.
 
+After each milestone comes a round only to spend less: time, processor, memory
+and messages, measured before and after with `tools/measure_pool.py`. The next
+milestone waits for it.
+
 ## Design
 
 - **One binary, `sobras`.** The same file is agent, coordinator and command line.

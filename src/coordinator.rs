@@ -197,9 +197,12 @@ impl Coordinator {
                 }
                 Request::Put(blob) => {
                     self.store.receive(&blob, |file| channel.receive_bytes(file, blob.size))?;
-                    let needed = self.board().needed();
-                    // What has just arrived is not in any job yet.
-                    self.store.trim(|hash| *hash == blob.hash || needed.contains(hash))?;
+                    self.store.trim(|| {
+                        let mut needed = self.board().needed();
+                        // What has just arrived is not in any job yet.
+                        needed.insert(blob.hash);
+                        needed
+                    })?;
                     channel.send(&Reply::Ok)?;
                 }
                 request => {

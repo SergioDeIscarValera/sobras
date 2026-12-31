@@ -132,6 +132,25 @@ fn sends_files_out_and_brings_results_back_in_order() {
     assert_eq!(fs::read_dir(pool.folder.join("here/out")).unwrap().count(), 5);
 }
 
+/// More files than travel at once, some empty and some the same as others.
+#[test]
+fn a_folder_of_many_files_goes_and_comes_back() {
+    let pool = Pool::with(&["a"]);
+    let contents = |number: usize| "x".repeat(number / 2);
+    fs::create_dir(pool.folder.join("here/many")).unwrap();
+    for number in 0..200 {
+        fs::write(pool.folder.join(format!("here/many/{number}")), contents(number)).unwrap();
+    }
+    let script = if cfg!(windows) { "xcopy /E /I /Q many back" } else { "cp -r many back" };
+    let run = ["run", "--input", "many", "--to", "out", "--"];
+    let output = pool.owner(&[&run[..], &shell(script)].concat());
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    for number in 0..200 {
+        let back = fs::read(pool.folder.join(format!("here/out/back/{number}"))).unwrap();
+        assert_eq!(text(&back), contents(number));
+    }
+}
+
 #[test]
 fn finishes_when_a_machine_dies_in_the_middle() {
     let mut pool = Pool::with(&["a", "b"]);

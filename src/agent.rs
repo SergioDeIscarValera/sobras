@@ -14,7 +14,7 @@ use crate::limits;
 use crate::line::{Line, Pool, accepted, ask, surprise};
 use crate::process::{self, Group};
 use crate::protocol::{Machine, Outcome, Piece, PieceId, Printed, Reply, Request};
-use crate::store::{Named, Store, blob_of, inside, walk};
+use crate::store::{Blob, Named, Store, blob_of, inside, walk};
 
 /// Text up to this long goes inside the message.
 const SHORT: u64 = 16 * 1024;
@@ -220,10 +220,7 @@ impl Agent {
         let scratch = Scratch(self.work.join(turn.turn.to_string()));
         let folder = scratch.0.join("piece");
         fs::create_dir_all(&folder)?;
-        for input in &piece.inputs {
-            self.fetch(turn, input, piece)?;
-            self.store.place(&input.blob.hash, &inside(&folder, &input.name)?)?;
-        }
+        self.furnish(turn, piece, &folder)?;
 
         let printed = [scratch.0.join("output"), scratch.0.join("errors")];
         let start = Instant::now();
@@ -266,16 +263,29 @@ impl Agent {
         Ok(Outcome::Ended { code, output: output?, errors: errors?, files, seconds })
     }
 
-    fn fetch(&self, turn: Turn, input: &Named, piece: &Piece) -> Result<()> {
-        let _turn = self.fetching.lock().expect("nothing is behind this lock");
-        if self.store.has(&input.blob.hash) {
+    /// Puts the files of a piece where its command will look for them.
+    fn furnish(&self, turn: Turn, piece: &Piece, folder: &Path) -> Result<()> {
+        if piece.inputs.is_empty() {
             return Ok(());
         }
+        // Until they are in place, or another piece could remove them to make room.
+        let _turn = self.fetching.lock().expect("nothing is behind this lock");
         self.persist(turn, || {
-            self.store.receive(&input.blob, |file| self.line.get(&input.blob, file))
+            let mut asked = HashSet::new();
+            let blobs = piece.inputs.iter().map(|input| &input.blob);
+            let missing: Vec<&Blob> = blobs
+                .filter(|blob| !self.store.has(&blob.hash) && asked.insert(blob.hash))
+                .collect();
+            self.line.get(&missing, |position, bytes| {
+                self.store.receive(missing[position], |file| bytes(file))
+            })
         })
-        .map_err(|error| format!("cannot bring {}: {error}", input.name))?;
-        self.store.trim(|hash| piece.inputs.iter().any(|input| input.blob.hash == *hash))
+        .map_err(|error| format!("cannot bring its files: {error}"))?;
+        self.store.trim(|| piece.inputs.iter().map(|input| input.blob.hash).collect())?;
+        for input in &piece.inputs {
+            self.store.place(&input.blob.hash, &inside(folder, &input.name)?)?;
+        }
+        Ok(())
     }
 
     fn printed(&self, turn: Turn, path: &Path) -> Result<Printed> {

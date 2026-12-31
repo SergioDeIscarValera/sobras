@@ -14,6 +14,9 @@ use crate::line::{Line, surprise};
 use crate::protocol::{Finished, Job, Outcome, Printed, Reply, Request};
 use crate::store::{Named, blob_of, inside, receive, walk};
 
+/// How many pieces have their files brought together.
+const BATCH: usize = 100;
+
 pub struct Order {
     pub command: Vec<String>,
     pub items: Vec<String>,
@@ -71,7 +74,7 @@ fn gather(inputs: &[PathBuf]) -> Result<Vec<(Named, PathBuf)>> {
 }
 
 enum News {
-    Finished(Finished),
+    Finished(Vec<Finished>),
     Status { running: usize, machines: usize },
     Broken(crate::Error),
 }
@@ -84,9 +87,7 @@ fn follow(line: &Line, job: u64, total: usize, news: &Sender<News>) -> Result<()
             Ok(Reply::Progress { finished, running, machines }) => {
                 last = Instant::now();
                 seen += finished.len();
-                for finished in finished {
-                    news.send(News::Finished(finished))?;
-                }
+                news.send(News::Finished(finished))?;
                 news.send(News::Status { running, machines })?;
             }
             Ok(_) => return Err(surprise()),
@@ -109,26 +110,37 @@ struct Desk<'a> {
 }
 
 impl Desk<'_> {
-    fn save(&mut self, index: usize, file: &Named) -> Result<()> {
-        // Two pieces that make a file of the same name do not lose either.
-        let name = if self.names.insert(file.name.clone()) {
-            file.name.clone()
-        } else {
-            format!("piece-{}/{}", index + 1, file.name)
-        };
-        let target = inside(&self.order.to, &name)?;
-        if let Some(folder) = target.parent() {
-            fs::create_dir_all(folder)?;
+    /// Brings the files of several pieces, without a wait between each two.
+    fn save(&mut self, batch: &[Finished]) -> Result<()> {
+        let (mut blobs, mut targets) = (Vec::new(), Vec::new());
+        for finished in batch {
+            let Ok(Outcome::Ended { files, .. }) = &finished.result else { continue };
+            for file in files {
+                // Two pieces that make a file of the same name do not lose either.
+                let name = if self.names.insert(file.name.clone()) {
+                    file.name.clone()
+                } else {
+                    format!("piece-{}/{}", finished.index + 1, file.name)
+                };
+                blobs.push(&file.blob);
+                targets.push(inside(&self.order.to, &name)?);
+            }
         }
-        let part = target.with_added_extension("part");
-        receive(&part, &file.blob, |to| self.line.get(&file.blob, to))?;
-        Ok(fs::rename(part, target)?)
+        self.line.get(&blobs, |position, bytes| {
+            let target = &targets[position];
+            if let Some(folder) = target.parent() {
+                fs::create_dir_all(folder)?;
+            }
+            let part = target.with_added_extension("part");
+            receive(&part, blobs[position], |to| bytes(to))?;
+            Ok(fs::rename(part, target)?)
+        })
     }
 
     fn print(&self, printed: &Printed, to: &mut dyn Write) -> Result<()> {
         match printed {
             Printed::Text(text) => to.write_all(text.as_bytes())?,
-            Printed::Stored(blob) => self.line.get(blob, to)?,
+            Printed::Stored(blob) => self.line.get(&[blob], |_, bytes| bytes(to))?,
         }
         Ok(to.flush()?)
     }
@@ -138,13 +150,10 @@ impl Desk<'_> {
         let name = if item.is_empty() { "it".into() } else { format!("piece {item}") };
         self.again += finished.tries.saturating_sub(1);
         match &finished.result {
-            Ok(Outcome::Ended { code, output, errors, files, seconds }) => {
+            Ok(Outcome::Ended { code, output, errors, seconds, .. }) => {
                 let host = finished.host.clone().unwrap_or_default();
                 let share = self.hosts.entry(host.clone()).or_default();
                 *share = (share.0 + 1, share.1 + seconds);
-                for file in files {
-                    self.save(finished.index, file)?;
-                }
                 self.print(output, &mut std::io::stdout().lock())?;
                 self.print(errors, &mut std::io::stderr().lock())?;
                 if *code != 0 {
@@ -201,13 +210,19 @@ pub fn run(line: Arc<Line>, order: &Order) -> Result<bool> {
     for news in news {
         match news {
             News::Finished(finished) => {
-                early.insert(finished.index, finished);
-                while let Some(finished) = early.remove(&shown) {
+                early.extend(finished.into_iter().map(|finished| (finished.index, finished)));
+                loop {
+                    let ready = (shown..shown + BATCH).map_while(|index| early.remove(&index));
+                    let batch: Vec<Finished> = ready.collect();
+                    if batch.is_empty() {
+                        break;
+                    }
+                    desk.save(&batch)?;
                     if terminal {
                         eprint!("\r\x1b[K");
                     }
-                    desk.take(&finished)?;
-                    shown += 1;
+                    batch.iter().try_for_each(|finished| desk.take(finished))?;
+                    shown += batch.len();
                 }
             }
             News::Status { machines: 0, .. } if !idle => {

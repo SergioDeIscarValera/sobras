@@ -1,0 +1,334 @@
+//! The machine that keeps the queue. The others call it.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use serde::{Deserialize, Serialize};
+
+use crate::Result;
+use crate::board::Board;
+use crate::channel::{Channel, Host};
+use crate::id::Key;
+use crate::identity::Identity;
+use crate::protocol::{Listed, Machine, PieceId, Reply, Request, Role};
+use crate::store::Store;
+
+/// How long a question may wait for news. Shorter than `board::GONE`, because
+/// asking again is also how a machine says that it is alive.
+const PATIENCE: Duration = Duration::from_secs(2);
+const MOST_CALLS: usize = 1024;
+/// Strangers that asked to join and are remembered until somebody approves them.
+const MOST_WAITING: usize = 100;
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Member {
+    role: Role,
+    machine: Option<Machine>,
+}
+
+/// Who may do what, kept in a file.
+struct Members {
+    path: PathBuf,
+    approved: BTreeMap<Key, Member>,
+    waiting: BTreeMap<Key, Machine>,
+}
+
+impl Members {
+    fn open(path: PathBuf) -> Result<Self> {
+        let approved = match fs::read(&path) {
+            Ok(text) => serde_json::from_slice(&text)
+                .map_err(|error| format!("{} is damaged: {error}", path.display()))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Self { path, approved, waiting: BTreeMap::new() })
+    }
+
+    /// Writes a new file and swaps it in, so that a power cut leaves one whole.
+    fn save(&self) -> Result<()> {
+        let part = self.path.with_extension("part");
+        fs::write(&part, serde_json::to_string_pretty(&self.approved)?)?;
+        Ok(fs::rename(part, &self.path)?)
+    }
+
+    fn find(&self, start: &str) -> Result<Key> {
+        let start = start.to_lowercase();
+        let keys = self.approved.keys().chain(self.waiting.keys());
+        let mut found: Vec<Key> =
+            keys.filter(|key| key.to_string().starts_with(&start)).copied().collect();
+        found.dedup();
+        match found[..] {
+            [key] if start.len() >= 4 => Ok(key),
+            [] => Err(format!("no machine has a key that starts with {start}").into()),
+            _ => Err("write more of the key: at least 4 letters, and enough to be only one".into()),
+        }
+    }
+
+    fn approve(&mut self, start: &str, role: Role) -> Result<()> {
+        let key = self.find(start)?;
+        let known = self.approved.get(&key).and_then(|member| member.machine.clone());
+        let machine = self.waiting.get(&key).cloned().or(known);
+        self.approved.insert(key, Member { role, machine });
+        self.save()?;
+        self.waiting.remove(&key);
+        Ok(())
+    }
+
+    fn revoke(&mut self, start: &str) -> Result<Key> {
+        let key = self.find(start)?;
+        self.waiting.remove(&key);
+        self.approved.remove(&key);
+        self.save()?;
+        Ok(key)
+    }
+}
+
+pub struct Coordinator {
+    owner: Key,
+    host: Host,
+    store: Store,
+    members: Mutex<Members>,
+    board: Mutex<Board>,
+    /// Rings when there may be work, or results.
+    news: Condvar,
+    calls: AtomicUsize,
+}
+
+impl Coordinator {
+    pub fn open(home: &Path, identity: &Identity, limit: u64) -> Result<Arc<Self>> {
+        let started = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_millis() as u64;
+        Ok(Arc::new(Self {
+            owner: identity.key,
+            host: Host::new(identity)?,
+            store: Store::open(home.join("pool"), limit)?,
+            members: Mutex::new(Members::open(home.join("members.json"))?),
+            board: Mutex::new(Board::starting_at(started)),
+            news: Condvar::new(),
+            calls: AtomicUsize::new(0),
+        }))
+    }
+
+    pub fn serve(self: Arc<Self>, listener: TcpListener) {
+        let sweeper = self.clone();
+        thread::spawn(move || {
+            loop {
+                thread::sleep(Duration::from_secs(1));
+                for (key, machine) in sweeper.board().sweep(Instant::now()) {
+                    println!("{} ({}) went away", machine.host, key.short());
+                }
+                sweeper.news.notify_all();
+            }
+        });
+        for socket in listener.incoming() {
+            // A call that dies before it starts is not a reason to stop.
+            let Ok(socket) = socket else { continue };
+            let coordinator = self.clone();
+            if self.calls.fetch_add(1, Ordering::Relaxed) >= MOST_CALLS {
+                self.calls.fetch_sub(1, Ordering::Relaxed);
+                continue;
+            }
+            thread::spawn(move || {
+                // Whoever calls hangs up when it is done, and that is an error too.
+                let _ = coordinator.attend(socket);
+                coordinator.calls.fetch_sub(1, Ordering::Relaxed);
+            });
+        }
+    }
+
+    fn board(&self) -> MutexGuard<'_, Board> {
+        self.board.lock().expect("the board is never left broken")
+    }
+
+    fn members(&self) -> MutexGuard<'_, Members> {
+        self.members.lock().expect("the list is never left broken")
+    }
+
+    fn role(&self, key: Key) -> Option<Role> {
+        if key == self.owner {
+            return Some(Role::Owner);
+        }
+        self.members().approved.get(&key).map(|member| member.role)
+    }
+
+    fn attend(&self, socket: TcpStream) -> Result<()> {
+        let mut channel = self.host.answer(socket)?;
+        let mut joined = false;
+        let ended = self.converse(&mut channel, &mut joined);
+        if joined {
+            self.board().hung_up(channel.peer, Instant::now());
+        }
+        ended
+    }
+
+    fn converse(&self, channel: &mut Channel, joined: &mut bool) -> Result<()> {
+        loop {
+            let request = channel.receive()?;
+            *joined |= matches!(request, Request::Join(_));
+            // Asked each time: somebody revoked is out at once.
+            let role = self.role(channel.peer);
+            let needs = match request {
+                Request::Submit(_) | Request::Watch { .. } | Request::Cancel(_) => Role::Sender,
+                Request::Machines | Request::Approve { .. } | Request::Revoke { .. } => Role::Owner,
+                _ => Role::Worker,
+            };
+            if role.is_none_or(|role| role < needs) {
+                if let (None, Request::Join(machine)) = (role, request) {
+                    self.remember(channel.peer, machine);
+                }
+                let refused = Reply::Refused("this machine may not do that".into());
+                channel.send(if role.is_none() { &Reply::Unapproved } else { &refused })?;
+                if role.is_none() {
+                    return Ok(());
+                }
+                continue;
+            }
+            match request {
+                Request::Get(hash) if self.store.has(&hash) => {
+                    let file = fs::File::open(self.store.path(&hash))?;
+                    let size = file.metadata()?.len();
+                    channel.send(&Reply::Bytes(crate::store::Blob { hash, size }))?;
+                    channel.send_bytes(file, size)?;
+                }
+                Request::Put(blob) => {
+                    self.store.receive(&blob, |file| channel.receive_bytes(file, blob.size))?;
+                    let needed = self.board().needed();
+                    // What has just arrived is not in any job yet.
+                    self.store.trim(|hash| *hash == blob.hash || needed.contains(hash))?;
+                    channel.send(&Reply::Ok)?;
+                }
+                request => {
+                    let reply = self.reply(channel.peer, request);
+                    channel
+                        .send(&reply.unwrap_or_else(|error| Reply::Refused(error.to_string())))?;
+                }
+            }
+        }
+    }
+
+    fn remember(&self, key: Key, machine: Machine) {
+        let mut members = self.members();
+        if members.waiting.len() < MOST_WAITING && !members.waiting.contains_key(&key) {
+            println!("{} asks to join: sobras approve {}", machine.host, key.short());
+            members.waiting.insert(key, machine);
+        }
+    }
+
+    fn reply(&self, peer: Key, request: Request) -> Result<Reply> {
+        Ok(match request {
+            Request::Join(machine) => {
+                println!("{} ({}) is here", machine.host, peer.short());
+                if let Some(member) = self.members().approved.get_mut(&peer) {
+                    member.machine = Some(machine.clone());
+                }
+                self.board().join(peer, machine, Instant::now());
+                self.news.notify_all();
+                Reply::Ok
+            }
+            Request::Next { holding, paused } => self.next(peer, &holding, paused),
+            Request::Exited(id) => {
+                self.board().exited(peer, id);
+                self.news.notify_all();
+                Reply::Ok
+            }
+            Request::Done { id, outcome } => {
+                self.board().done(peer, id, outcome);
+                self.news.notify_all();
+                Reply::Ok
+            }
+            Request::Leave => {
+                self.board().leave(peer);
+                self.news.notify_all();
+                Reply::Ok
+            }
+            Request::Lacks(mut hashes) => {
+                hashes.retain(|hash| !self.store.has(hash));
+                Reply::Lacking(hashes)
+            }
+            Request::Submit(job) => {
+                let number = self.board().submit(job, Instant::now());
+                self.news.notify_all();
+                Reply::Job(number)
+            }
+            Request::Watch { job, seen } => self.watch(job, seen)?,
+            Request::Cancel(job) => {
+                self.board().cancel(job);
+                Reply::Ok
+            }
+            Request::Machines => Reply::Machines(self.list()),
+            Request::Approve { key, role } => {
+                self.members().approve(&key, role)?;
+                Reply::Ok
+            }
+            Request::Revoke { key } => {
+                let key = self.members().revoke(&key)?;
+                self.board().leave(key);
+                self.news.notify_all();
+                Reply::Ok
+            }
+            Request::Get(hash) => return Err(format!("the file {} is gone", hash.short()).into()),
+            Request::Put(_) => unreachable!("answered where the bytes are read"),
+        })
+    }
+
+    fn next(&self, peer: Key, holding: &[PieceId], paused: bool) -> Reply {
+        let start = Instant::now();
+        let mut board = self.board();
+        if !board.hear(peer, holding, start) {
+            return Reply::Refused("join first".into());
+        }
+        loop {
+            let drop = board.unwanted(peer, holding);
+            let next = || if paused { None } else { board.next(peer) };
+            let pieces: Vec<_> = std::iter::from_fn(next).collect();
+            let left = PATIENCE.saturating_sub(start.elapsed());
+            if !pieces.is_empty() || !drop.is_empty() || left.is_zero() {
+                return Reply::Work { pieces, drop };
+            }
+            board = self.news.wait_timeout(board, left).expect("the board is never left broken").0;
+        }
+    }
+
+    fn watch(&self, job: u64, seen: usize) -> Result<Reply> {
+        let start = Instant::now();
+        let mut board = self.board();
+        loop {
+            let news = board.watch(job, seen, Instant::now());
+            let (finished, running) = news.ok_or("that job is no longer here")?;
+            let left = PATIENCE.saturating_sub(start.elapsed());
+            if !finished.is_empty() || left.is_zero() {
+                return Ok(Reply::Progress {
+                    finished,
+                    running,
+                    machines: board.machines().count(),
+                });
+            }
+            board = self.news.wait_timeout(board, left).expect("the board is never left broken").0;
+        }
+    }
+
+    fn list(&self) -> Vec<Listed> {
+        let board = self.board();
+        let members = self.members();
+        let mut listed: BTreeMap<Key, Listed> = members
+            .approved
+            .iter()
+            .map(|(&key, member)| (key, Some(member.role), member.machine.clone()))
+            .chain(members.waiting.iter().map(|(&key, machine)| (key, None, Some(machine.clone()))))
+            .map(|(key, role, machine)| (key, Listed { key, role, machine, working: None }))
+            .collect();
+        for (key, machine, working) in board.machines() {
+            let role = self.owner.eq(&key).then_some(Role::Owner);
+            let row =
+                listed.entry(key).or_insert(Listed { key, role, machine: None, working: None });
+            row.machine = Some(machine.clone());
+            row.working = Some(working);
+        }
+        listed.into_values().collect()
+    }
+}

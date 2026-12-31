@@ -65,6 +65,22 @@ asks for one at a time.
   battery. `sobras join --when-idle` also waits for the keyboard to rest.
 - If you stop `sobras run`, or the machine with the queue restarts, the job ends.
 
+### A range of numbers
+
+```bash
+sobras run --split 1..12e6 --join sum --input count.py -- python3 count.py {from} {to}
+```
+
+It shares out the numbers from 1 to 12 million, both with them. Nobody says how large
+the pieces are: each machine starts with very little, and then gets what it does in a few
+seconds, and less near the end so that all of them end together. `{from}` and `{to}` are
+the first number and the last of a piece.
+
+`--join` puts together what the pieces print, each number with those in its place: `sum`,
+`min` or `max`. Whole numbers are exact. The last digits of the others may change from
+one time to the next, because the pieces are never the same. Without `--join`, what they
+print comes out in the order of the range. If a piece fails there is no result.
+
 `sobras join` works while its window is open. It does not install itself yet.
 
 ## Render with Blender

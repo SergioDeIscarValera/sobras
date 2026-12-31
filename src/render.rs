@@ -182,6 +182,8 @@ pub fn run(line: Arc<Line>, shot: Shot) -> Result<bool> {
         .map(Into::into)
         .into(),
         items: Items::from_iter([""]),
+        split: None,
+        join: None,
         inputs: [&shot.scene].into_iter().chain(&shot.inputs).cloned().collect(),
         script: Some(("sobras-render.py", SCRIPT)),
         to: shot.to.clone(),

@@ -246,6 +246,41 @@ fn sees_what_the_pieces_use_and_does_as_many_as_fit() {
     assert_eq!(run(&["--alone"]), [1; 12]);
 }
 
+/// Nobody says how large the pieces are, and one of the machines dies.
+#[cfg(unix)]
+#[test]
+fn adds_up_a_range_that_is_cut_while_it_is_done() {
+    let mut pool = Pool::with(&["a", "b"]);
+    let sum =
+        "n={from}; s=0; while [ $n -le {to} ]; do s=$((s + n)); n=$((n + 1)); done; echo $s $n";
+    let words = |join: &'static str| {
+        [&["run", "--split", "1..3e6", "--join", join, "--"], &shell(sum)[..]].concat()
+    };
+    let job = pool
+        .command("owner", &words("sum"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    pool.kill("b");
+    let output = job.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let output = text(&output.stdout);
+    assert_eq!(
+        output.split_whitespace().next().unwrap(),
+        (3_000_000u64 * 3_000_001 / 2).to_string()
+    );
+    let output = text(&pool.owner(&words("max")).stdout);
+    assert_eq!(output.split_whitespace().last().unwrap(), "3000001");
+    // One piece that fails would make the result wrong, so there is none.
+    let bad = pool.owner(
+        &[&["run", "--split", "1e9", "--join", "sum", "--"], &shell("exit {from}7")[..]].concat(),
+    );
+    assert!(!bad.status.success());
+    assert_eq!(text(&bad.stdout), "");
+}
+
 /// It starts once in the whole job, and one that dies is started again.
 #[cfg(unix)]
 #[test]

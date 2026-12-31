@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::id::{Hash, Key};
 use crate::items::Items;
 use crate::need::Need;
+use crate::span::Span;
 use crate::store::{Blob, Named};
 use crate::swarm::Neighbour;
 
@@ -44,6 +45,9 @@ pub struct Program {
 pub struct Job {
     pub command: Vec<String>,
     pub items: Items,
+    /// Numbers to do in place of the items, cut in pieces while they are done.
+    /// `{from}` and `{to}` stand for the first and the last one of a piece.
+    pub split: Option<Span>,
     pub inputs: Vec<Named>,
     /// Threads of a machine that each piece takes, or all of them.
     pub threads: Option<usize>,
@@ -110,10 +114,20 @@ pub enum Outcome {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Finished {
     pub index: usize,
+    /// The numbers it did, if the job is a range of them.
+    pub span: Option<Span>,
     /// Where it ran last, if it ran.
     pub host: Option<String>,
     pub tries: u32,
     pub result: Result<Outcome, String>,
+}
+
+impl Finished {
+    /// Its place in the job, which goes on where another ends.
+    pub fn place(&self) -> Span {
+        let index = self.index as u64;
+        self.span.unwrap_or(Span { from: index, to: index + 1 })
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -220,6 +234,8 @@ pub enum Reply {
         finished: Vec<Finished>,
         running: usize,
         machines: usize,
+        /// The pieces known until now, and one more if there is something to cut.
+        total: usize,
     },
     Machines(Vec<Listed>),
 }

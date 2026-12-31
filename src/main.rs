@@ -9,11 +9,14 @@ use sobras::agent::{Agent, Limits};
 use sobras::coordinator::Coordinator;
 use sobras::id::Key;
 use sobras::identity::{Identity, home};
+use sobras::items::Items;
+use sobras::join::Join;
 use sobras::line::{Line, Pool, surprise};
 use sobras::pair;
 use sobras::programs::{self, BLENDER};
 use sobras::protocol::{PORT, Reply, Request, Role};
 use sobras::render::{self, Shot};
+use sobras::span::Span;
 use sobras::submit::{self, Order};
 use sobras::{Result, awake, bench, compare};
 
@@ -113,6 +116,13 @@ struct Run {
     /// The items: 1..100, a,b,c or @file, one a line
     #[arg(long, default_value = "", hide_default_value = true)]
     each: String,
+    /// Numbers to share out: 1..1e12, or 1e12 for the first ones from 0. Each piece
+    /// gets some, with {from} and {to} in the command for its first and its last
+    #[arg(long, value_name = "RANGE", conflicts_with = "each")]
+    split: Option<Span>,
+    /// Put together the numbers that the pieces of a range print
+    #[arg(long, value_enum, requires = "split")]
+    join: Option<Join>,
     /// A file or folder the command needs, any number of times
     #[arg(long, value_name = "PATH")]
     input: Vec<PathBuf>,
@@ -244,7 +254,13 @@ fn run(cli: Cli) -> Result<bool> {
         Command::Run(run) => {
             let order = Order {
                 command: run.command,
-                items: submit::items(&run.each)?,
+                items: if run.split.is_some() {
+                    Items::default()
+                } else {
+                    submit::items(&run.each)?
+                },
+                split: run.split,
+                join: run.join,
                 inputs: run.input,
                 script: None,
                 to: run.to,

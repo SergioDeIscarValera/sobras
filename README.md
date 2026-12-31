@@ -56,7 +56,8 @@ asks for one at a time.
   done later or somewhere else.
 - One that uses the graphics card runs alone: the memory of the card is not watched.
 - A machine that dies has its pieces done by another. If it only lost the network, it goes
-  on with them, and gives them back when it returns, unless another one ended first.
+  on with them, and gives them back when it returns, unless another one ended first. What
+  no other machine can do waits five minutes for it.
 - A piece that fails is tried twice more, on another machine if there is one.
 - A file travels once to each machine, however many pieces need it. One of 8 MB or
   more goes in parts, and the machines give them to each other on port 7629. If a

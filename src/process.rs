@@ -31,12 +31,12 @@ impl Running {
     pub fn wait(mut self) -> io::Result<i32> {
         let status = self.child.wait()?;
         self.group.end();
-        #[cfg(unix)]
-        let signal = std::os::unix::process::ExitStatusExt::signal(&status);
-        #[cfg(not(unix))]
-        let signal: Option<i32> = None;
+        let code = status.code();
         // As a shell says it: 137 is a program that was killed.
-        Ok(status.code().unwrap_or(128 + signal.unwrap_or(0)))
+        #[cfg(unix)]
+        let code =
+            code.or_else(|| Some(128 + std::os::unix::process::ExitStatusExt::signal(&status)?));
+        Ok(code.unwrap_or(1))
     }
 }
 

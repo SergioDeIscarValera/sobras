@@ -22,5 +22,9 @@ Sobras runs commands that arrive from the network: that is its purpose.
 - Names of files from other machines are refused if they lead out of their folder,
   and contents are checked against their BLAKE3 hash.
 
+`sobras join` answers on port 7629, only to give other machines parts of the files
+that jobs use. It asks the coordinator if the key of the caller is in the pool
+before it reads anything else, and it runs nothing from there.
+
 `sobras listen`, which measures the network, has no key. It moves zeros and
 nothing else. Keep it open only while you measure.

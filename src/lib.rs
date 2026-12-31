@@ -15,8 +15,10 @@ pub mod programs;
 pub mod protocol;
 pub mod render;
 pub mod report;
+pub mod share;
 pub mod store;
 pub mod submit;
+pub mod swarm;
 pub mod warm;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;

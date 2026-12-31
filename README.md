@@ -48,7 +48,9 @@ lacks them says so, and the others do its part.
 
 - A machine that dies or loses the network has its pieces done by another.
 - A piece that fails is tried twice more, on another machine if there is one.
-- A file travels once to each machine, however many pieces need it.
+- A file travels once to each machine, however many pieces need it. One of 8 MB or
+  more goes in parts, and the machines give them to each other on port 7629. If a
+  firewall closes it in one of the two, the other is enough.
 - Work runs behind the programs of whoever uses the machine, and none starts on
   battery. `sobras join --when-idle` also waits for the keyboard to rest.
 - If you stop `sobras run`, or the machine with the queue restarts, the job ends.

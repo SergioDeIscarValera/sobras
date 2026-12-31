@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::id::{Hash, Key};
 use crate::items::Items;
 use crate::store::{Blob, Named};
+use crate::swarm::Neighbour;
 
 pub const PORT: u16 = 7628;
 
@@ -21,6 +22,9 @@ pub struct Machine {
     /// The versions it has of the programs that a job may ask for.
     #[serde(default)]
     pub programs: BTreeMap<String, BTreeSet<String>>,
+    /// Where it answers other machines that want parts of a file.
+    #[serde(default)]
+    pub port: u16,
 }
 
 /// A program that has to be the same in every machine, or the parts of a
@@ -139,6 +143,15 @@ pub enum Request {
     /// The bytes follow.
     Put(Blob),
     Get(Hash),
+    /// It wants this large file. Who else has some of it?
+    Share(Hash),
+    /// Any of these parts of a large file.
+    Part {
+        hash: Hash,
+        lacks: Vec<usize>,
+    },
+    /// Is this key of the pool? Asked before giving it anything.
+    Knows(Key),
 
     Submit(Job),
     /// What finished after the first `seen`. It may wait.
@@ -169,11 +182,16 @@ pub enum Reply {
         pieces: Vec<Piece>,
         /// Pieces it holds that are no longer wanted.
         drop: Vec<PieceId>,
+        /// Machines that want a file that this one has, to call them.
+        calls: Vec<Neighbour>,
     },
     Inputs(Vec<Named>),
     Lacking(Vec<Hash>),
     /// The bytes follow.
     Bytes(Blob),
+    /// The bytes follow.
+    Part(usize),
+    Neighbours(Vec<Neighbour>),
     Job(u64),
     Progress {
         finished: Vec<Finished>,

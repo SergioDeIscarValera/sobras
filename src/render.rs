@@ -214,6 +214,7 @@ mod tests {
             threads: 8,
             run: 1,
             programs: BTreeMap::from([(BLENDER.into(), versions)]),
+            port: 0,
         };
         Listed { key: Id([1; 32]), role: None, machine: Some(machine), working: Some(0) }
     }

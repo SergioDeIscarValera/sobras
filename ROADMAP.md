@@ -25,8 +25,7 @@ milestone waits for it.
 - **Agents pull work.** A fast machine asks more often. A slow one never holds
   the rest back.
 - **A file travels once.** Files are addressed by hash, and a machine never
-  fetches one twice. They go through the coordinator for now, and between
-  machines from milestone 2.
+  fetches one twice. The large ones also go between machines.
 - **Any machine can vanish.** A laptop lid closes, its pieces go to another.
 - **Every machine has its own key.** This software runs code remotely, so
   nothing joins without approval and all traffic is encrypted.
@@ -92,7 +91,9 @@ under 30 MB of memory for an idle agent.
 - [x] Refuses a scene with a simulation that is not baked: its frames would come
       out wrong, and nobody would know
 - [x] A video at the end, if it is asked for
-- [ ] Machines send each other the scene, instead of all asking the coordinator
+- [x] Machines send each other the scene, instead of all asking the coordinator.
+      48 MB to two machines, 2 MB/s from the coordinator and 11 between them, went
+      from 40 to 23 s, and from 22-28 to 5.5 s if one of the two had it
 - [x] The next piece is sent before the last one ends, to hide a slow network
 
 **Closes at** 85 % efficiency on a real animation. Measured with 100 frames in

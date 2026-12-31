@@ -152,6 +152,31 @@ fn a_folder_of_many_files_goes_and_comes_back() {
     }
 }
 
+/// Large enough for the machines to give each other parts of it.
+#[test]
+fn a_large_file_reaches_every_machine() {
+    let pool = Pool::with(&["a", "b", "c"]);
+    let large: Vec<u8> = (0..5_000_001u32).flat_map(|at| (at ^ (at >> 7)).to_le_bytes()).collect();
+    fs::write(pool.folder.join("here/large.bin"), &large).unwrap();
+    // It stays long enough for every machine to need one.
+    let script = if cfg!(windows) {
+        "copy /b large.bin {} >nul & ping -n 4 127.0.0.1 >nul"
+    } else {
+        "cp large.bin {}; sleep 3"
+    };
+    let run = ["run", "--each", "1..3", "--input", "large.bin", "--to", "out", "--"];
+    let output = pool.owner(&[&run[..], &shell(script)].concat());
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    for piece in ["1", "2", "3"] {
+        assert!(fs::read(pool.folder.join("here/out").join(piece)).unwrap() == large);
+    }
+    for machine in ["a", "b", "c"] {
+        let files = fs::read_dir(pool.folder.join(machine).join("files")).unwrap().flatten();
+        let names: Vec<_> = files.map(|file| file.file_name().into_string().unwrap()).collect();
+        assert!(names.len() == 1 && !names[0].ends_with(".part"), "{names:?}");
+    }
+}
+
 #[test]
 fn finishes_when_a_machine_dies_in_the_middle() {
     let mut pool = Pool::with(&["a", "b"]);

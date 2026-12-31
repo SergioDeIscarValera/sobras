@@ -525,3 +525,17 @@ fn each_machine_uses_its_own_program_with_the_options_of_each_run() {
     let output = pool.owner(&["run", "--program", "other", "--", "x"]);
     assert!(text(&output.stderr).contains("it has no other"), "{}", text(&output.stderr));
 }
+
+#[test]
+fn a_long_piece_is_heard_before_it_ends() {
+    let pool = Pool::with(&["a"]);
+    let script = if cfg!(windows) {
+        "echo step {}& ping -n 9 127.0.0.1 >nul& echo end"
+    } else {
+        "echo step {}; sleep 8; echo end"
+    };
+    let output =
+        pool.owner(&[&["run", "--each", "7", "--follow", "--"][..], &shell(script)].concat());
+    assert_eq!(text(&output.stdout), "step 7\nend\n");
+    assert!(text(&output.stderr).contains(", piece 1: step 7\n"), "{}", text(&output.stderr));
+}

@@ -13,7 +13,7 @@ use crate::Result;
 use crate::items::Items;
 use crate::join::{Join, Total};
 use crate::line::{Line, surprise};
-use crate::protocol::{Finished, Job, Outcome, Printed, Program, Reply, Request};
+use crate::protocol::{Finished, Job, Outcome, Printed, Program, Reply, Request, Said};
 use crate::span::Span;
 use crate::store::{Blob, Named, blob_of, inside, receive, walk};
 
@@ -46,6 +46,8 @@ pub struct Order {
     pub env: Vec<(String, String)>,
     /// Files that are not brought back.
     pub skip: Vec<String>,
+    /// Whether to show what the pieces print before they end.
+    pub follow: bool,
 }
 
 /// Reads a list of items: `1..100`, `01..100`, `a,b,c` or `@file`, one a line.
@@ -117,6 +119,7 @@ fn names(inputs: &[PathBuf]) -> Result<Vec<(String, PathBuf)>> {
 }
 
 enum News {
+    Lines(Vec<Said>),
     Finished(Vec<Finished>),
     Status { running: usize, machines: usize },
     Broken(crate::Error),
@@ -127,9 +130,10 @@ fn follow(line: &Line, job: u64, news: &Sender<News>) -> Result<()> {
     let (mut seen, mut total, mut last) = (0, usize::MAX, Instant::now());
     while seen < total {
         match line.ask(&Request::Watch { job, seen }) {
-            Ok(Reply::Progress { finished, running, machines, total: known }) => {
+            Ok(Reply::Progress { finished, lines, running, machines, total: known }) => {
                 (last, total) = (Instant::now(), known);
                 seen += finished.len();
+                news.send(News::Lines(lines))?;
                 news.send(News::Finished(finished))?;
                 news.send(News::Status { running, machines })?;
             }
@@ -276,6 +280,7 @@ fn send(line: &Line, order: Order) -> Result<(u64, Items)> {
         check: order.check,
         env: order.env,
         skip: order.skip,
+        follow: order.follow,
     };
     let request = Request::Submit(job);
     let Reply::Job(number) = line.ask(&request)? else { return Err(surprise()) };
@@ -357,6 +362,12 @@ pub fn run(line: Arc<Line>, order: Order) -> Result<bool> {
                         line.ask(&Request::Cancel(number))?;
                         return Err("a piece of the range failed, so there is no result".into());
                     }
+                }
+            }
+            News::Lines(lines) => {
+                for Said { index, host, line } in lines {
+                    let clean = if terminal { "\r\x1b[K" } else { "" };
+                    eprintln!("{clean}{host}, piece {}: {line}", index + 1);
                 }
             }
             News::Status { machines: 0, .. } if !idle => {

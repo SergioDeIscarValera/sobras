@@ -45,6 +45,7 @@ impl Warm {
         job: u64,
         command: Vec<String>,
         folder: PathBuf,
+        threads: usize,
         scratch: Scratch,
     ) -> io::Result<Self> {
         let errors = scratch.0.join("errors");
@@ -54,7 +55,7 @@ impl Warm {
         // one stays for as long as the command does.
         thread::spawn(move || {
             let pipes = [Stdio::piped(), Stdio::piped(), file.into()];
-            match process::start(&command, &folder, pipes) {
+            match process::start(&command, &folder, threads, pipes) {
                 Ok(mut running) => {
                     let _ = sender.send(Ok((running.group(), running.pipes())));
                     let _ = last.send(running.wait());
@@ -149,7 +150,7 @@ mod tests {
         let command = [program].into_iter().chain(words.map(Into::into)).collect();
         let scratch = Scratch(folder.0.join("scratch"));
         std::fs::create_dir_all(&scratch.0).unwrap();
-        let warm = Warm::start(1, command, folder.0.clone(), scratch).unwrap();
+        let warm = Warm::start(1, command, folder.0.clone(), 1, scratch).unwrap();
         (warm, File::create(folder.0.join("chatter")).unwrap())
     }
 

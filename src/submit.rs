@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use crate::Result;
 use crate::items::Items;
 use crate::line::{Line, surprise};
-use crate::protocol::{Finished, Job, Outcome, Printed, Reply, Request};
-use crate::store::{Named, blob_of, inside, receive, walk};
+use crate::protocol::{Finished, Job, Outcome, Printed, Program, Reply, Request};
+use crate::store::{Blob, Named, blob_of, inside, receive, walk};
 
 /// How many pieces have their files brought together.
 const BATCH: usize = 100;
@@ -22,9 +22,12 @@ pub struct Order {
     pub command: Vec<String>,
     pub items: Items,
     pub inputs: Vec<PathBuf>,
+    /// One more file, with its name and what is in it.
+    pub script: Option<(&'static str, &'static str)>,
     pub to: PathBuf,
     pub threads: Option<usize>,
     pub os: Option<String>,
+    pub program: Option<Program>,
     pub warm: bool,
     pub retries: u32,
 }
@@ -174,25 +177,51 @@ impl Desk<'_> {
     }
 }
 
-/// Runs a job to its end. Returns whether every piece went well.
-pub fn run(line: Arc<Line>, order: Order) -> Result<bool> {
-    let start = Instant::now();
-    let total = order.items.len();
+/// Sends the files of a job and then the job. Returns its number and its items.
+fn send(line: &Line, order: Order) -> Result<(u64, Items)> {
     let inputs = gather(&order.inputs)?;
     line.put_missing(inputs.iter().map(|(file, path)| (&file.blob, path.as_path())))?;
+    let mut inputs: Vec<Named> = inputs.into_iter().map(|(file, _)| file).collect();
+    if let Some((name, text)) = order.script {
+        let blob = Blob::of(text.as_bytes());
+        line.put_text(&blob, text)?;
+        inputs.push(Named { name: name.into(), blob });
+    }
     let job = Job {
         command: order.command,
         items: order.items,
-        inputs: inputs.into_iter().map(|(file, _)| file).collect(),
+        inputs,
         threads: order.threads,
         os: order.os,
-        program: None,
+        program: order.program,
         warm: order.warm,
         retries: order.retries,
     };
     let request = Request::Submit(job);
     let Reply::Job(number) = line.ask(&request)? else { return Err(surprise()) };
     let Request::Submit(Job { items, .. }) = request else { unreachable!("it was made above") };
+    Ok((number, items))
+}
+
+/// Runs a job of one piece and returns what came of it, without printing it.
+pub fn ask(line: &Line, order: Order) -> Result<Finished> {
+    let (number, _) = send(line, order)?;
+    let (sender, news) = channel();
+    follow(line, number, 1, &sender)?;
+    line.ask(&Request::Cancel(number))?;
+    drop(sender);
+    let finished = news.into_iter().find_map(|news| match news {
+        News::Finished(finished) => finished.into_iter().next(),
+        _ => None,
+    });
+    finished.ok_or_else(surprise)
+}
+
+/// Runs a job to its end. Returns whether every piece went well.
+pub fn run(line: Arc<Line>, order: Order) -> Result<bool> {
+    let (start, to) = (Instant::now(), order.to.clone());
+    let total = order.items.len();
+    let (number, items) = send(&line, order)?;
 
     let (sender, news) = channel();
     let follower = line.clone();
@@ -205,7 +234,7 @@ pub fn run(line: Arc<Line>, order: Order) -> Result<bool> {
 
     let mut desk = Desk {
         line: &line,
-        to: order.to,
+        to,
         items,
         names: HashSet::new(),
         failed: 0,

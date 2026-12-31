@@ -177,8 +177,11 @@ impl Coordinator {
             // Asked each time: somebody revoked is out at once.
             let role = self.role(channel.peer);
             let needs = match request {
-                Request::Submit(_) | Request::Watch { .. } | Request::Cancel(_) => Role::Sender,
-                Request::Machines | Request::Approve { .. } | Request::Revoke { .. } => Role::Owner,
+                Request::Submit(_)
+                | Request::Watch { .. }
+                | Request::Cancel(_)
+                | Request::Machines => Role::Sender,
+                Request::Approve { .. } | Request::Revoke { .. } => Role::Owner,
                 _ => Role::Worker,
             };
             if role.is_none_or(|role| role < needs) {

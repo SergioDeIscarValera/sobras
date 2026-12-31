@@ -10,13 +10,20 @@ pub struct Running {
 }
 
 /// Starts a command in a folder, behind the programs of whoever uses the machine.
-pub fn start(command: &[String], folder: &Path, pipes: [Stdio; 3]) -> io::Result<Running> {
+/// It is told how many threads are for it in `SOBRAS_THREADS`.
+pub fn start(
+    command: &[String],
+    folder: &Path,
+    threads: usize,
+    pipes: [Stdio; 3],
+) -> io::Result<Running> {
     let (program, arguments) = command.split_first().ok_or(io::ErrorKind::InvalidInput)?;
     // A path is looked for in the folder on Windows too, and a bare name in PATH.
     let path = folder.join(program);
     let mut command =
         if program.contains(['/', '\\']) { Command::new(path) } else { Command::new(program) };
     let [input, output, errors] = pipes;
+    command.env("SOBRAS_THREADS", threads.to_string());
     command.args(arguments).current_dir(folder).stdin(input).stdout(output).stderr(errors);
     let (child, group) = Group::start(command)?;
     Ok(Running { child, group })
@@ -183,7 +190,7 @@ mod tests {
 
     fn run(folder: &Folder, command: &[String]) -> io::Result<Running> {
         let file = |name| std::fs::File::create(folder.0.join(name)).unwrap().into();
-        start(command, &folder.0, [Stdio::null(), file("out"), file("err")])
+        start(command, &folder.0, 1, [Stdio::null(), file("out"), file("err")])
     }
 
     #[test]

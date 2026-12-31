@@ -363,7 +363,7 @@ impl Agent {
                 let start = Instant::now();
                 let [output, errors] = files.map(Stdio::from);
                 let pipes = [Stdio::null(), output, errors];
-                let running = process::start(&self.command(piece)?, &folder, pipes)
+                let running = process::start(&self.command(piece)?, &folder, piece.threads, pipes)
                     .map_err(|error| format!("cannot run {}: {error}", piece.command[0]))?;
                 self.grip(turn, Some(running.group()));
                 (running.wait()?, start.elapsed().as_secs_f64(), inputs)
@@ -427,7 +427,8 @@ impl Agent {
                 let place = scratch.0.join("piece");
                 fs::create_dir_all(&place)?;
                 self.furnish(turn, piece, &place)?;
-                let warm = Warm::start(piece.id.job, self.command(piece)?, place, scratch);
+                let warm =
+                    Warm::start(piece.id.job, self.command(piece)?, place, piece.threads, scratch);
                 (warm.map_err(|error| format!("cannot run {}: {error}", piece.command[0]))?, true)
             }
         };

@@ -12,7 +12,8 @@ thousands of times slower than local memory, and no software changes that.
 ## Status
 
 Early. Machines join a pool, run commands and send back their files, on Linux
-and Windows. Renders, mathematics and AI have nothing of their own yet.
+and Windows, and render Blender scenes. Mathematics and AI have nothing of their
+own yet.
 [ROADMAP.md](ROADMAP.md) has the plan, and the number that closes each step.
 
 There is no release: build it with [Rust](https://rustup.rs), a C compiler and
@@ -53,6 +54,21 @@ lacks them says so, and the others do its part.
 - If you stop `sobras run`, or the machine with the queue restarts, the job ends.
 
 `sobras join` works while its window is open. It does not install itself yet.
+
+## Render with Blender
+
+```bash
+sobras render scene.blend --to frames              # every frame of the scene
+sobras render scene.blend --frames 1..48 --input textures
+```
+
+It renders on the machines that have the same version of Blender, and says which
+stay out. Each one uses its graphics card if Cycles can, and opens the scene once.
+Pack the textures in the scene, or keep them in a folder next to it and send it with
+`--input`. If one is missing it says so before the first frame.
+
+A machine finds the Blender in its PATH, or in Program Files on Windows. For another
+one: `sobras join --blender /path/to/blender`.
 
 ## Measure your machines
 

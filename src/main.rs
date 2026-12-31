@@ -12,6 +12,7 @@ use sobras::identity::{Identity, home};
 use sobras::line::{Line, Pool, surprise};
 use sobras::programs::{self, BLENDER};
 use sobras::protocol::{PORT, Reply, Request, Role};
+use sobras::render::{self, Shot};
 use sobras::submit::{self, Order};
 use sobras::{Result, awake, bench, compare};
 
@@ -76,6 +77,8 @@ enum Command {
     },
     /// Run a command on the pool, once for each item
     Run(Run),
+    /// Render a Blender scene on every machine that has the same Blender
+    Render(Render),
     /// Measure this machine and write a report
     Bench {
         /// Where to write the report [default: sobras-<host>.json]
@@ -128,6 +131,30 @@ struct Run {
     /// The command, with {} where the item goes
     #[arg(last = true, required = true)]
     command: Vec<String>,
+}
+
+#[derive(Args)]
+struct Render {
+    /// The scene, with its textures packed or sent with --input
+    scene: PathBuf,
+    /// The frames: 1..250 or 1,5,9 [default: those of the scene]
+    #[arg(long)]
+    frames: Option<String>,
+    /// A file or folder that the scene uses and is next to it, any number of times
+    #[arg(long, value_name = "PATH")]
+    input: Vec<PathBuf>,
+    /// Where to leave the images
+    #[arg(long, default_value = ".", value_name = "FOLDER")]
+    to: PathBuf,
+    /// The version of Blender [default: the one that most machines have]
+    #[arg(long, value_name = "VERSION")]
+    blender: Option<String>,
+    /// Render even if files that the scene uses are missing
+    #[arg(long)]
+    incomplete: bool,
+    /// How many more times to try a frame that fails
+    #[arg(long, default_value_t = 2)]
+    retries: u32,
 }
 
 fn serve(listen: &str, room: u64) -> Result<()> {
@@ -207,13 +234,27 @@ fn run(cli: Cli) -> Result<bool> {
                 command: run.command,
                 items: submit::items(&run.each)?,
                 inputs: run.input,
+                script: None,
                 to: run.to,
                 threads: run.threads,
                 os: run.os,
+                program: None,
                 warm: run.warm,
                 retries: run.retries,
             };
             return submit::run(Arc::new(line()?), order);
+        }
+        Command::Render(shot) => {
+            let shot = Shot {
+                scene: shot.scene,
+                frames: shot.frames,
+                inputs: shot.input,
+                to: shot.to,
+                version: shot.blender,
+                incomplete: shot.incomplete,
+                retries: shot.retries,
+            };
+            return render::run(Arc::new(line()?), shot);
         }
         Command::Bench { out, disk, peer } => {
             let report = bench::run(&disk, peer.as_deref())?;

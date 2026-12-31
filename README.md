@@ -130,6 +130,29 @@ order of the questions, a line of JSON for each. A line may also be a whole requ
 OpenAI chat API, with its own messages and options. Each machine answers 64 at once,
 and gets another as soon as one ends; `--at-once` changes it.
 
+### One address for the model of every machine
+
+For programs that speak to the OpenAI API, this opens the model on every machine and
+answers them all at one address:
+
+```bash
+sobras answer Qwen3-1.7B-Q8_0.gguf      # answering at http://127.0.0.1:8080/v1
+```
+
+It knows `/v1/chat/completions`, `/v1/completions` and `/v1/models`. Each question goes to
+the fastest machine that has room, and to another one if that machine is lost. A program
+that asks for a stream gets the whole answer at the end, in one part.
+
+For other machines to ask, say where to listen and a key, which they give as the one of
+the API. It travels without encryption, so do this only in a network that you trust:
+
+```bash
+SOBRAS_API_KEY=a-long-secret sobras answer model.gguf --listen 0.0.0.0:8080
+```
+
+The models stay in memory until you stop it. A machine that gets other work closes its
+model, and opens it again for the next question that it has to answer.
+
 ### A range of numbers
 
 ```bash

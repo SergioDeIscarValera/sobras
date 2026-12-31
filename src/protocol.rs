@@ -125,6 +125,8 @@ pub enum Outcome {
         errors: Printed,
         files: Vec<Named>,
         seconds: f64,
+        /// How large it was next to others of its job, if the command says it.
+        size: f64,
         need: Option<Need>,
     },
     /// The machine ran out of memory and stopped it. It, or another at its side,

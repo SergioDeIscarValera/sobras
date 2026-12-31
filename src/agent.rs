@@ -732,10 +732,10 @@ impl Agent {
         let files = [File::create(&printed[0])?, File::create(&printed[1])?];
         // What another job left open takes memory that this one may need.
         self.cool(|warm| warm.job == piece.id.job);
-        let (code, seconds, need, inputs) = match &piece.item {
+        let (code, seconds, size, need, inputs) = match &piece.item {
             Some(item) => {
                 let ended = self.tell_warm(turn, piece, item, &folder, files, &busy)?;
-                (ended.0, ended.1, ended.2, Arc::default())
+                (ended.0, ended.1, ended.2, ended.3, Arc::default())
             }
             None => {
                 let inputs = self.furnish(turn, piece, &folder)?;
@@ -754,7 +754,7 @@ impl Agent {
                     spent.card |= run.need.card;
                 }
                 let mut gauge = self.gauge.lock().expect("a sum is never left broken");
-                (code, seconds, gauge.add(turn.id.job, spent, seconds), inputs)
+                (code, seconds, 1.0, gauge.add(turn.id.job, spent, seconds), inputs)
             }
         };
         drop(busy);
@@ -785,7 +785,7 @@ impl Agent {
             .map_err(|error| format!("cannot send the files: {error}"))?;
         let [output, errors] = printed.map(|path| self.printed(turn, &path));
         let files = made.into_iter().map(|(file, _)| file).collect();
-        Ok(Outcome::Ended { code, output: output?, errors: errors?, files, seconds, need })
+        Ok(Outcome::Ended { code, output: output?, errors: errors?, files, seconds, size, need })
     }
 
     /// Notes what to end if a piece is no longer wanted, or ends it now if it is late.
@@ -822,7 +822,7 @@ impl Agent {
         folder: &Path,
         [mut output, mut errors]: [File; 2],
         busy: &Busy,
-    ) -> Result<(i32, f64, Option<Need>)> {
+    ) -> Result<(i32, f64, f64, Option<Need>)> {
         // Two that shared the machine are one too many when a piece takes it whole.
         self.cool(|warm| warm.threads >= piece.threads);
         let alone = piece.shared.then(|| self.opening.lock().expect("it holds nothing"));
@@ -879,7 +879,7 @@ impl Agent {
         } else if self.grip(turn, None) && !piece.shared {
             self.opened().push(warm);
         }
-        Ok((told.code.unwrap_or_else(|code| code), told.seconds, told.need))
+        Ok((told.code.unwrap_or_else(|code| code), told.seconds, told.size, told.need))
     }
 
     /// Learns from a piece whether two at once are worth it.

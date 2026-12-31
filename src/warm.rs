@@ -10,7 +10,8 @@
 //!
 //! A program that does several pieces at once is told each as soon as there is one,
 //! with a number: `{"id": 3, "item": "7", "folder": "/where/to/leave/files"}`. It
-//! answers in any order, with `@sobras {"id": 3, "code": 0, "print": "42\n"}`.
+//! answers in any order, with `@sobras {"id": 3, "code": 0, "print": "42\n"}`. If some
+//! are larger than others it says so, as `"size": 17`, to know how fast each machine is.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -47,6 +48,12 @@ struct Answer {
     code: i32,
     #[serde(default)]
     print: String,
+    #[serde(default = "one")]
+    size: f64,
+}
+
+fn one() -> f64 {
+    1.0
 }
 
 pub struct Warm {
@@ -73,7 +80,7 @@ struct State {
     /// The number of the next piece.
     next: u64,
     /// Answers that their piece has not taken yet.
-    answers: HashMap<u64, (i32, Vec<u8>)>,
+    answers: HashMap<u64, (i32, Vec<u8>, f64)>,
     /// The code it ended with.
     ended: Option<i32>,
     /// Pieces it did. The first one takes longer.
@@ -102,6 +109,7 @@ pub struct Told {
     pub code: Result<i32, i32>,
     pub said: Vec<u8>,
     pub seconds: f64,
+    pub size: f64,
     /// What it was seen to use, if it was time to look.
     pub need: Option<Need>,
     /// Whether the program had done others before.
@@ -111,7 +119,14 @@ pub struct Told {
 impl Told {
     /// What there is to say of a piece whose program ended before it was told.
     pub fn ended(code: i32) -> Self {
-        Self { code: Err(code), said: Vec::new(), seconds: 0.0, need: None, known: false }
+        Self {
+            code: Err(code),
+            said: Vec::new(),
+            seconds: 0.0,
+            size: 1.0,
+            need: None,
+            known: false,
+        }
     }
 }
 
@@ -218,7 +233,7 @@ impl Warm {
         let start = Instant::now();
         // If it is not there to read it, it will not be there to answer either.
         let _ = self.to.lock().expect("a pipe is never left broken").write_all(&line);
-        let (code, said) = self.wait(id, several, chatter)?;
+        let (code, said, size) = self.wait(id, several, chatter)?;
         let seconds = start.elapsed().as_secs_f64();
         let mut state = self.state();
         let known = state.count > 0;
@@ -226,7 +241,7 @@ impl Warm {
         let busy = start.max(state.used).elapsed().as_secs_f64();
         state.used = Instant::now();
         let need = if code.is_ok() { state.count(&self.group, busy) } else { None };
-        Ok(Told { code, said, seconds, need, known })
+        Ok(Told { code, said, seconds, size, need, known })
     }
 
     /// Reads until there is an answer for a piece, unless another one is reading.
@@ -235,15 +250,15 @@ impl Warm {
         id: u64,
         several: bool,
         chatter: &mut File,
-    ) -> io::Result<(Result<i32, i32>, Vec<u8>)> {
+    ) -> io::Result<(Result<i32, i32>, Vec<u8>, f64)> {
         let mut said = Vec::new();
         let mut state = self.state();
         loop {
-            if let Some((code, said)) = state.answers.remove(&id) {
-                return Ok((Ok(code), said));
+            if let Some((code, said, size)) = state.answers.remove(&id) {
+                return Ok((Ok(code), said, size));
             }
             if let Some(code) = state.ended {
-                return Ok((Err(code), said));
+                return Ok((Err(code), said, 1.0));
             }
             if state.reading {
                 state = self.bell.wait(state).expect("what is known of it is never left broken");
@@ -259,11 +274,11 @@ impl Warm {
                 Says::Print(print) => said.extend(print),
                 // What it does not know how to say is a failure.
                 Says::Line(line) if !several => {
-                    return Ok((Ok(line.parse().unwrap_or(1)), said));
+                    return Ok((Ok(line.parse().unwrap_or(1)), said, 1.0));
                 }
                 Says::Line(line) => {
-                    let Answer { id, code, print } = serde_json::from_str(&line)?;
-                    state.answers.insert(id, (code, print.into_bytes()));
+                    let Answer { id, code, print, size } = serde_json::from_str(&line)?;
+                    state.answers.insert(id, (code, print.into_bytes(), size));
                 }
                 Says::End(code) => state.ended = Some(code),
             }

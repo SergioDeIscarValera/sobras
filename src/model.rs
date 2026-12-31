@@ -97,8 +97,7 @@ fn asking(text: &str) -> serde_json::Map<String, Value> {
 }
 
 /// What is told of an answer, in one line.
-fn answer(code: u32, body: &str) -> Value {
-    let body: Value = serde_json::from_str(body).unwrap_or_else(|_| body.into());
+fn answer(code: u32, body: &Value) -> Value {
     let choice = &body["choices"][0];
     match choice["message"]["content"].as_str() {
         Some(text) if code == 200 => json!({
@@ -139,14 +138,15 @@ pub fn work(model: &Path, at_once: usize, whole: bool) -> Result<()> {
             scope.spawn(|| {
                 let next = || asked.lock().expect("a list is never left broken").recv();
                 while let Ok(Task { id, item }) = next() {
-                    let (code, print) = match server.ask(&item, whole) {
-                        Ok(answer) => (0, format!("{answer}\n")),
+                    let (code, size, print) = match server.ask(&item, whole) {
+                        Ok((tokens, answer)) => (0, tokens, format!("{answer}\n")),
                         Err(error) => {
                             eprintln!("{error}");
-                            (1, String::new())
+                            (1, 1.0, String::new())
                         }
                     };
-                    println!("@sobras {}", json!({ "id": id, "code": code, "print": print }));
+                    let answer = json!({ "id": id, "code": code, "print": print, "size": size });
+                    println!("@sobras {answer}");
                 }
             });
         }
@@ -197,8 +197,8 @@ impl Server {
     }
 
     /// Answers a question. One that the server refuses has an error for an answer,
-    /// because it would be refused everywhere.
-    fn ask(&self, request: &str, whole: bool) -> Result<Value> {
+    /// because it would be refused everywhere. Returns its tokens too.
+    fn ask(&self, request: &str, whole: bool) -> Result<(f64, Value)> {
         const CHAT: &str = "/v1/chat/completions";
         let (code, body) = if whole {
             let Asked { path, body } = serde_json::from_str(request)?;
@@ -209,11 +209,11 @@ impl Server {
         if code >= 500 {
             return Err(format!("the llama.cpp server failed: {body}").into());
         }
-        if whole {
-            let body: Value = serde_json::from_str(&body)?;
-            return Ok(json!({ "code": code, "body": body }));
-        }
-        Ok(answer(code, &body))
+        let body: Value = serde_json::from_str(&body).unwrap_or_else(|_| body.into());
+        let tokens = body["usage"]["completion_tokens"].as_f64().unwrap_or(1.0).max(1.0);
+        let answer =
+            if whole { json!({ "code": code, "body": body }) } else { answer(code, &body) };
+        Ok((tokens, answer))
     }
 
     /// Asks the server something. It is in this machine, so a connection costs nothing.
@@ -282,10 +282,10 @@ mod tests {
         for whole in [plain, chunked] {
             let (code, body) = parse(&whole).unwrap();
             let expected = json!({ "answer": "hi\n", "tokens": 2, "ended": "stop" });
-            assert_eq!(answer(code, &body), expected);
+            assert_eq!(answer(code, &serde_json::from_str(&body).unwrap()), expected);
         }
         assert!(parse("HTTP/1.1 200 OK\r\n").is_err());
-        let refused = answer(400, r#"{"error":{"message":"too long"}}"#);
+        let refused = answer(400, &json!({ "error": { "message": "too long" } }));
         assert_eq!(refused, json!({ "error": "too long" }));
     }
 }

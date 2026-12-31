@@ -52,6 +52,8 @@ pub struct Order {
     pub follow: bool,
     /// Pieces that the command does at once, if it stays open and does several.
     pub lanes: usize,
+    /// Whether there will be more items later.
+    pub open: bool,
 }
 
 /// Reads a list of items: `1..100`, `01..100`, `a,b,c` or `@file`, one a line.
@@ -122,7 +124,7 @@ fn names(inputs: &[PathBuf]) -> Result<Vec<(String, PathBuf)>> {
     Ok(files)
 }
 
-enum News {
+pub enum News {
     Lines(Vec<Said>),
     Finished(Vec<Finished>),
     Status { running: usize, machines: usize },
@@ -130,7 +132,7 @@ enum News {
 }
 
 /// Asks for news without a pause, because asking is also what keeps the job alive.
-fn follow(line: &Line, job: u64, news: &Sender<News>) -> Result<()> {
+pub fn follow(line: &Line, job: u64, news: &Sender<News>) -> Result<()> {
     let (mut seen, mut total) = (0, usize::MAX);
     while seen < total {
         let reply = line.patiently(|| line.ask(&Request::Watch { job, seen }))?;
@@ -170,7 +172,7 @@ impl Write for Rest<'_> {
 }
 
 /// Writes what is in a file of the pool, which may be large.
-fn copy(line: &Line, blob: &Blob, to: &mut dyn Write) -> Result<()> {
+pub fn copy(line: &Line, blob: &Blob, to: &mut dyn Write) -> Result<()> {
     let mut written = 0;
     line.patiently(|| {
         // If the network broke in the middle, the beginning is there already.
@@ -297,7 +299,7 @@ impl Desk<'_> {
 }
 
 /// Sends the files of a job and then the job. Returns its number and its items.
-fn send(line: &Line, order: Order) -> Result<(u64, Items)> {
+pub fn send(line: &Line, order: Order) -> Result<(u64, Items)> {
     let inputs = gather(&order.inputs)?;
     line.put_missing(inputs.iter().map(|(file, path)| (&file.blob, path.as_path())))?;
     let mut inputs: Vec<Named> = inputs.into_iter().map(|(file, _)| file).collect();
@@ -324,11 +326,12 @@ fn send(line: &Line, order: Order) -> Result<(u64, Items)> {
         skip: order.skip,
         follow: order.follow,
         lanes: order.lanes,
+        open: order.open,
     };
-    let request = Request::Submit(job);
+    let request = Request::Submit(Box::new(job));
     let Reply::Job(number) = line.ask(&request)? else { return Err(surprise()) };
-    let Request::Submit(Job { items, .. }) = request else { unreachable!("it was made above") };
-    Ok((number, items))
+    let Request::Submit(job) = request else { unreachable!("it was made above") };
+    Ok((number, job.items))
 }
 
 /// Runs a job of one piece and returns what came of it, without printing it.

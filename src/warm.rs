@@ -52,6 +52,8 @@ struct Answer {
 pub struct Warm {
     pub job: u64,
     pub threads: usize,
+    /// Whether to keep it until its job is over.
+    pub stays: bool,
     /// Where its errors are.
     pub errors: PathBuf,
     group: Group,
@@ -120,6 +122,7 @@ impl Warm {
         folder: PathBuf,
         env: Vec<(String, String)>,
         threads: usize,
+        stays: bool,
         scratch: Scratch,
     ) -> io::Result<Self> {
         let errors = scratch.0.join("errors");
@@ -152,6 +155,7 @@ impl Warm {
         Ok(Self {
             job,
             threads,
+            stays,
             errors,
             group,
             to: Mutex::new(to),
@@ -356,7 +360,8 @@ mod tests {
         let command = [program].into_iter().chain(words.map(Into::into)).collect();
         let scratch = Scratch(folder.0.join("scratch"));
         std::fs::create_dir_all(&scratch.0).unwrap();
-        let warm = Warm::start(1, command, folder.0.clone(), Vec::new(), 1, scratch).unwrap();
+        let warm =
+            Warm::start(1, command, folder.0.clone(), Vec::new(), 1, false, scratch).unwrap();
         (warm, File::create(folder.0.join("chatter")).unwrap())
     }
 

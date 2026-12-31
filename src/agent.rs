@@ -390,14 +390,19 @@ impl Agent {
                 }
                 paused = reason;
             }
-            self.cool(|warm| Arc::strong_count(warm) > 1 || warm.idle() < WARMTH);
+            self.cool(|warm| Arc::strong_count(warm) > 1 || warm.stays || warm.idle() < WARMTH);
+            let waits = self.opened().iter().find(|warm| warm.stays).map(|warm| warm.job);
             let holding = self.held().keys().copied().collect();
             let trip = self.trip.load(Ordering::Relaxed) as f64 / 1e6;
             let paired = self.pair().job();
             let room = self.room.load(Ordering::Relaxed);
-            let request = Request::Next { holding, paused: paused.is_some(), paired, room, trip };
+            let request =
+                Request::Next { holding, paused: paused.is_some(), paired, room, trip, waits };
             match ask(&mut channel, &request)? {
-                Reply::Work { pieces, drop, calls } => {
+                Reply::Work { pieces, drop, over, calls } => {
+                    if over {
+                        self.cool(|warm| Some(warm.job) != waits);
+                    }
                     calls.into_iter().for_each(|call| self.visit(call));
                     drop.iter().for_each(|id| self.drop_piece(id));
                     for piece in pieces {
@@ -834,7 +839,8 @@ impl Agent {
                 fs::create_dir_all(&place)?;
                 self.furnish(turn, piece, &place)?;
                 let (job, command, env) = (piece.id.job, self.command(piece)?, self.env(piece));
-                let warm = Warm::start(job, command, place, env, piece.threads, scratch);
+                let warm =
+                    Warm::start(job, command, place, env, piece.threads, piece.stays, scratch);
                 Arc::new(warm.map_err(|error| format!("cannot run {}: {error}", piece.command[0]))?)
             }
         };

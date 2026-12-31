@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::check::{Answer, agreed, judge, may};
 use crate::id::{Hash, Key};
-use crate::items::{WORDS, words};
+use crate::items::{Items, WORDS, words};
 use crate::need::Need;
 use crate::protocol::{Finished, Job, Machine, Outcome, Piece, PieceId, Printed, Program, Said};
 use crate::span::{Slicer, Span};
@@ -112,6 +112,8 @@ struct Work {
     /// The most pieces at once for the machines where more went wrong, and how
     /// many went well since then.
     most: HashMap<Key, (usize, usize)>,
+    /// What the pieces that came later are about, until they are done.
+    added: HashMap<usize, String>,
     /// Pieces that failed with others at their side, and what `most` was there.
     /// If they fail again it was not for the company.
     doubts: HashMap<usize, (Key, Option<usize>)>,
@@ -174,7 +176,8 @@ impl Work {
     fn words(&self, index: usize) -> (Vec<String>, String) {
         let command = self.job.command.iter();
         let Some(span) = self.spans.get(index) else {
-            let item = self.job.items.get(index);
+            let added = self.added.get(&index);
+            let item = added.map_or_else(|| self.job.items.get(index), String::as_str);
             // Whoever sent it checked that they can be cut.
             let fill = |word: &String| match word.as_str() {
                 WORDS => words(item).unwrap_or_default(),
@@ -199,7 +202,7 @@ impl Work {
 
     /// The pieces it will have, or one more than now if nobody knows.
     fn total(&self) -> usize {
-        self.pieces.len() - self.void + usize::from(self.rest() > 0)
+        self.pieces.len() - self.void + usize::from(self.rest() > 0 || self.job.open)
     }
 
     /// Whether it has to be given as it was, and not cut.
@@ -317,6 +320,7 @@ impl Work {
         let tries = piece.tries;
         self.finished.push_back(Finished { index, span, host, tries, result, checked: None });
         self.failed_on.remove(&index);
+        self.added.remove(&index);
     }
 
     fn lose(&mut self, index: usize) {
@@ -450,6 +454,7 @@ impl Board {
             needs: HashMap::new(),
             memory: 0,
             most: HashMap::new(),
+            added: HashMap::new(),
             doubts: HashMap::new(),
             failed_on: HashMap::new(),
             answers: HashMap::new(),
@@ -465,6 +470,24 @@ impl Board {
 
     pub fn inputs(&self, job: u64) -> Option<&Vec<Named>> {
         self.jobs.get(&job).map(|work| &work.job.inputs)
+    }
+
+    /// More items for a job that is open, after the first `from`: those that it has
+    /// already were said twice. Returns false if there is no such job.
+    pub fn add(&mut self, job: u64, from: usize, items: &Items) -> bool {
+        let Some(work) = self.jobs.get_mut(&job).filter(|work| work.job.open) else { return false };
+        for item in work.pieces.len().saturating_sub(from)..items.len() {
+            let index = work.pieces.len();
+            work.pieces.push(Progress::default());
+            work.added.insert(index, items.get(item).into());
+            work.enqueue(index, false);
+        }
+        self.give_up_impossible();
+        true
+    }
+
+    pub fn has(&self, job: u64) -> bool {
+        self.jobs.contains_key(&job)
     }
 
     pub fn cancel(&mut self, job: u64) {
@@ -646,6 +669,26 @@ impl Board {
         speed > 0.0 && (work.queue.len() as f64 + hands) / speed < *pace
     }
 
+    /// Whether faster machines have room for all that waits. One that did nothing yet
+    /// starts with one, and only if the others are full: it has to open its command.
+    fn leaves_it(&self, key: &Key, number: u64, work: &Work) -> bool {
+        let known = work.pace.get(key).copied();
+        if known.is_none() && self.seats.get(key).is_some_and(|seat| seat.active(number) > 0) {
+            return true;
+        }
+        let mine = known.unwrap_or(f64::INFINITY);
+        let faster = self.seats.iter().filter(|(other, seat)| {
+            fits(work, other, &seat.machine)
+                && work.pace.get(other).is_some_and(|pace| *pace < mine)
+        });
+        let room = |(other, seat): (&Key, &Seat)| {
+            let free = seat.load() == 0 || seat.active(number) > 0;
+            let most = if free { work.at_once(number, other, seat) } else { 0 };
+            most.saturating_sub(seat.active(number))
+        };
+        faster.map(room).sum::<usize>() >= work.queue.len()
+    }
+
     /// The next piece for a machine, if it has room for one or takes it `early`.
     fn next(&mut self, key: Key, early: bool) -> Option<Piece> {
         let seat = self.seats.get(&key)?;
@@ -655,7 +698,9 @@ impl Board {
                 continue;
             }
             let Some(count) = self.cut(&key, number, work) else { continue };
-            if work.slicer.is_none() && self.late(&key, number, work) {
+            if work.slicer.is_none() && self.late(&key, number, work)
+                || work.job.open && self.leaves_it(&key, number, work)
+            {
                 continue;
             }
             let threads = work.threads_in(number, &key, seat);
@@ -718,6 +763,7 @@ impl Board {
                 skip: work.job.skip.clone(),
                 follow: work.job.follow,
                 shared: work.job.lanes > 0,
+                stays: work.job.open,
             };
             let seat = self.seats.get_mut(&key)?;
             seat.holding.insert(id, Held { order: seat.given, threads, shared: piece.shared });
@@ -1075,6 +1121,7 @@ mod tests {
             skip: Vec::new(),
             follow: false,
             lanes: 0,
+            open: false,
         }
     }
 

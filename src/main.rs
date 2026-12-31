@@ -1,4 +1,4 @@
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -6,6 +6,7 @@ use std::thread;
 
 use clap::{Args, Parser, Subcommand};
 use sobras::agent::{Agent, Limits};
+use sobras::answer::{self, Address};
 use sobras::coordinator::Coordinator;
 use sobras::id::Key;
 use sobras::identity::{Identity, home};
@@ -90,6 +91,20 @@ enum Command {
     Compute(Compute),
     /// Ask a language model many things, on every machine that has llama.cpp
     Ask(Ask),
+    /// Answer as the OpenAI API does, at one address, with a model on every machine that has llama.cpp
+    Answer {
+        /// The model, in GGUF
+        model: PathBuf,
+        /// Where to listen. Outside of this machine it needs a key, in SOBRAS_API_KEY
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        listen: SocketAddr,
+        /// Questions that each machine answers at once
+        #[arg(long, default_value_t = 64)]
+        at_once: usize,
+        /// Only on these machines, by the names that `sobras machines` gives: one,other
+        #[arg(long, value_delimiter = ',', value_name = "MACHINE")]
+        on: Vec<String>,
+    },
     /// Render a Blender scene on every machine that has the same Blender
     Render(Render),
     /// Measure this machine and write a report
@@ -117,7 +132,7 @@ enum Command {
     Kernel { kernel: PathBuf, join: Join },
     /// Answer questions for a model, told one by one
     #[command(name = model::WORK, hide = true)]
-    Model { model: PathBuf, at_once: usize },
+    Model { model: PathBuf, at_once: usize, whole: String },
     /// Wait for other machines to measure the network to this one
     Listen {
         /// The address and port to listen on
@@ -388,6 +403,7 @@ fn run(cli: Cli) -> Result<bool> {
                 skip: run.skip,
                 follow: run.follow,
                 lanes: 0,
+                open: false,
             };
             return submit::run(Arc::new(line()?), order);
         }
@@ -397,11 +413,19 @@ fn run(cli: Cli) -> Result<bool> {
         }
         Command::Ask(Ask { model, questions, tokens, at_once, on, retries }) => {
             let at_once = at_once.max(1);
-            let questions =
-                Questions { model, file: questions, tokens, at_once, hosts: on, retries };
-            return model::run(Arc::new(line()?), questions);
+            let items = model::read(&questions, tokens)?;
+            let whole = false;
+            let questions = Questions { model, items, at_once, hosts: on, retries, whole };
+            return submit::run(Arc::new(line()?), model::order(questions)?);
         }
-        Command::Model { model, at_once } => model::work(&model, at_once)?,
+        Command::Answer { model, listen, at_once, on } => {
+            let key = std::env::var("SOBRAS_API_KEY").ok().filter(|key| !key.is_empty());
+            let at_once = at_once.max(1);
+            answer::serve(Arc::new(line()?), Address { listen, key, model, at_once, hosts: on })?;
+        }
+        Command::Model { model, at_once, whole } => {
+            model::work(&model, at_once, whole == "true")?;
+        }
         Command::Kernel { kernel, join } => kernel::work(&kernel, join)?,
         Command::Render(shot) => {
             let shot = Shot {

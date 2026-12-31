@@ -76,6 +76,8 @@ pub struct Job {
     pub follow: bool,
     /// Pieces that a command that stays open does at once, if it does several.
     pub lanes: usize,
+    /// Whether more items will come, until somebody cancels it.
+    pub open: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -104,6 +106,8 @@ pub struct Piece {
     pub follow: bool,
     /// Whether its command does others of its job at the same time.
     pub shared: bool,
+    /// Whether to keep the command open until the job is over.
+    pub stays: bool,
 }
 
 /// What a command printed. Short text travels inside the message.
@@ -200,6 +204,8 @@ pub enum Request {
         room: u64,
         /// Seconds that a question and its answer take to travel.
         trip: f64,
+        /// The job that has a command here waiting for more.
+        waits: Option<u64>,
     },
     Report {
         /// The command ended and its threads are free, but its files are still on the way.
@@ -229,7 +235,13 @@ pub enum Request {
     /// Is this key of the pool? Asked before giving it anything.
     Knows(Key),
 
-    Submit(Job),
+    Submit(Box<Job>),
+    /// More items for a job that is open, after the first `from`. It may be said twice.
+    Add {
+        job: u64,
+        from: usize,
+        items: Items,
+    },
     /// What finished after the first `seen`. It may wait.
     Watch {
         job: u64,
@@ -258,6 +270,8 @@ pub enum Reply {
         pieces: Vec<Piece>,
         /// Pieces it holds that are no longer wanted.
         drop: Vec<PieceId>,
+        /// Whether what waits for more will get no more.
+        over: bool,
         /// Machines that want a file that this one has, to call them.
         calls: Vec<Neighbour>,
     },

@@ -306,12 +306,33 @@ impl Board {
         if waiting * 2 > wanted { 0 } else { wanted - waiting }
     }
 
+    /// Whether those already in a job would end all that is left before this
+    /// machine did one piece: then it would only make everybody wait for it.
+    fn late(&self, key: &Key, number: u64, work: &Work) -> bool {
+        let Some(pace) = work.pace.get(key) else { return false };
+        let (mut speed, mut hands) = (0.0, 0.0);
+        for (other, seat) in self.seats.iter().filter(|(other, _)| *other != key) {
+            if let Some(pace) = work.pace.get(other)
+                && seat.holding.keys().any(|id| id.job == number)
+            {
+                let at_once = (seat.machine.threads / work.threads_in(&seat.machine)) as f64;
+                hands += at_once;
+                speed += at_once / pace;
+            }
+        }
+        // They have to end what they have in hand first.
+        speed > 0.0 && (work.queue.len() as f64 + hands) / speed < *pace
+    }
+
     /// The next piece for a machine, if it has room for one or takes it `early`.
     fn next(&mut self, key: Key, early: bool) -> Option<Piece> {
         let seat = self.seats.get(&key)?;
         let free = seat.machine.threads.saturating_sub(seat.load());
-        for (&number, work) in &mut self.jobs {
+        for (&number, work) in &self.jobs {
             if work.queue.is_empty() || !fits(work, &key, &seat.machine) {
+                continue;
+            }
+            if self.late(&key, number, work) {
                 continue;
             }
             let threads = work.threads_in(&seat.machine);
@@ -332,9 +353,11 @@ impl Board {
                 })
             };
             let Some(position) = work.queue.iter().position(suits) else { continue };
+            let host = seat.machine.host.clone();
+            let work = self.jobs.get_mut(&number)?;
             let index = work.take(position)?;
             let id = PieceId { job: number, index };
-            work.ran_on(index, &seat.machine.host);
+            work.ran_on(index, &host);
             let item = work.job.items.get(index);
             let piece = Piece {
                 id,
@@ -764,6 +787,24 @@ mod tests {
         let (mut board, ..) = paced(480, [0.01, 0.01]);
         assert_eq!(board.fill(A, 1.0).len(), 8 + 236);
         assert_eq!(board.fill(B, 1.0).len(), 8 + 114);
+    }
+
+    #[test]
+    fn a_slow_machine_leaves_the_end_to_the_fast_ones() {
+        // Each of the 8 threads of A does a piece in 1 s, and those of B in 10 s.
+        let (mut board, ..) = paced(100, [1.0, 10.0]);
+        assert_eq!(board.fill(A, 0.0).len(), 8);
+        // A needs 12 s for the 92 left and its own: B can help.
+        assert_eq!(board.fill(B, 0.0).len(), 8);
+        let (mut board, ..) = paced(60, [1.0, 10.0]);
+        assert_eq!(board.fill(A, 0.0).len(), 8);
+        assert_eq!(board.fill(B, 0.0).len(), 0);
+        // If A goes away, B does them all the same.
+        board.leave(A);
+        assert_eq!(board.fill(B, 0.0).len(), 8);
+        // And it does not wait for one that is not in this job.
+        let (mut board, ..) = paced(60, [1.0, 10.0]);
+        assert_eq!(board.fill(B, 0.0).len(), 8);
     }
 
     #[test]

@@ -20,8 +20,9 @@ wrong, change it here and say why.
 - **One binary, `sobras`.** The same file is agent, coordinator and command line.
 - **Agents pull work.** A fast machine asks more often. A slow one never holds
   the rest back.
-- **The coordinator moves decisions, not data.** Machines send files to each
-  other directly, addressed by hash, and never fetch the same one twice.
+- **A file travels once.** Files are addressed by hash, and a machine never
+  fetches one twice. They go through the coordinator for now, and between
+  machines from milestone 2.
 - **Any machine can vanish.** A laptop lid closes, its pieces go to another.
 - **Every machine has its own key.** This software runs code remotely, so
   nothing joins without approval and all traffic is encrypted.
@@ -55,9 +56,9 @@ be tried later on an isolated kernel, against the Rust version.
 `sobras bench` detects and measures CPU, GPU, memory and disk, and the network
 between two machines.
 
-- [ ] Builds for Linux and Windows from one codebase
+- [x] Builds for Linux and Windows from one codebase
 - [ ] Detects NVIDIA, AMD and Intel GPUs
-- [ ] Writes one comparable report per machine
+- [x] Writes one comparable report per machine
 
 **Closes when** one Linux and one Windows machine have both reported.
 
@@ -65,9 +66,9 @@ between two machines.
 
 Machines join with a key, pull commands, and return results and files.
 
-- [ ] Join, approve and revoke a machine
-- [ ] Queue, retries and file transfer by hash
-- [ ] Limits per machine: pause on battery, or while somebody is using it
+- [x] Join, approve and revoke a machine
+- [x] Queue, retries and file transfer by hash
+- [x] Limits per machine: pause on battery, or while somebody is using it
 
 **Closes when** a machine is switched off mid-job and the result is still
 complete. Targets: under 5 ms of overhead per piece on a wired network, and
@@ -80,6 +81,8 @@ under 30 MB of memory for an idle agent.
 - [ ] Same Blender version checked on every machine
 - [ ] Frames sized to each machine's measured speed
 - [ ] Progress, and a finished sequence or video at the end
+- [ ] Machines send each other the scene, instead of all asking the coordinator
+- [ ] The next piece is sent before the last one ends, to hide a slow network
 
 **Closes at** 85 % efficiency on a real animation.
 

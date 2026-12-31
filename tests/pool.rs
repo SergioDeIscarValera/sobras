@@ -1,0 +1,231 @@
+//! A whole pool on this machine: the real program, several times.
+
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+struct Pool {
+    folder: PathBuf,
+    address: String,
+    key: String,
+    programs: Vec<(String, Child)>,
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        for (_, program) in &mut self.programs {
+            let _ = program.kill();
+            let _ = program.wait();
+        }
+        let _ = fs::remove_dir_all(&self.folder);
+    }
+}
+
+fn sobras(home: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sobras"));
+    command.env("SOBRAS_HOME", home);
+    command
+}
+
+impl Pool {
+    /// A coordinator and these machines, approved and connected.
+    fn with(machines: &[&str]) -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("sobras-pool-{}-{number}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        fs::create_dir_all(folder.join("here")).unwrap();
+        let mut serve = sobras(&folder.join("owner"))
+            .args(["serve", "--listen", "127.0.0.1:0"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(serve.stdout.take().unwrap()).lines().map(Result::unwrap);
+        let first = lines.next().unwrap();
+        let address = first.split_whitespace().nth(2).unwrap().trim_end_matches('.').to_owned();
+        let join = lines.find(|line| line.contains("sobras join")).unwrap();
+        let key = join.split_whitespace().last().unwrap().to_owned();
+        // Or it would stop when nobody reads what it says.
+        thread::spawn(move || lines.for_each(drop));
+        let programs = vec![("owner".into(), serve)];
+        let mut pool = Self { folder, address, key, programs };
+        machines.iter().for_each(|machine| pool.join(machine));
+        pool.wait_for(machines.len(), "asks to join");
+        for line in pool.machines() {
+            assert!(pool.owner(&["approve", &line[..8]]).status.success());
+        }
+        pool.wait_for(machines.len(), "idle");
+        pool
+    }
+
+    fn join(&mut self, machine: &str) {
+        let program = sobras(&self.folder.join(machine))
+            .args(["join", &self.address, &self.key, "--threads", "2", "--on-battery"])
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        self.programs.push((machine.into(), program));
+    }
+
+    fn kill(&mut self, machine: &str) {
+        let position = self.programs.iter().position(|(name, _)| name == machine).unwrap();
+        let (_, mut program) = self.programs.remove(position);
+        program.kill().unwrap();
+        program.wait().unwrap();
+    }
+
+    fn command(&self, home: &str, words: &[&str]) -> Command {
+        let mut command = sobras(&self.folder.join(home));
+        command.args(words).current_dir(self.folder.join("here"));
+        command
+    }
+
+    fn owner(&self, words: &[&str]) -> Output {
+        self.command("owner", words).output().unwrap()
+    }
+
+    fn machines(&self) -> Vec<String> {
+        text(&self.owner(&["machines"]).stdout).lines().map(Into::into).collect()
+    }
+
+    fn wait_for(&self, count: usize, state: &str) {
+        let start = Instant::now();
+        while self.machines().iter().filter(|line| line.contains(state)).count() != count {
+            assert!(start.elapsed() < Duration::from_secs(30), "{:?}", self.machines());
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).replace("\r\n", "\n")
+}
+
+/// The words that run a script in the shell of this system. In the one of
+/// Windows `echo 2> file` redirects channel 2, so the file goes first.
+fn shell(script: &'static str) -> [&'static str; 3] {
+    if cfg!(windows) { ["cmd", "/C", script] } else { ["sh", "-c", script] }
+}
+
+#[test]
+fn sends_files_out_and_brings_results_back_in_order() {
+    let pool = Pool::with(&["a", "b"]);
+    fs::write(pool.folder.join("here/words"), "from the owner\n").unwrap();
+    let script = if cfg!(windows) {
+        "type words& echo item {}& >made-{}.txt echo made by {}"
+    } else {
+        "cat words; echo item {}; echo made by {} > made-{}.txt"
+    };
+    let run = ["run", "--each", "1..5", "--threads", "1", "--input", "words", "--to", "out", "--"];
+    let output = pool.owner(&[&run[..], &shell(script)].concat());
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let expected: String = (1..=5).map(|item| format!("from the owner\nitem {item}\n")).collect();
+    assert_eq!(text(&output.stdout), expected);
+    for item in 1..=5 {
+        let made = fs::read(pool.folder.join(format!("here/out/made-{item}.txt"))).unwrap();
+        assert_eq!(text(&made).trim(), format!("made by {item}"));
+    }
+    assert_eq!(fs::read_dir(pool.folder.join("here/out")).unwrap().count(), 5);
+}
+
+#[test]
+fn finishes_when_a_machine_dies_in_the_middle() {
+    let mut pool = Pool::with(&["a", "b"]);
+    let script = if cfg!(windows) {
+        "ping -n 2 127.0.0.1 >nul& >made-{}.txt echo {}& echo {}"
+    } else {
+        "sleep 1; echo {} > made-{}.txt; echo {}"
+    };
+    let run = ["run", "--each", "1..12", "--threads", "1", "--to", "out", "--"];
+    let job = pool
+        .command("owner", &[&run[..], &shell(script)].concat())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    pool.wait_for(2, "2 pieces in hand");
+    pool.kill("a");
+    let output = job.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let numbers: Vec<String> =
+        text(&output.stdout).lines().map(|line| line.trim().into()).collect();
+    assert_eq!(numbers, (1..=12).map(|item| item.to_string()).collect::<Vec<_>>());
+    assert_eq!(fs::read_dir(pool.folder.join("here/out")).unwrap().count(), 12);
+}
+
+/// A machine that says goodbye takes what its commands started with it.
+#[cfg(unix)]
+#[test]
+fn a_machine_that_is_stopped_leaves_nothing_behind() {
+    let mut pool = Pool::with(&["a"]);
+    let run = ["run", "--"];
+    let script = "echo > started; (sleep 60; true) & sleep 60";
+    let mut job = pool.command("owner", &[&run[..], &shell(script)].concat()).spawn().unwrap();
+    pool.wait_for(1, "1 pieces in hand");
+    let work = pool.folder.join("a/work");
+    let start = Instant::now();
+    while !fs::read_dir(&work)
+        .unwrap()
+        .flatten()
+        .any(|turn| turn.path().join("piece/started").exists())
+    {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(20));
+    }
+    let inside = || {
+        let processes = fs::read_dir("/proc").unwrap().flatten();
+        processes
+            .filter(|process| {
+                fs::read_link(process.path().join("cwd")).is_ok_and(|cwd| cwd.starts_with(&work))
+            })
+            .count()
+    };
+    assert!(!cfg!(target_os = "linux") || inside() >= 2);
+    let (_, mut agent) = pool.programs.pop().unwrap();
+    let stopped = Command::new("kill").arg(agent.id().to_string()).status().unwrap();
+    assert!(stopped.success());
+    agent.wait().unwrap();
+    // It said goodbye, so the coordinator knows at once.
+    assert!(pool.machines()[0].contains("away"));
+    assert!(!cfg!(target_os = "linux") || inside() == 0);
+    job.kill().unwrap();
+    job.wait().unwrap();
+}
+
+#[test]
+fn a_worker_cannot_send_work_and_a_revoked_one_gets_none() {
+    let pool = Pool::with(&["a"]);
+    let refused = pool.command("a", &["run", "--", "whoami"]).output().unwrap();
+    assert!(!refused.status.success());
+    assert!(text(&refused.stderr).contains("may not do that"));
+    assert!(!pool.command("a", &["approve", &pool.key[..8]]).output().unwrap().status.success());
+
+    let key = pool.machines()[0][..8].to_owned();
+    assert!(pool.owner(&["approve", &key, "--sender"]).status.success());
+    let command = [&["run", "--"][..], &shell("echo mine")].concat();
+    let allowed = pool.command("a", &command).output().unwrap();
+    assert_eq!(text(&allowed.stdout).trim(), "mine");
+
+    assert!(pool.owner(&["revoke", &key]).status.success());
+    pool.wait_for(1, "asks to join");
+    assert!(!pool.command("a", &command).output().unwrap().status.success());
+}
+
+#[test]
+fn says_which_piece_failed_and_why() {
+    let pool = Pool::with(&["a"]);
+    let run = ["run", "--each", "3,4", "--retries", "1", "--"];
+    let output = pool.owner(&[&run[..], &shell("exit {}")].concat());
+    assert!(!output.status.success());
+    let errors = text(&output.stderr);
+    assert!(
+        errors.contains("piece 3 failed") && errors.contains("code 3, after 2 tries"),
+        "{errors}"
+    );
+    let output = pool.owner(&["run", "--", "no-such-program"]);
+    assert!(text(&output.stderr).contains("cannot run no-such-program"));
+}

@@ -61,7 +61,7 @@ be tried later on an isolated kernel, against the Rust version.
 between two machines.
 
 - [x] Builds for Linux and Windows from one codebase
-- [ ] Detects NVIDIA, AMD and Intel GPUs
+- [x] Detects NVIDIA, AMD and Intel GPUs
 - [x] Writes one comparable report per machine
 
 **Closes when** one Linux and one Windows machine have both reported.
@@ -89,11 +89,15 @@ under 30 MB of memory for an idle agent.
       loses one frame
 - [x] The last frames left to the fast machines, when a slow one would be late
 - [x] Progress, and a finished sequence at the end
+- [x] Refuses a scene with a simulation that is not baked: its frames would come
+      out wrong, and nobody would know
 - [ ] A video at the end
 - [ ] Machines send each other the scene, instead of all asking the coordinator
 - [x] The next piece is sent before the last one ends, to hide a slow network
 
-**Closes at** 85 % efficiency on a real animation.
+**Closes at** 85 % efficiency on a real animation. Measured with 100 frames in
+EEVEE at 1080p, on two Linux and one Windows machine, one of them four times
+slower than the others: 90 % by the clock, 87 % without counting the start.
 
 ### 3. Mathematics
 

@@ -55,7 +55,8 @@ asks for one at a time.
   the same, some pieces are stopped before the system has to choose what to end, and
   done later or somewhere else.
 - One that uses the graphics card runs alone: the memory of the card is not watched.
-- A machine that dies or loses the network has its pieces done by another.
+- A machine that dies has its pieces done by another. If it only lost the network, it goes
+  on with them, and gives them back when it returns, unless another one ended first.
 - A piece that fails is tried twice more, on another machine if there is one.
 - A file travels once to each machine, however many pieces need it. One of 8 MB or
   more goes in parts, and the machines give them to each other on port 7629. If a
@@ -64,7 +65,8 @@ asks for one at a time.
 - Work runs behind the programs of whoever uses the machine, and none starts on
   battery. `sobras join --when-idle` also waits for the keyboard to rest.
 - `--on laptop,server` uses only those machines, by the names that `sobras machines` gives.
-- If you stop `sobras run`, or the machine with the queue restarts, the job ends.
+- If you stop `sobras run`, or the machine with the queue restarts, the job ends. If it is
+  only the network, `sobras run` has five minutes to come back.
 
 ### Train several models at once
 

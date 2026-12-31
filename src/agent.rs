@@ -622,7 +622,7 @@ impl Agent {
             let count = untold.len().min(MOST_TOLD);
             let news: Vec<_> = untold.drain(..count).collect();
             drop(untold);
-            let (mut exited, mut needs) = (Vec::new(), Vec::new());
+            let (mut exited, mut needs, mut longest) = (Vec::new(), Vec::new(), 0.0_f64);
             let (mut done, mut ended, mut lines) = (Vec::new(), Vec::new(), Vec::new());
             for (turn, news) in news.into_iter().filter(|(turn, _)| self.holds(*turn)) {
                 match news {
@@ -630,6 +630,9 @@ impl Agent {
                     News::Uses(need) => needs.push((turn.id, need)),
                     News::Says(line) => lines.push((turn.id, line)),
                     News::Done(outcome) => {
+                        if let Outcome::Ended { seconds, .. } = outcome {
+                            longest = longest.max(seconds);
+                        }
                         done.push((turn.id, outcome));
                         ended.push(turn);
                     }
@@ -640,7 +643,7 @@ impl Agent {
             }
             let report = Request::Report { exited, needs, lines, done };
             // If it does not get there, the coordinator gives the pieces to others.
-            let _ = self.persist(&ended, || self.timed(|| self.line.ask(&report)));
+            let _ = self.insist(&ended, longest, || self.timed(|| self.line.ask(&report)));
             let mut held = self.held();
             for Turn { id, turn } in ended {
                 if held.get(&id).is_some_and(|hold| hold.turn == turn) {
@@ -651,13 +654,24 @@ impl Agent {
     }
 
     /// Tries again what fails, while any of these pieces is still wanted.
-    fn persist<T>(&self, turns: &[Turn], mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
-        let mut tries = 0;
+    fn persist<T>(&self, turns: &[Turn], attempt: impl FnMut() -> Result<T>) -> Result<T> {
+        self.insist(turns, 0.0, attempt)
+    }
+
+    /// The same, for as long as it took to do what would be lost.
+    fn insist<T>(
+        &self,
+        turns: &[Turn],
+        seconds: f64,
+        mut attempt: impl FnMut() -> Result<T>,
+    ) -> Result<T> {
+        let (mut tries, start) = (0, Instant::now());
         loop {
             tries += 1;
+            let go_on = tries < PERSISTENCE || start.elapsed().as_secs_f64() < seconds;
             match attempt() {
-                Err(_) if tries < PERSISTENCE && turns.iter().any(|turn| self.holds(*turn)) => {
-                    thread::sleep(Duration::from_millis(200 * tries));
+                Err(_) if go_on && turns.iter().any(|turn| self.holds(*turn)) => {
+                    thread::sleep(Duration::from_millis(200 * tries.min(PERSISTENCE)));
                 }
                 result => return result,
             }
@@ -721,7 +735,7 @@ impl Agent {
             .map(|(name, path)| Ok((Named { name, blob: blob_of(&path)? }, path)))
             .collect::<Result<Vec<_>>>()?;
         let files = made.iter().map(|(file, path)| (&file.blob, path.as_path()));
-        self.persist(&[turn], || self.line.put_missing(files.clone()))
+        self.insist(&[turn], seconds, || self.line.put_missing(files.clone()))
             .map_err(|error| format!("cannot send the files: {error}"))?;
         let [output, errors] = printed.map(|path| self.printed(turn, &path));
         let files = made.into_iter().map(|(file, _)| file).collect();

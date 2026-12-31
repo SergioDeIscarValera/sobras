@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::id::{Hash, Key};
+use crate::items::Items;
 use crate::store::{Blob, Named};
 
 pub const PORT: u16 = 7628;
@@ -21,7 +22,7 @@ pub struct Machine {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Job {
     pub command: Vec<String>,
-    pub items: Vec<String>,
+    pub items: Items,
     pub inputs: Vec<Named>,
     /// Threads of a machine that each piece takes, or all of them.
     pub threads: Option<usize>,

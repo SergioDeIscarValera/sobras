@@ -153,8 +153,11 @@ same one with several seeds. Their weights never cross the network while they le
       different age and precision labelled 77.0 rows a second together, and 76.0 adding
       what each one does alone. Of the 20 likeliest tokens of a row they agree on 19
 - [x] A machine that loses the network for a while goes on with its training
-- [ ] One training on several machines, that agree only now and then. To be measured
-      before it is promised: the network carries in seconds what a card does in one
+- [ ] One training on several machines, that agree only now and then. A first try, with
+      two workers imitated on one card that did half of the steps each and averaged
+      8 times, was right in 426 of 600 questions, and the usual training in 441, with a
+      loss of 0.710 against 0.675. It would take half the time and is worse, so it is
+      not promised. Tried once, and with one setting
 
 **Closes when** the trainings of a real project, shared out, give the same quality as on
 the machine that did them alone, at 85 % efficiency.

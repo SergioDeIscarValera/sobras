@@ -41,6 +41,8 @@ pub struct Order {
     /// Whether a machine may do two pieces at once.
     pub pairs: bool,
     pub retries: u32,
+    /// The part of what each machine does that another one does too.
+    pub check: f64,
 }
 
 /// Reads a list of items: `1..100`, `01..100`, `a,b,c` or `@file`, one a line.
@@ -148,6 +150,11 @@ struct Desk<'a> {
     again: u32,
     /// Pieces and seconds of work of each machine.
     hosts: BTreeMap<String, (usize, f64)>,
+    /// Pieces that two machines did, those that no other could, and how many
+    /// each machine did wrong.
+    checked: usize,
+    unchecked: usize,
+    wrong: BTreeMap<String, usize>,
 }
 
 impl Desk<'_> {
@@ -195,6 +202,14 @@ impl Desk<'_> {
         let name = if item.is_empty() { "it".into() } else { format!("piece {item}") };
         self.taken += 1;
         self.again += finished.tries.saturating_sub(1);
+        if let Some(checked) = &finished.checked {
+            let count = if checked.by.is_some() { &mut self.checked } else { &mut self.unchecked };
+            *count += 1;
+            for host in &checked.wrong {
+                *self.wrong.entry(host.clone()).or_default() += 1;
+                eprintln!("{name}: {host} gave a result, and two others gave another");
+            }
+        }
         match &finished.result {
             Ok(Outcome::Ended { code, output, errors, seconds, .. }) => {
                 let host = finished.host.clone().unwrap_or_default();
@@ -255,6 +270,7 @@ fn send(line: &Line, order: Order) -> Result<(u64, Items)> {
         warm: order.warm,
         pairs: order.pairs,
         retries: order.retries,
+        check: order.check,
     };
     let request = Request::Submit(job);
     let Reply::Job(number) = line.ask(&request)? else { return Err(surprise()) };
@@ -303,6 +319,9 @@ pub fn run(line: Arc<Line>, order: Order) -> Result<bool> {
         failed: 0,
         again: 0,
         hosts: BTreeMap::new(),
+        checked: 0,
+        unchecked: 0,
+        wrong: BTreeMap::new(),
     };
     let terminal = std::io::stderr().is_terminal();
     // What is printed comes in the order of the items, not in that of the machines.
@@ -359,7 +378,11 @@ pub fn run(line: Arc<Line>, order: Order) -> Result<bool> {
     if total > 1 {
         summary(&desk, split, start.elapsed().as_secs_f64());
     }
-    Ok(desk.failed == 0)
+    for (host, count) in &desk.wrong {
+        eprintln!("{host} was wrong in {count} of the pieces that another machine did too.");
+        eprintln!("What it did alone may be wrong as well: do it again with --on and the others");
+    }
+    Ok(desk.failed == 0 && desk.wrong.is_empty())
 }
 
 fn summary(desk: &Desk, split: Option<Span>, seconds: f64) {
@@ -372,6 +395,12 @@ fn summary(desk: &Desk, split: Option<Span>, seconds: f64) {
     eprintln!("{total} pieces in {seconds:.1} s, for {work:.1} s of work");
     for (host, (pieces, seconds)) in &desk.hosts {
         eprintln!("  {host}: {pieces} pieces, {seconds:.1} s");
+    }
+    if desk.checked + desk.unchecked > 0 {
+        eprintln!("  {} pieces were done by two machines, to compare", desk.checked);
+    }
+    if desk.unchecked > 0 {
+        eprintln!("  {} more had to be, and there was no other machine", desk.unchecked);
     }
     if desk.again > 0 {
         eprintln!("  {} failures were tried again", desk.again);

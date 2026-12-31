@@ -64,6 +64,8 @@ pub struct Job {
     pub pairs: bool,
     /// How many more times a piece that fails is tried.
     pub retries: u32,
+    /// The part of what each machine does that another one does too, to compare.
+    pub check: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -122,6 +124,16 @@ pub struct Finished {
     pub host: Option<String>,
     pub tries: u32,
     pub result: Result<Outcome, String>,
+    /// If another machine had to do it too.
+    pub checked: Option<Checked>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checked {
+    /// The machine that gave the same, if there was another one to ask.
+    pub by: Option<String>,
+    /// Those that gave something else.
+    pub wrong: Vec<String>,
 }
 
 impl Finished {

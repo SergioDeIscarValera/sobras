@@ -196,6 +196,7 @@ pub fn run(line: Arc<Line>, shot: Shot) -> Result<bool> {
         warm: false,
         pairs: false,
         retries: shot.retries,
+        check: 0.0,
     };
     let scene = match here.get(&version) {
         Some(blender) => look_here(blender, order("look"))?,

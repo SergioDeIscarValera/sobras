@@ -74,7 +74,8 @@ impl fmt::Display for Number {
     fn fmt(&self, to: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Self::Whole(whole) => write!(to, "{whole}"),
-            Self::Real(..) => write!(to, "{}", self.value()),
+            // With its point even if it is whole, so that nobody takes it for exact.
+            Self::Real(..) => write!(to, "{:?}", self.value()),
         }
     }
 }
@@ -140,7 +141,7 @@ mod tests {
         let texts = ["3 -1\n0.5\n", "4 7\n0.25\n", "1 2\n1\n"];
         assert_eq!(all(Join::Sum, &texts).unwrap(), "8 8\n1.75\n");
         assert_eq!(all(Join::Min, &texts).unwrap(), "1 -1\n0.25\n");
-        assert_eq!(all(Join::Max, &texts).unwrap(), "4 7\n1\n");
+        assert_eq!(all(Join::Max, &texts).unwrap(), "4 7\n1.0\n");
     }
 
     #[test]
@@ -149,7 +150,7 @@ mod tests {
         assert_eq!(all(Join::Sum, &[&large, &large]).unwrap(), "36893488147419103230\n");
         let most = i128::MAX.to_string();
         assert!(all(Join::Sum, &[&most, "1"]).is_err());
-        assert_eq!(all(Join::Sum, &["1e100", "1.0", "-1e100"]).unwrap(), "1\n");
+        assert_eq!(all(Join::Sum, &["1e100", "1.0", "-1e100"]).unwrap(), "1.0\n");
         assert_eq!(all(Join::Sum, &["inf", "1.5"]).unwrap(), "inf\n");
         assert_eq!(all(Join::Min, &["1", "NaN", "0.5"]).unwrap(), "NaN\n");
     }

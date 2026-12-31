@@ -154,6 +154,9 @@ struct Run {
     /// How many more times to try a piece that fails
     #[arg(long, default_value_t = 2)]
     retries: u32,
+    /// Do this part of the work, from 0 to 100, on two machines, and compare what they give
+    #[arg(long, value_name = "PERCENT", value_parser = part, default_value = "0", hide_default_value = true)]
+    check: f64,
     /// The command, with {} where the item goes
     #[arg(last = true, required = true)]
     command: Vec<String>,
@@ -174,6 +177,18 @@ struct Compute {
     /// How many more times to try a piece that fails
     #[arg(long, default_value_t = 2)]
     retries: u32,
+    /// Do this part of the work, from 0 to 100, on two machines, and compare what they give
+    #[arg(long, value_name = "PERCENT", value_parser = part, default_value = "0", hide_default_value = true)]
+    check: f64,
+}
+
+/// Reads a percentage.
+fn part(text: &str) -> Result<f64> {
+    let percent = text.trim_end_matches('%').parse::<f64>()?;
+    if !(0.0..=100.0).contains(&percent) {
+        return Err("it goes from 0 to 100".into());
+    }
+    Ok(percent / 100.0)
 }
 
 #[derive(Args)]
@@ -303,11 +318,12 @@ fn run(cli: Cli) -> Result<bool> {
                 warm: run.warm,
                 pairs: false,
                 retries: run.retries,
+                check: run.check,
             };
             return submit::run(Arc::new(line()?), order);
         }
-        Command::Compute(Compute { kernel, range, join, on, retries }) => {
-            let search = Search { kernel, range, join, hosts: on, retries };
+        Command::Compute(Compute { kernel, range, join, on, retries, check }) => {
+            let search = Search { kernel, range, join, hosts: on, retries, check };
             return kernel::run(Arc::new(line()?), search);
         }
         Command::Kernel { kernel, join } => kernel::work(&kernel, join)?,

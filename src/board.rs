@@ -59,12 +59,15 @@ struct Held {
     order: u64,
     /// None once its command ended.
     threads: usize,
+    /// Whether they are the same for all those of its job.
+    shared: bool,
 }
 
 impl Seat {
     /// The threads that its pieces need. More than it has, if some wait.
     fn load(&self) -> usize {
-        self.holding.values().map(|held| held.threads).sum()
+        let each = self.holding.iter().map(|(id, held)| (id.job, held.shared, held.threads));
+        once(each).sum()
     }
 
     /// The pieces of these that have not ended, waiting or not.
@@ -146,6 +149,9 @@ impl Work {
         if let Some(threads) = self.job.threads {
             return threads.clamp(1, all);
         }
+        if self.job.lanes > 0 {
+            return all;
+        }
         if seat.paired == Some(number) {
             return (all / 2).max(1);
         }
@@ -155,6 +161,9 @@ impl Work {
 
     /// The pieces that a machine can do at once.
     fn at_once(&self, number: u64, key: &Key, seat: &Seat) -> usize {
+        if self.job.lanes > 0 {
+            return self.job.lanes;
+        }
         let threads = seat.machine.threads / self.threads_in(number, key, seat);
         let memory = seat.room.checked_div(self.memory).unwrap_or(u64::MAX) as usize;
         let most = self.most.get(key).map_or(usize::MAX, |(most, _)| *most);
@@ -651,7 +660,8 @@ impl Board {
             }
             let threads = work.threads_in(number, &key, seat);
             let full = || seat.active(number) >= work.at_once(number, &key, seat);
-            if !early && (threads > free || full()) {
+            let joins = work.job.lanes > 0 && seat.active(number) > 0;
+            if !early && (threads > free && !joins || full()) {
                 // Later jobs wait too, or small ones would keep this one out for ever.
                 return None;
             }
@@ -707,9 +717,10 @@ impl Board {
                 env: work.job.env.clone(),
                 skip: work.job.skip.clone(),
                 follow: work.job.follow,
+                shared: work.job.lanes > 0,
             };
             let seat = self.seats.get_mut(&key)?;
-            seat.holding.insert(id, Held { order: seat.given, threads });
+            seat.holding.insert(id, Held { order: seat.given, threads, shared: piece.shared });
             seat.given += 1;
             seat.ended.remove(&id);
             return Some(piece);
@@ -969,6 +980,23 @@ impl Board {
     }
 }
 
+/// What pieces take, with their job: those that share a command take it once.
+pub fn once<T: Copy + Default + Ord>(
+    pieces: impl Iterator<Item = (u64, bool, T)>,
+) -> impl Iterator<Item = T> {
+    let mut shared = HashMap::<u64, T>::new();
+    let mut each = Vec::new();
+    for (job, shares, takes) in pieces {
+        if shares {
+            let most = shared.entry(job).or_default();
+            *most = takes.max(*most);
+        } else {
+            each.push(takes);
+        }
+    }
+    each.into_iter().chain(shared.into_values())
+}
+
 /// The machines that can do a job.
 fn able(seats: &HashMap<Key, Seat>, work: &Work) -> impl Iterator<Item = Key> {
     let able = seats.iter().filter(|(key, seat)| fits(work, key, &seat.machine));
@@ -1046,6 +1074,7 @@ mod tests {
             env: Vec::new(),
             skip: Vec::new(),
             follow: false,
+            lanes: 0,
         }
     }
 
@@ -1112,6 +1141,24 @@ mod tests {
         assert!(next(&mut board, A).is_none());
         board.exited(A, held[1]);
         assert_eq!(next(&mut board, A).unwrap().threads, 8);
+    }
+
+    #[test]
+    fn pieces_that_share_a_command_take_the_machine_once() {
+        let (mut board, now) = pair();
+        board.submit(Job { lanes: 3, warm: true, ..job(5, None) }, now);
+        board.submit(job(1, None), now);
+        let first = load(&mut board, A);
+        assert!(first.len() == 3 && first.iter().all(|piece| piece.threads == 8 && piece.shared));
+        assert_eq!(board.seats[&A].load(), 8);
+        // Another as soon as one ends, and nothing of other jobs beside them.
+        board.done(A, first[1].id, ended(0));
+        assert_eq!(load(&mut board, A).len(), 1);
+        board.done(A, first[0].id, ended(0));
+        assert_eq!(load(&mut board, A).len(), 1);
+        board.done(A, first[2].id, ended(0));
+        assert!(load(&mut board, A).is_empty());
+        assert_eq!(load(&mut board, B).len(), 1);
     }
 
     const GIB: u64 = 1 << 30;

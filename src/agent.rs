@@ -12,6 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::Result;
+use crate::board::once;
 use crate::channel::{Channel, Host};
 use crate::id::Hash;
 use crate::identity::Identity;
@@ -20,12 +21,12 @@ use crate::line::{Line, Pool, accepted, ask, is_network, surprise};
 use crate::need::{Gauge, Memory, Need, Spent, spare};
 use crate::pair::{self, Pair, Then};
 use crate::process::{self, Group};
-use crate::programs::{Programs, SOBRAS, VERSION};
+use crate::programs::{Programs, SOBRAS, VERSION, variable};
 use crate::protocol::{Machine, Outcome, PORT, Piece, PieceId, Printed, Reply, Request};
 use crate::share::{self, LARGE, Share};
 use crate::store::{Blob, Named, Store, blob_of, inside, matches, walk};
 use crate::swarm::Neighbour;
-use crate::warm::Warm;
+use crate::warm::{Told, Warm};
 
 /// Where what a piece prints is kept, in its folder.
 const OUTPUT: &str = "output";
@@ -83,8 +84,10 @@ pub struct Agent {
     held: Mutex<HashMap<PieceId, Hold>>,
     turns: AtomicU64,
     hands: Mutex<Hands>,
-    /// Commands that stay open, while they have no piece.
-    warm: Mutex<Vec<Warm>>,
+    /// Commands that stay open, while they have no piece or can take another.
+    warm: Mutex<Vec<Arc<Warm>>>,
+    /// Pieces that share a command wait here for the first one to open it.
+    opening: Mutex<()>,
     /// Whether two pieces at once are worth it in the job in hand, and how many
     /// open commands have one now.
     pair: Mutex<Pair>,
@@ -114,6 +117,8 @@ pub struct Agent {
 struct Hold {
     turn: u64,
     group: Option<Group>,
+    /// Whether its command does others of its job at the same time.
+    shared: bool,
 }
 
 /// A piece, this time.
@@ -133,23 +138,25 @@ struct Hands {
 
 impl Hands {
     fn threads(&self) -> usize {
-        self.running.values().map(|run| run.threads).sum()
+        once(self.running.values().map(|run| (run.id.job, run.shared, run.threads))).sum()
     }
 
     fn memory(&self) -> u64 {
-        self.running.values().map(|run| run.memory).sum()
+        once(self.running.values().map(|run| (run.id.job, run.shared, run.memory))).sum()
     }
 
     /// The memory that they take now, as far as it was seen.
     fn taken(&self) -> u64 {
         let seen = |run: &Run| if run.looked.is_some() { run.need.memory } else { run.memory };
-        self.running.values().map(seen).sum()
+        once(self.running.values().map(|run| (run.id.job, run.shared, seen(run)))).sum()
     }
 }
 
 /// A command that runs, or that is about to.
 struct Run {
     id: PieceId,
+    /// Whether its command does others of its job at the same time.
+    shared: bool,
     threads: usize,
     /// What it uses, or what others of its job did.
     memory: u64,
@@ -287,6 +294,7 @@ impl Agent {
             turns: AtomicU64::new(0),
             hands: Mutex::default(),
             warm: Mutex::default(),
+            opening: Mutex::default(),
             pair: Mutex::new(Pair::new(0)),
             telling: AtomicUsize::new(0),
             room: AtomicU64::new(available.saturating_sub(spare(total))),
@@ -382,7 +390,7 @@ impl Agent {
                 }
                 paused = reason;
             }
-            self.cool(|warm| warm.used.elapsed() < WARMTH);
+            self.cool(|warm| Arc::strong_count(warm) > 1 || warm.idle() < WARMTH);
             let holding = self.held().keys().copied().collect();
             let trip = self.trip.load(Ordering::Relaxed) as f64 / 1e6;
             let paired = self.pair().job();
@@ -394,7 +402,8 @@ impl Agent {
                     drop.iter().for_each(|id| self.drop_piece(id));
                     for piece in pieces {
                         let turn = self.turns.fetch_add(1, Ordering::Relaxed);
-                        self.held().insert(piece.id, Hold { turn, group: None });
+                        self.held()
+                            .insert(piece.id, Hold { turn, group: None, shared: piece.shared });
                         self.hands().waiting.push_back((piece, turn));
                     }
                     self.start_waiting();
@@ -420,8 +429,10 @@ impl Agent {
             }
             let threads = piece.threads.min(self.machine.threads);
             let room = self.room.load(Ordering::Relaxed);
+            let mut running = hands.running.values();
+            let joins = piece.shared && running.any(|run| run.id.job == piece.id.job);
             // Alone it always starts: nobody could make more room for it.
-            if !hands.running.is_empty()
+            if !(hands.running.is_empty() || joins)
                 && (threads + hands.threads() > self.machine.threads
                     || piece.memory + hands.memory() > room)
             {
@@ -430,6 +441,7 @@ impl Agent {
             }
             let run = Run {
                 id: piece.id,
+                shared: piece.shared,
                 threads,
                 memory: piece.memory,
                 measured: piece.measured,
@@ -496,14 +508,17 @@ impl Agent {
         news.into_iter().for_each(|(turn, news)| self.tell(turn, news));
     }
 
-    /// The commands that run, with their turn. The last one to start goes last.
+    /// The commands that run, with their turn: of those with several pieces, the first.
+    /// The last one to start goes last.
     fn groups(&self) -> Vec<(u64, PieceId, Group)> {
         let turns: Vec<_> =
             self.hands().running.iter().map(|(turn, run)| (*turn, run.id)).collect();
         let held = self.held();
+        let mut shared = HashSet::new();
         let group = |(turn, id): (u64, PieceId)| {
             let hold = held.get(&id).filter(|hold| hold.turn == turn)?;
-            Some((turn, id, hold.group.clone()?))
+            let group = hold.group.clone()?;
+            (!hold.shared || shared.insert(id.job)).then_some((turn, id, group))
         };
         turns.into_iter().filter_map(group).collect()
     }
@@ -532,14 +547,14 @@ impl Agent {
 
     /// Stops what it takes to get memory back. Returns whether there was what to stop.
     fn relieve(&self, total: u64) -> bool {
-        let mut open = false;
-        self.cool(|_| {
-            open = true;
-            false
-        });
-        if open {
+        let mut open = self.opened();
+        let count = open.len();
+        // Those that others have too are at work.
+        open.retain(|warm| Arc::strong_count(warm) > 1);
+        if open.len() < count {
             return true;
         }
+        drop(open);
         let (turns, groups): (Vec<_>, Vec<_>) =
             self.groups().into_iter().map(|(turn, _, group)| (turn, group)).unzip();
         let used: Vec<u64> = Group::spent_by(&groups).iter().map(|spent| spent.memory).collect();
@@ -555,7 +570,9 @@ impl Agent {
             if back >= enough || (count > 1 && stopped.len() == count - 1) {
                 break;
             }
-            self.squeezed().insert(turns[at], (largest, count == 1));
+            for turn in self.beside(turns[at]) {
+                self.squeezed().insert(turn, (largest, count == 1));
+            }
             groups[at].end();
             back += used[at];
             stopped.push(turns[at]);
@@ -571,19 +588,41 @@ impl Agent {
         true
     }
 
+    /// The pieces that are in the same command as this one, and this one.
+    fn beside(&self, turn: u64) -> Vec<u64> {
+        let held = self.held();
+        let job = held.iter().find(|(_, hold)| hold.turn == turn && hold.shared);
+        let job = job.map(|(id, _)| id.job);
+        let with = |id: &PieceId, hold: &Hold| Some(id.job) == job && hold.group.is_some();
+        let turns = held.iter().filter(|(id, hold)| hold.turn == turn || with(id, hold));
+        turns.map(|(_, hold)| hold.turn).collect()
+    }
+
     fn squeezed(&self) -> MutexGuard<'_, HashMap<u64, (u64, bool)>> {
         self.squeezed.lock().expect("the list is never left broken")
     }
 
     fn drop_piece(&self, id: &PieceId) {
-        if let Some(Hold { group: Some(group), .. }) = self.held().remove(id) {
-            group.end();
+        let mut held = self.held();
+        let Some(Hold { group: Some(group), shared, .. }) = held.remove(id) else { return };
+        // The others that it has are still wanted.
+        if shared && held.keys().any(|other| other.job == id.job) {
+            return;
         }
+        drop(held);
+        if shared {
+            self.cool(|warm| warm.job != id.job);
+        }
+        group.end();
     }
 
-    /// Ends the open commands without a piece that do not pass.
-    fn cool(&self, keep: impl FnMut(&mut Warm) -> bool) {
-        self.warm.lock().expect("the list is never left broken").retain_mut(keep);
+    fn opened(&self) -> MutexGuard<'_, Vec<Arc<Warm>>> {
+        self.warm.lock().expect("the list is never left broken")
+    }
+
+    /// Ends the open commands that do not pass, once they have no piece.
+    fn cool(&self, keep: impl FnMut(&Arc<Warm>) -> bool) {
+        self.opened().retain(keep);
     }
 
     fn drop_all(&self) {
@@ -700,7 +739,7 @@ impl Agent {
                 let pipes = [Stdio::null(), output, errors];
                 let command = self.command(piece)?;
                 let running =
-                    process::start(&command, &folder, &piece.env, piece.threads, pipes)
+                    process::start(&command, &folder, &self.env(piece), piece.threads, pipes)
                         .map_err(|error| format!("cannot run {}: {error}", piece.command[0]))?;
                 self.grip(turn, Some(running.group()));
                 self.begin(turn, 0.0, false);
@@ -746,11 +785,15 @@ impl Agent {
 
     /// Notes what to end if a piece is no longer wanted, or ends it now if it is late.
     fn grip(&self, turn: Turn, group: Option<Group>) -> bool {
-        match self.held().get_mut(&turn.id) {
+        let mut held = self.held();
+        // Others may be in the same command.
+        let shared = held.iter().any(|(id, hold)| hold.shared && id.job == turn.id.job);
+        match held.get_mut(&turn.id) {
             Some(hold) if hold.turn == turn.turn => {
                 hold.group = group;
                 true
             }
+            _ if shared => false,
             _ => {
                 group.iter().for_each(Group::end);
                 false
@@ -777,67 +820,72 @@ impl Agent {
     ) -> Result<(i32, f64, Option<Need>)> {
         // Two that shared the machine are one too many when a piece takes it whole.
         self.cool(|warm| warm.threads >= piece.threads);
-        let open = self.warm.lock().expect("the list is never left broken").pop();
-        let (mut warm, fresh) = match open {
-            Some(warm) => (warm, false),
+        let alone = piece.shared.then(|| self.opening.lock().expect("it holds nothing"));
+        if !self.holds(turn) {
+            return Err("it was no longer wanted".into());
+        }
+        let open = if piece.shared { self.opened().last().cloned() } else { self.opened().pop() };
+        let fresh = open.is_none();
+        let warm = match open {
+            Some(warm) => warm,
             None => {
                 let scratch = Scratch(self.work.join(format!("{}-warm", turn.turn)));
                 let place = scratch.0.join("piece");
                 fs::create_dir_all(&place)?;
                 self.furnish(turn, piece, &place)?;
-                let (job, command, env) = (piece.id.job, self.command(piece)?, piece.env.clone());
+                let (job, command, env) = (piece.id.job, self.command(piece)?, self.env(piece));
                 let warm = Warm::start(job, command, place, env, piece.threads, scratch);
-                (warm.map_err(|error| format!("cannot run {}: {error}", piece.command[0]))?, true)
+                Arc::new(warm.map_err(|error| format!("cannot run {}: {error}", piece.command[0]))?)
             }
         };
         self.grip(turn, Some(warm.group()));
-        let mut ready = Ok(());
+        let mut ready = Ok(0.0);
         if fresh {
             self.begin(turn, 0.0, true);
             ready = warm.ready(&mut output)?;
-            self.begin(turn, warm.spent(), false);
+            self.begin(turn, *ready.as_ref().unwrap_or(&0.0), false);
         }
+        if piece.shared && fresh && ready.is_ok() {
+            self.opened().push(warm.clone());
+        }
+        drop(alone);
         // Loading is not part of what a piece takes: it is done once.
-        let start = Instant::now();
         let others = self.telling.fetch_add(1, Ordering::Relaxed);
-        let ended = match ready {
-            Ok(()) => warm.work(item, folder, &mut output),
-            Err(code) => Ok(Err(code)),
-        };
+        let told = ready.map(|_| warm.work(item, folder, piece.shared, &mut output));
         let still = self.telling.fetch_sub(1, Ordering::Relaxed) - 1;
-        let (ended, seconds) = (ended?, start.elapsed().as_secs_f64());
+        let told = told.unwrap_or_else(|code| Ok(Told::ended(code)))?;
         if piece.pairs {
             let others = (others == still).then_some(others);
-            busy.agent.compare(&warm, ended == Ok(0), others, seconds);
+            busy.agent.compare(&warm, &told, others);
         }
-        let need = if ended.is_ok() { warm.count(seconds) } else { None };
-        if let Ok(0) = ended {
+        if let Ok(0) = told.code {
             // Only what it said that is for whoever asked.
             output.set_len(0)?;
             output.rewind()?;
-            output.write_all(warm.said())?;
+            output.write_all(&told.said)?;
         } else {
             std::io::copy(&mut File::open(&warm.errors)?, &mut errors)?;
         }
         // From here on it works for another piece, whatever happens to this one.
         // If this one was no longer wanted, the command was ended with it.
-        if ended.is_ok() && self.grip(turn, None) {
-            self.warm.lock().expect("the list is never left broken").push(warm);
+        if told.code.is_err() {
+            self.opened().retain(|open| !Arc::ptr_eq(open, &warm));
+        } else if self.grip(turn, None) && !piece.shared {
+            self.opened().push(warm);
         }
-        let code = ended.unwrap_or_else(|code| code);
-        Ok((code, seconds, need))
+        Ok((told.code.unwrap_or_else(|code| code), told.seconds, told.need))
     }
 
     /// Learns from a piece whether two at once are worth it.
-    fn compare(self: &Arc<Self>, warm: &Warm, well: bool, others: Option<usize>, seconds: f64) {
+    fn compare(self: &Arc<Self>, warm: &Warm, told: &Told, others: Option<usize>) {
         let mut pair = self.pair();
         if !pair.is_for(warm.job) {
             *pair = Pair::new(warm.job);
         }
-        if !well {
+        if told.code != Ok(0) {
             pair.trouble();
-        } else if let (Some(others), true) = (others, warm.count > 0)
-            && let Then::Ask { slower } = pair.note(others, seconds)
+        } else if let (Some(others), true) = (others, told.known)
+            && let Then::Ask { slower } = pair.note(others, told.seconds)
         {
             let (agent, job, group) = (self.clone(), warm.job, warm.group());
             thread::spawn(move || {
@@ -861,6 +909,14 @@ impl Agent {
             *first = path.ok_or("it is not the version that was asked for")?.into();
         }
         Ok(command)
+    }
+
+    /// The variables of a piece, and where the programs are that have a name here.
+    fn env(&self, piece: &Piece) -> Vec<(String, String)> {
+        let named = self.programs.iter().filter_map(|(name, versions)| {
+            Some((variable(name), versions.get("")?.to_str()?.to_owned()))
+        });
+        named.chain(piece.env.iter().cloned()).collect()
     }
 
     /// Puts the files of a piece where its command will look for them.

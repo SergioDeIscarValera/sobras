@@ -13,6 +13,7 @@ pub mod join;
 pub mod kernel;
 pub mod limits;
 pub mod line;
+pub mod model;
 pub mod need;
 pub mod pair;
 pub mod process;

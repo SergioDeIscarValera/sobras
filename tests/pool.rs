@@ -359,6 +359,87 @@ fn a_command_that_stays_open_may_leave_its_pieces_to_others() {
     assert_eq!(one.parse::<u32>().unwrap() * 2, two.parse::<u32>().unwrap());
 }
 
+/// With a server that says what the one of llama.cpp would: the program that a machine
+/// starts only tells where to listen, and this test answers there.
+#[cfg(unix)]
+#[test]
+fn asks_a_model_and_gives_the_answers_in_order() {
+    use std::os::unix::fs::PermissionsExt;
+    const SLOTS: usize = 4;
+    let mut pool = Pool::with(&["a"]);
+    pool.kill("a");
+    let (program, told) = (pool.folder.join("llama"), pool.folder.join("port"));
+    let script = format!(
+        "#!/bin/sh\nwhile [ $1 != --port ]; do shift; done\necho $2 >> {}\nexec sleep 60\n",
+        told.display()
+    );
+    fs::write(&program, script).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    pool.join("a", &["--program", &format!("llama={}", program.display())]);
+    pool.wait_for(1, "idle");
+    fs::write(pool.folder.join("here/model.gguf"), "a model").unwrap();
+    let questions: String = (0..60).map(|number| format!("question {number}\n\n")).collect();
+    fs::write(pool.folder.join("here/questions"), questions + "refused\n").unwrap();
+
+    let most = Arc::new(AtomicU32::new(0));
+    let (seen, at) = (most.clone(), told.clone());
+    thread::spawn(move || {
+        let port = loop {
+            match fs::read_to_string(&at).ok().and_then(|port| port.trim().parse::<u16>().ok()) {
+                Some(port) => break port,
+                None => thread::sleep(Duration::from_millis(10)),
+            }
+        };
+        let now = Arc::new(AtomicU32::new(0));
+        for socket in TcpListener::bind(("127.0.0.1", port)).unwrap().incoming() {
+            let (mut socket, now, seen) = (socket.unwrap(), now.clone(), seen.clone());
+            thread::spawn(move || {
+                let mut from = BufReader::new(socket.try_clone().unwrap());
+                let (mut line, mut size) = (String::new(), 0);
+                while from.read_line(&mut line).unwrap() > 2 {
+                    if let Some(length) = line.strip_prefix("Content-Length: ") {
+                        size = length.trim().parse().unwrap();
+                    }
+                    line.clear();
+                }
+                let mut body = vec![0; size];
+                from.read_exact(&mut body).unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let (mut code, mut answer) = (200, serde_json::json!({}));
+                if let Some(question) = body["messages"][0]["content"].as_str() {
+                    seen.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    // The first ones end last.
+                    let turn = u64::from(question.bytes().last().unwrap() - b'0');
+                    thread::sleep(Duration::from_millis(60 - turn));
+                    now.fetch_sub(1, Ordering::SeqCst);
+                    let message = serde_json::json!({ "content": format!("to {question}") });
+                    answer = serde_json::json!({
+                        "choices": [{ "message": message, "finish_reason": "stop" }],
+                        "usage": { "completion_tokens": 2 },
+                    });
+                    if question == "refused" {
+                        (code, answer) = (400, serde_json::json!({"error": {"message": "no"}}));
+                    }
+                }
+                write!(socket, "HTTP/1.1 {code} It\r\n\r\n{answer}").unwrap();
+            });
+        }
+    });
+    let slots = SLOTS.to_string();
+    let output = pool.owner(&["ask", "model.gguf", "questions", "--at-once", &slots]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let answers: Vec<serde_json::Value> =
+        text(&output.stdout).lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(answers.len(), 61);
+    for (number, answer) in answers[..60].iter().enumerate() {
+        assert_eq!(answer["answer"], format!("to question {number}"));
+    }
+    assert_eq!(answers[60], serde_json::json!({ "error": "no" }));
+    // All its slots were in use, and one server answered every piece.
+    assert_eq!(most.load(Ordering::SeqCst), SLOTS as u32);
+    assert_eq!(fs::read_to_string(told).unwrap().lines().count(), 1);
+}
+
 /// With a program that says what Blender would, because CI has none.
 #[cfg(unix)]
 #[test]

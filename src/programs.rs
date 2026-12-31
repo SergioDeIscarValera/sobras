@@ -15,6 +15,11 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// whoever uses the machine gave a name to has no version.
 pub type Programs = BTreeMap<String, BTreeMap<String, PathBuf>>;
 
+/// The variable that tells a command where the program of this name is.
+pub fn variable(name: &str) -> String {
+    format!("SOBRAS_PROGRAM_{}", name.to_uppercase())
+}
+
 /// Reads `name=/where/it/is`. It has to be there, or each piece would find out.
 pub fn named(text: &str) -> Result<(String, PathBuf)> {
     let (name, path) = text.split_once('=').ok_or("it goes as name=/path/to/program")?;

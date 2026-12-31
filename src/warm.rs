@@ -7,16 +7,22 @@
 //! prints a line for whoever asked. What else it prints is kept only if something
 //! goes wrong. In place of being ready, `@sobras unable why` leaves the pieces for
 //! other machines.
+//!
+//! A program that does several pieces at once is told each as soon as there is one,
+//! with a number: `{"id": 3, "item": "7", "folder": "/where/to/leave/files"}`. It
+//! answers in any order, with `@sobras {"id": 3, "code": 0, "print": "42\n"}`.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, ChildStdout, Stdio};
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::agent::Scratch;
 use crate::need::{Gauge, Need, Spent};
@@ -28,31 +34,83 @@ const UNABLE: &str = "unable ";
 
 #[derive(Serialize)]
 struct Task<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<u64>,
     item: &'a str,
     folder: &'a Path,
+}
+
+/// What a program that does several says of one.
+#[derive(Deserialize)]
+struct Answer {
+    id: u64,
+    code: i32,
+    #[serde(default)]
+    print: String,
 }
 
 pub struct Warm {
     pub job: u64,
     pub threads: usize,
+    /// Where its errors are.
+    pub errors: PathBuf,
+    group: Group,
+    to: Mutex<ChildStdin>,
+    /// Only one piece reads, and what is for others it leaves in `state`.
+    from: Mutex<BufReader<ChildStdout>>,
+    ended: Mutex<Receiver<io::Result<(i32, Spent)>>>,
+    state: Mutex<State>,
+    /// Rings when there is an answer, or nobody reads.
+    bell: Condvar,
+    _scratch: Scratch,
+}
+
+struct State {
+    /// Whether somebody reads what it says.
+    reading: bool,
+    /// The number of the next piece.
+    next: u64,
+    /// Answers that their piece has not taken yet.
+    answers: HashMap<u64, (i32, Vec<u8>)>,
+    /// The code it ended with.
+    ended: Option<i32>,
     /// Pieces it did. The first one takes longer.
-    pub count: u32,
+    count: u32,
     /// The processor it had spent when it was last looked at, the seconds it
     /// worked since then, and how many are enough to look again.
     cpu: f64,
     busy: f64,
     enough: f64,
     /// When it did its last piece.
-    pub used: Instant,
-    /// Where its errors are.
-    pub errors: PathBuf,
-    group: Group,
-    to: ChildStdin,
-    from: BufReader<ChildStdout>,
-    /// What the last piece printed for whoever asked.
-    said: Vec<u8>,
-    ended: Receiver<io::Result<(i32, Spent)>>,
-    _scratch: Scratch,
+    used: Instant,
+}
+
+/// Something that it said.
+enum Says {
+    Line(String),
+    Print(Vec<u8>),
+    /// It ended, with this code.
+    End(i32),
+}
+
+/// How a piece went.
+#[derive(Debug)]
+pub struct Told {
+    /// The code of the piece, or the one that the program ended with.
+    pub code: Result<i32, i32>,
+    pub said: Vec<u8>,
+    pub seconds: f64,
+    /// What it was seen to use, if it was time to look.
+    pub need: Option<Need>,
+    /// Whether the program had done others before.
+    pub known: bool,
+}
+
+impl Told {
+    /// What there is to say of a piece whose program ended before it was told.
+    pub fn ended(code: i32) -> Self {
+        Self { code: Err(code), said: Vec::new(), seconds: 0.0, need: None, known: false }
+    }
 }
 
 impl Warm {
@@ -80,21 +138,27 @@ impl Warm {
             }
         });
         let (group, (to, from)) = started.recv().map_err(io::Error::other)??;
-        let from = BufReader::new(from);
-        Ok(Self {
-            job,
-            threads,
+        let state = State {
+            reading: false,
+            next: 0,
+            answers: HashMap::new(),
+            ended: None,
             count: 0,
             cpu: 0.0,
             busy: 0.0,
             enough: Gauge::ENOUGH,
             used: Instant::now(),
+        };
+        Ok(Self {
+            job,
+            threads,
             errors,
             group,
-            to,
-            from,
-            said: Vec::new(),
-            ended,
+            to: Mutex::new(to),
+            from: Mutex::new(BufReader::new(from)),
+            ended: Mutex::new(ended),
+            state: Mutex::new(state),
+            bell: Condvar::new(),
             _scratch: scratch,
         })
     }
@@ -103,87 +167,152 @@ impl Warm {
         self.group.clone()
     }
 
-    pub fn said(&self) -> &[u8] {
-        &self.said
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().expect("what is known of it is never left broken")
     }
 
-    /// Waits until it can take pieces, or returns the code it ended with.
-    pub fn ready(&mut self, chatter: &mut File) -> io::Result<Result<(), i32>> {
-        let ready = self.listen(chatter)?;
-        if let Some(reason) = ready.as_ref().ok().and_then(|answer| answer.strip_prefix(UNABLE)) {
-            return Err(io::Error::other(reason.to_owned()));
-        }
-        let ready = ready.map(drop);
+    /// How long since its last piece.
+    pub fn idle(&self) -> Duration {
+        self.state().used.elapsed()
+    }
+
+    /// Waits until it can take pieces. Returns the processor it has spent, or the code
+    /// it ended with.
+    pub fn ready(&self, chatter: &mut File) -> io::Result<Result<f64, i32>> {
+        let ready = loop {
+            match self.listen(chatter)? {
+                Says::Line(line) => match line.strip_prefix(UNABLE) {
+                    Some(reason) => return Err(io::Error::other(reason.to_owned())),
+                    None => break Ok(self.group.spent().cpu),
+                },
+                Says::Print(_) => {}
+                Says::End(code) => break Err(code),
+            }
+        };
         // What it took to start is not of any piece.
-        self.cpu = self.group.spent().cpu;
+        let mut state = self.state();
+        (state.cpu, state.used) = (*ready.as_ref().unwrap_or(&0.0), Instant::now());
         Ok(ready)
     }
 
-    /// The processor it had spent when it was last looked at.
-    pub fn spent(&self) -> f64 {
-        self.cpu
+    /// Tells it a piece, and waits for its answer. If it is one of `several` at once,
+    /// it has a number.
+    pub fn work(
+        &self,
+        item: &str,
+        folder: &Path,
+        several: bool,
+        chatter: &mut File,
+    ) -> io::Result<Told> {
+        let id = {
+            let mut state = self.state();
+            state.next += 1;
+            state.next - 1
+        };
+        let mut line = serde_json::to_vec(&Task { id: several.then_some(id), item, folder })?;
+        line.push(b'\n');
+        let start = Instant::now();
+        // If it is not there to read it, it will not be there to answer either.
+        let _ = self.to.lock().expect("a pipe is never left broken").write_all(&line);
+        let (code, said) = self.wait(id, several, chatter)?;
+        let seconds = start.elapsed().as_secs_f64();
+        let mut state = self.state();
+        let known = state.count > 0;
+        // Of those that went at the same time, the time counts once.
+        let busy = start.max(state.used).elapsed().as_secs_f64();
+        state.used = Instant::now();
+        let need = if code.is_ok() { state.count(&self.group, busy) } else { None };
+        Ok(Told { code, said, seconds, need, known })
     }
 
+    /// Reads until there is an answer for a piece, unless another one is reading.
+    fn wait(
+        &self,
+        id: u64,
+        several: bool,
+        chatter: &mut File,
+    ) -> io::Result<(Result<i32, i32>, Vec<u8>)> {
+        let mut said = Vec::new();
+        let mut state = self.state();
+        loop {
+            if let Some((code, said)) = state.answers.remove(&id) {
+                return Ok((Ok(code), said));
+            }
+            if let Some(code) = state.ended {
+                return Ok((Err(code), said));
+            }
+            if state.reading {
+                state = self.bell.wait(state).expect("what is known of it is never left broken");
+                continue;
+            }
+            state.reading = true;
+            drop(state);
+            let says = self.listen(chatter);
+            state = self.state();
+            state.reading = false;
+            self.bell.notify_all();
+            match says? {
+                Says::Print(print) => said.extend(print),
+                // What it does not know how to say is a failure.
+                Says::Line(line) if !several => {
+                    return Ok((Ok(line.parse().unwrap_or(1)), said));
+                }
+                Says::Line(line) => {
+                    let Answer { id, code, print } = serde_json::from_str(&line)?;
+                    state.answers.insert(id, (code, print.into_bytes()));
+                }
+                Says::End(code) => state.ended = Some(code),
+            }
+        }
+    }
+
+    fn listen(&self, chatter: &mut File) -> io::Result<Says> {
+        let mut from = self.from.lock().expect("a pipe is never left broken");
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            if from.read_until(b'\n', &mut line)? == 0 {
+                self.group.end();
+                let ended = self.ended.lock().expect("a pipe is never left broken");
+                let (code, _) = ended.recv().map_err(io::Error::other)??;
+                // It should have stayed, so there is no good way to end.
+                return Ok(Says::End(if code == 0 { 1 } else { code }));
+            }
+            let Some(says) = line.strip_prefix(MARK.as_bytes()) else {
+                chatter.write_all(&line)?;
+                continue;
+            };
+            return Ok(match says.strip_prefix(PRINT.as_bytes()) {
+                Some(print) => Says::Print(print.into()),
+                None => Says::Line(String::from_utf8_lossy(says).trim().to_owned()),
+            });
+        }
+    }
+}
+
+impl State {
     /// Counts a piece that took these seconds. Returns what they need, less and
     /// less often: to look costs as much as a short piece.
-    pub fn count(&mut self, seconds: f64) -> Option<Need> {
+    fn count(&mut self, group: &Group, seconds: f64) -> Option<Need> {
         self.count += 1;
         self.busy += seconds;
         if self.busy < self.enough {
             return None;
         }
-        let spent = self.group.spent();
+        let spent = group.spent();
         let need = Spent { cpu: spent.cpu - self.cpu, ..spent }.over(self.busy);
         (self.cpu, self.busy, self.enough) = (spent.cpu, 0.0, self.enough * 2.0);
         Some(need)
-    }
-
-    /// Does a piece and returns its code, or the one that the program ended with.
-    pub fn work(
-        &mut self,
-        item: &str,
-        folder: &Path,
-        chatter: &mut File,
-    ) -> io::Result<Result<i32, i32>> {
-        self.said.clear();
-        let mut line = serde_json::to_vec(&Task { item, folder })?;
-        line.push(b'\n');
-        // If it is not there to read it, it will not be there to answer either.
-        let _ = self.to.write_all(&line);
-        let answer = self.listen(chatter)?;
-        self.used = Instant::now();
-        // What it does not know how to say is a failure.
-        Ok(answer.map(|answer| answer.parse().unwrap_or(1)))
-    }
-
-    fn listen(&mut self, chatter: &mut File) -> io::Result<Result<String, i32>> {
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            if self.from.read_until(b'\n', &mut line)? == 0 {
-                self.group.end();
-                let (code, _) = self.ended.recv().map_err(io::Error::other)??;
-                // It should have stayed, so there is no good way to end.
-                return Ok(Err(if code == 0 { 1 } else { code }));
-            }
-            if let Some(answer) = line.strip_prefix(MARK.as_bytes()) {
-                if let Some(said) = answer.strip_prefix(PRINT.as_bytes()) {
-                    self.said.extend(said);
-                    continue;
-                }
-                return Ok(Ok(String::from_utf8_lossy(answer).trim().to_owned()));
-            }
-            chatter.write_all(&line)?;
-        }
     }
 }
 
 impl Drop for Warm {
     fn drop(&mut self) {
         // Its files can only be removed once it has ended.
-        if self.ended.try_recv().is_err() {
+        let ended = self.ended.get_mut().expect("a pipe is never left broken");
+        if ended.try_recv().is_err() {
             self.group.end();
-            let _ = self.ended.recv();
+            let _ = ended.recv();
         }
     }
 }
@@ -198,6 +327,7 @@ mod tests {
     #[ignore = "a program for the other tests"]
     fn program() {
         println!("loading\n@sobras ready");
+        let mut late = Vec::new();
         for line in io::stdin().lines() {
             let task: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
             let item = task["item"].as_str().unwrap();
@@ -206,6 +336,15 @@ mod tests {
             }
             let made = Path::new(task["folder"].as_str().unwrap()).join("made");
             std::fs::write(made, item).unwrap();
+            if let Some(id) = task["id"].as_u64() {
+                // Several at once: the first of each two is answered last.
+                let print = format!("for {item}\n");
+                late.push(serde_json::json!({ "id": id, "code": 0, "print": print }));
+                if late.len() == 2 {
+                    late.drain(..).rev().for_each(|answer| println!("chatter\n@sobras {answer}"));
+                }
+                continue;
+            }
             println!("@sobras print for {item}");
             println!("did {item}\n@sobras {}", if item == "bad" { 4 } else { 0 });
         }
@@ -224,12 +363,13 @@ mod tests {
     #[test]
     fn does_many_pieces_and_says_how_each_went() {
         let folder = Folder::new();
-        let (mut warm, mut chatter) = open(&folder);
-        assert_eq!(warm.ready(&mut chatter).unwrap(), Ok(()));
+        let (warm, mut chatter) = open(&folder);
+        assert!(warm.ready(&mut chatter).unwrap().is_ok());
         for (item, code) in [("1", 0), ("bad", 4), ("ñ \"2\"", 0)] {
-            assert_eq!(warm.work(item, &folder.0, &mut chatter).unwrap(), Ok(code));
+            let told = warm.work(item, &folder.0, false, &mut chatter).unwrap();
+            assert_eq!(told.code, Ok(code));
             assert_eq!(std::fs::read_to_string(folder.0.join("made")).unwrap(), item);
-            assert_eq!(warm.said(), format!("for {item}\n").as_bytes());
+            assert_eq!(told.said, format!("for {item}\n").as_bytes());
         }
         let chatter = std::fs::read_to_string(folder.0.join("chatter")).unwrap();
         assert!(chatter.contains("loading") && chatter.contains("did bad"), "{chatter}");
@@ -241,8 +381,37 @@ mod tests {
     #[test]
     fn says_so_when_it_ends_in_the_middle() {
         let folder = Folder::new();
-        let (mut warm, mut chatter) = open(&folder);
-        assert_eq!(warm.ready(&mut chatter).unwrap(), Ok(()));
-        assert_eq!(warm.work("crash", &folder.0, &mut chatter).unwrap(), Err(7));
+        let (warm, mut chatter) = open(&folder);
+        assert!(warm.ready(&mut chatter).unwrap().is_ok());
+        let told = warm.work("crash", &folder.0, false, &mut chatter).unwrap();
+        assert_eq!(told.code, Err(7));
+    }
+
+    #[test]
+    fn several_at_once_get_each_their_own_answer() {
+        let folder = Folder::new();
+        let (warm, mut chatter) = open(&folder);
+        assert!(warm.ready(&mut chatter).unwrap().is_ok());
+        let tell = |items: &[String]| {
+            thread::scope(|scope| {
+                let tell = |item: &String| {
+                    let (warm, folder, item) = (&warm, &folder.0, item.clone());
+                    let mut chatter = chatter.try_clone().unwrap();
+                    scope.spawn(move || warm.work(&item, folder, true, &mut chatter).unwrap())
+                };
+                let all: Vec<_> = items.iter().map(tell).collect();
+                all.into_iter().map(|one| one.join().unwrap()).collect::<Vec<_>>()
+            })
+        };
+        for turn in 0..20 {
+            let items: Vec<_> = (0..8).map(|item| format!("{turn}-{item}")).collect();
+            for (told, item) in tell(&items).iter().zip(&items) {
+                assert_eq!(told.code, Ok(0));
+                assert_eq!(told.said, format!("for {item}\n").as_bytes());
+            }
+        }
+        // When it ends, it ends for all of them.
+        let told = tell(&["alone".into(), "crash".into()]);
+        assert!(told.iter().all(|told| told.code == Err(7)), "{told:?}");
     }
 }

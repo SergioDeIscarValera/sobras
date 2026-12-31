@@ -110,6 +110,26 @@ sobras run --program torch --split 1..60000 --warm --input examples/label.py --i
 
 The model has to fit in the card of each machine that takes part: `--on` chooses them.
 
+### Ask a language model many things
+
+Each machine needs the server of [llama.cpp](https://github.com/ggml-org/llama.cpp/releases),
+in the build for its card. It says where it is, unless `llama-server` is in its PATH:
+
+```bash
+sobras join --program llama=/home/me/llama/llama-server
+```
+
+Then, with a model in GGUF and a file with a question in each line:
+
+```bash
+sobras ask Qwen3-1.7B-Q8_0.gguf questions.txt > answers.jsonl
+```
+
+The model goes to each machine the first time, and stays there. The answers come in the
+order of the questions, a line of JSON for each. A line may also be a whole request of the
+OpenAI chat API, with its own messages and options. Each machine answers 64 at once,
+and gets another as soon as one ends; `--at-once` changes it.
+
 ### A range of numbers
 
 ```bash

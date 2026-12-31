@@ -105,7 +105,8 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).replace("\r\n", "\n")
 }
 
-/// The words that run a script in the shell of this system.
+/// The words that run a script in the shell of this system. In the one of
+/// Windows `echo 2> file` redirects channel 2, so the file goes first.
 fn shell(script: &'static str) -> [&'static str; 3] {
     if cfg!(windows) { ["cmd", "/C", script] } else { ["sh", "-c", script] }
 }
@@ -115,7 +116,7 @@ fn sends_files_out_and_brings_results_back_in_order() {
     let pool = Pool::with(&["a", "b"]);
     fs::write(pool.folder.join("here/words"), "from the owner\n").unwrap();
     let script = if cfg!(windows) {
-        "type words& echo item {}& echo made by {}> made-{}.txt"
+        "type words& echo item {}& >made-{}.txt echo made by {}"
     } else {
         "cat words; echo item {}; echo made by {} > made-{}.txt"
     };
@@ -135,7 +136,7 @@ fn sends_files_out_and_brings_results_back_in_order() {
 fn finishes_when_a_machine_dies_in_the_middle() {
     let mut pool = Pool::with(&["a", "b"]);
     let script = if cfg!(windows) {
-        "ping -n 2 127.0.0.1 >nul& echo {}> made-{}.txt& echo {}"
+        "ping -n 2 127.0.0.1 >nul& >made-{}.txt echo {}& echo {}"
     } else {
         "sleep 1; echo {} > made-{}.txt; echo {}"
     };

@@ -614,3 +614,25 @@ fn a_cut_of_the_network_does_not_throw_work_away() {
     assert_eq!(text(&output.stdout), "done\n");
     assert_eq!(text(&fs::read(starts).unwrap()).lines().count(), 1);
 }
+
+#[test]
+fn ends_when_nobody_reads_what_it_prints() {
+    let pool = Pool::with(&["a"]);
+    let script = if cfg!(windows) {
+        "for /L %i in (1,1,9000) do @echo a line of some length, to fill what a pipe holds"
+    } else {
+        "yes a line of some length, to fill what a pipe holds | head -9000"
+    };
+    let mut asked = pool.command("owner", &[&["run", "--"][..], &shell(script)].concat());
+    let mut asked = asked.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    drop(asked.stdout.take());
+    let start = Instant::now();
+    while asked.try_wait().unwrap().is_none() {
+        if start.elapsed() > Duration::from_secs(20) {
+            asked.kill().unwrap();
+            panic!("it goes on with nobody to read it");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!asked.wait().unwrap().success());
+}

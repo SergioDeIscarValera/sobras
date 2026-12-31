@@ -201,7 +201,7 @@ fn run(cli: Cli) -> Result<bool> {
                 os: run.os,
                 retries: run.retries,
             };
-            return submit::run(Arc::new(line()?), &order);
+            return submit::run(Arc::new(line()?), order);
         }
         Command::Bench { out, disk, peer } => {
             let report = bench::run(&disk, peer.as_deref())?;

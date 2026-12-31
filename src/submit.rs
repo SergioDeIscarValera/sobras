@@ -10,6 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::Result;
+use crate::items::Items;
 use crate::line::{Line, surprise};
 use crate::protocol::{Finished, Job, Outcome, Printed, Reply, Request};
 use crate::store::{Named, blob_of, inside, receive, walk};
@@ -19,7 +20,7 @@ const BATCH: usize = 100;
 
 pub struct Order {
     pub command: Vec<String>,
-    pub items: Vec<String>,
+    pub items: Items,
     pub inputs: Vec<PathBuf>,
     pub to: PathBuf,
     pub threads: Option<usize>,
@@ -28,10 +29,10 @@ pub struct Order {
 }
 
 /// Reads a list of items: `1..100`, `01..100`, `a,b,c` or `@file`, one a line.
-pub fn items(text: &str) -> Result<Vec<String>> {
+pub fn items(text: &str) -> Result<Items> {
     if let Some(path) = text.strip_prefix('@') {
         let lines = fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
-        return Ok(lines.lines().filter(|line| !line.is_empty()).map(Into::into).collect());
+        return Ok(lines.lines().filter(|line| !line.is_empty()).collect());
     }
     if let Some((first, last)) = text.split_once("..")
         && let (Ok(from), Ok(to)) = (first.parse::<i64>(), last.parse::<i64>())
@@ -43,7 +44,7 @@ pub fn items(text: &str) -> Result<Vec<String>> {
         let width = if padded { first.len().max(last.len()) } else { 0 };
         return Ok((from..=to).map(|number| format!("{number:0width$}")).collect());
     }
-    Ok(text.split(',').map(Into::into).collect())
+    Ok(text.split(',').collect())
 }
 
 /// The files to send, with the name each one will have. A folder brings
@@ -101,7 +102,8 @@ fn follow(line: &Line, job: u64, total: usize, news: &Sender<News>) -> Result<()
 /// Puts the results where whoever asked expects them.
 struct Desk<'a> {
     line: &'a Line,
-    order: &'a Order,
+    to: PathBuf,
+    items: Items,
     names: HashSet<String>,
     failed: usize,
     again: u32,
@@ -123,7 +125,7 @@ impl Desk<'_> {
                     format!("piece-{}/{}", finished.index + 1, file.name)
                 };
                 blobs.push(&file.blob);
-                targets.push(inside(&self.order.to, &name)?);
+                targets.push(inside(&self.to, &name)?);
             }
         }
         self.line.get(&blobs, |position, bytes| {
@@ -146,7 +148,7 @@ impl Desk<'_> {
     }
 
     fn take(&mut self, finished: &Finished) -> Result<()> {
-        let item = &self.order.items[finished.index];
+        let item = self.items.get(finished.index);
         let name = if item.is_empty() { "it".into() } else { format!("piece {item}") };
         self.again += finished.tries.saturating_sub(1);
         match &finished.result {
@@ -172,20 +174,22 @@ impl Desk<'_> {
 }
 
 /// Runs a job to its end. Returns whether every piece went well.
-pub fn run(line: Arc<Line>, order: &Order) -> Result<bool> {
+pub fn run(line: Arc<Line>, order: Order) -> Result<bool> {
     let start = Instant::now();
     let total = order.items.len();
     let inputs = gather(&order.inputs)?;
     line.put_missing(inputs.iter().map(|(file, path)| (&file.blob, path.as_path())))?;
     let job = Job {
-        command: order.command.clone(),
-        items: order.items.clone(),
+        command: order.command,
+        items: order.items,
         inputs: inputs.into_iter().map(|(file, _)| file).collect(),
         threads: order.threads,
-        os: order.os.clone(),
+        os: order.os,
         retries: order.retries,
     };
-    let Reply::Job(number) = line.ask(&Request::Submit(job))? else { return Err(surprise()) };
+    let request = Request::Submit(job);
+    let Reply::Job(number) = line.ask(&request)? else { return Err(surprise()) };
+    let Request::Submit(Job { items, .. }) = request else { unreachable!("it was made above") };
 
     let (sender, news) = channel();
     let follower = line.clone();
@@ -198,7 +202,8 @@ pub fn run(line: Arc<Line>, order: &Order) -> Result<bool> {
 
     let mut desk = Desk {
         line: &line,
-        order,
+        to: order.to,
+        items,
         names: HashSet::new(),
         failed: 0,
         again: 0,
@@ -269,6 +274,12 @@ mod tests {
 
     #[test]
     fn reads_every_kind_of_list() {
+        let items = |text: &str| {
+            let read = items(text)?;
+            Ok::<_, crate::Error>(
+                (0..read.len()).map(|at| read.get(at).to_owned()).collect::<Vec<_>>(),
+            )
+        };
         assert_eq!(items("1..3").unwrap(), ["1", "2", "3"]);
         assert_eq!(items("-1..1").unwrap(), ["-1", "0", "1"]);
         assert_eq!(items("08..10").unwrap(), ["08", "09", "10"]);

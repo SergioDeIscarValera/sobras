@@ -13,7 +13,7 @@ pub const GONE: Duration = Duration::from_secs(10);
 /// When its connection breaks, it has only this long to call again.
 const RETURN: Duration = Duration::from_secs(3);
 /// A piece that takes down this many machines is not given to one more.
-const MOST_LOSSES: u32 = 5;
+const MOST_LOSSES: u8 = 5;
 /// As many results as fit well in one message.
 const BATCH: usize = 1000;
 
@@ -33,27 +33,56 @@ impl Seat {
     }
 }
 
-#[derive(Default)]
+/// Small, because a job may have a million pieces.
+#[derive(Clone, Default)]
 struct Progress {
     tries: u32,
-    losses: u32,
-    failed_on: HashSet<Key>,
-    last_host: Option<String>,
+    losses: u8,
     queued: bool,
     finished: bool,
+    /// Its place in the list of hosts.
+    last_host: Option<u32>,
 }
 
 struct Work {
     job: Job,
     queue: VecDeque<usize>,
     pieces: Vec<Progress>,
-    finished: Vec<Finished>,
+    /// What whoever waits for the job has not seen yet.
+    finished: VecDeque<Finished>,
+    /// How many it has seen before those, and the files they made.
+    seen: usize,
+    made: Vec<Hash>,
+    hosts: Vec<String>,
+    /// The machines where each piece failed.
+    failed_on: HashMap<usize, HashSet<Key>>,
     /// Machines that cannot do this job, and why.
     unable: HashMap<Key, String>,
     watched: Instant,
 }
 
+/// The files that a piece left in the store.
+fn made(finished: &Finished) -> impl Iterator<Item = Hash> {
+    let (files, printed) = match &finished.result {
+        Ok(Outcome::Ended { output, errors, files, .. }) => (&files[..], Some([output, errors])),
+        _ => (&[][..], None),
+    };
+    let printed = printed.into_iter().flatten().filter_map(|printed| match printed {
+        Printed::Stored(blob) => Some(blob.hash),
+        Printed::Text(_) => None,
+    });
+    files.iter().map(|file| file.blob.hash).chain(printed)
+}
+
 impl Work {
+    fn ran_on(&mut self, index: usize, host: &str) {
+        let place = self.hosts.iter().position(|known| known == host).unwrap_or_else(|| {
+            self.hosts.push(host.into());
+            self.hosts.len() - 1
+        });
+        self.pieces[index].last_host = Some(place as u32);
+    }
+
     /// Puts a piece back, first in line if somebody already waited for it.
     fn enqueue(&mut self, index: usize, first: bool) {
         let piece = &mut self.pieces[index];
@@ -77,8 +106,9 @@ impl Work {
         }
         let piece = &mut self.pieces[index];
         piece.finished = true;
-        let (host, tries) = (piece.last_host.clone(), piece.tries);
-        self.finished.push(Finished { index, host, tries, result });
+        let host = piece.last_host.map(|place| self.hosts[place as usize].clone());
+        self.finished.push_back(Finished { index, host, tries: piece.tries, result });
+        self.failed_on.remove(&index);
     }
 
     fn lose(&mut self, index: usize) {
@@ -146,8 +176,12 @@ impl Board {
         let count = job.items.len();
         let work = Work {
             queue: (0..count).collect(),
-            pieces: (0..count).map(|_| Progress { queued: true, ..Default::default() }).collect(),
-            finished: Vec::with_capacity(count),
+            pieces: vec![Progress { queued: true, ..Default::default() }; count],
+            finished: VecDeque::new(),
+            seen: 0,
+            made: Vec::new(),
+            hosts: Vec::new(),
+            failed_on: HashMap::new(),
             unable: HashMap::new(),
             watched: now,
             job,
@@ -210,22 +244,23 @@ impl Board {
                 // Later jobs wait too, or small ones would keep this one out for ever.
                 return None;
             }
-            let others: Vec<&Key> = self
-                .seats
-                .iter()
-                .filter(|(other, seat)| **other != key && fits(work, other, &seat.machine))
-                .map(|(other, _)| other)
-                .collect();
+            let others = || {
+                let others = self.seats.iter().filter(|(other, _)| **other != key);
+                others
+                    .filter(|(other, seat)| fits(work, other, &seat.machine))
+                    .map(|(other, _)| other)
+            };
             // A piece that failed here goes elsewhere, if there is an elsewhere.
             let suits = |index: &usize| {
-                let failed = &work.pieces[*index].failed_on;
-                !failed.contains(&key) || others.iter().all(|other| failed.contains(other))
+                work.failed_on.get(index).is_none_or(|failed| {
+                    !failed.contains(&key) || others().all(|other| failed.contains(other))
+                })
             };
             let Some(position) = work.queue.iter().position(suits) else { continue };
             let index = work.take(position)?;
             let id = PieceId { job: number, index };
-            work.pieces[index].last_host = Some(seat.machine.host.clone());
-            let item = &work.job.items[index];
+            work.ran_on(index, &seat.machine.host);
+            let item = work.job.items.get(index);
             let piece = Piece {
                 id,
                 command: work.job.command.iter().map(|word| word.replace("{}", item)).collect(),
@@ -253,7 +288,6 @@ impl Board {
             return;
         }
         let elsewhere = self.seats.values().any(|seat| seat.holding.contains_key(&id));
-        let piece = &mut work.pieces[id.index];
         match outcome {
             Outcome::Unable(reason) => {
                 work.unable.insert(key, reason);
@@ -262,16 +296,19 @@ impl Board {
                 }
             }
             Outcome::Ended { code, .. } => {
-                piece.tries += 1;
-                piece.last_host = host.or(piece.last_host.take());
-                if code == 0 || piece.tries > work.job.retries {
+                if let Some(host) = host {
+                    work.ran_on(id.index, &host);
+                }
+                let tries = &mut work.pieces[id.index].tries;
+                *tries += 1;
+                if code == 0 || *tries > work.job.retries {
                     work.finish(id.index, Ok(outcome));
                     // Nobody else needs to go on with it.
                     for seat in self.seats.values_mut() {
                         seat.holding.remove(&id);
                     }
                 } else {
-                    piece.failed_on.insert(key);
+                    work.failed_on.entry(id.index).or_default().insert(key);
                     if !elsewhere {
                         work.enqueue(id.index, false);
                     }
@@ -334,7 +371,13 @@ impl Board {
     pub fn watch(&mut self, job: u64, seen: usize, now: Instant) -> Option<(Vec<Finished>, usize)> {
         let work = self.jobs.get_mut(&job)?;
         work.watched = now;
-        let news = work.finished.iter().skip(seen).take(BATCH).cloned().collect();
+        while work.seen < seen
+            && let Some(old) = work.finished.pop_front()
+        {
+            work.seen += 1;
+            work.made.extend(made(&old));
+        }
+        let news = work.finished.iter().take(BATCH).cloned().collect();
         let mine = |seat: &Seat| seat.holding.keys().filter(|id| id.job == job).count();
         Some((news, self.seats.values().map(mine).sum()))
     }
@@ -348,16 +391,8 @@ impl Board {
         let mut needed = HashSet::new();
         for work in self.jobs.values() {
             needed.extend(work.job.inputs.iter().map(|input| input.blob.hash));
-            for finished in &work.finished {
-                if let Ok(Outcome::Ended { output, errors, files, .. }) = &finished.result {
-                    needed.extend(files.iter().map(|file| file.blob.hash));
-                    for printed in [output, errors] {
-                        if let Printed::Stored(blob) = printed {
-                            needed.insert(blob.hash);
-                        }
-                    }
-                }
-            }
+            needed.extend(&work.made);
+            needed.extend(work.finished.iter().flat_map(made));
         }
         needed
     }
@@ -371,6 +406,7 @@ fn fits(work: &Work, key: &Key, machine: &Machine) -> bool {
 mod tests {
     use super::*;
     use crate::id::Id;
+    use crate::store::{Blob, Named};
 
     const A: Key = Id([1; 32]);
     const B: Key = Id([2; 32]);
@@ -553,6 +589,28 @@ mod tests {
         assert!(board.next(B).is_none());
         board.join(A, Machine { run: 2, ..machine("a", "linux") }, now);
         assert_eq!(board.next(B).unwrap().id, id);
+    }
+
+    #[test]
+    fn what_was_seen_is_forgotten_but_not_its_files() {
+        let (mut board, now) = pair();
+        let number = board.submit(job(3, Some(1)), now);
+        for byte in 1..=3 {
+            let id = board.next(A).unwrap().id;
+            let blob = Blob { hash: Id([byte; 32]), size: 1 };
+            let nothing = || Printed::Text(String::new());
+            let output = if byte == 1 { Printed::Stored(blob.clone()) } else { nothing() };
+            let files = if byte == 1 { vec![] } else { vec![Named { name: "a".into(), blob }] };
+            let outcome =
+                Outcome::Ended { code: 0, output, errors: nothing(), files, seconds: 1.0 };
+            board.done(A, id, outcome);
+        }
+        assert_eq!(board.watch(number, 0, now).unwrap().0.len(), 3);
+        // The answer may be lost, and then the same is asked again.
+        assert_eq!(board.watch(number, 0, now).unwrap().0.len(), 3);
+        assert_eq!(board.watch(number, 2, now).unwrap().0[0].index, 2);
+        assert_eq!(board.jobs[&number].finished.len(), 1);
+        assert_eq!(board.needed(), (1..=3).map(|byte| Id([byte; 32])).collect());
     }
 
     #[test]

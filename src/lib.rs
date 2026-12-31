@@ -7,6 +7,7 @@ pub mod compare;
 pub mod coordinator;
 pub mod id;
 pub mod identity;
+pub mod items;
 pub mod limits;
 pub mod line;
 pub mod process;

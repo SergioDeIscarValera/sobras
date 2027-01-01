@@ -52,6 +52,8 @@ const SETTLE: Duration = Duration::from_secs(1);
 const TELLING: Duration = Duration::from_secs(5);
 /// What a program uses says nothing until it has started.
 const STARTED: Duration = Duration::from_millis(250);
+/// The least time between two messages that only have words of answers.
+const WORDS: Duration = Duration::from_millis(25);
 /// Below this, stopping a piece gives nothing back.
 const SMALL: u64 = 64 << 20;
 /// Without memory, this part of it is got back at once: what runs goes on growing.
@@ -662,11 +664,20 @@ impl Agent {
     /// Tells the coordinator what ended. While a message is on its way, the
     /// news for the next one gather.
     fn report(&self) {
+        let mut next = Instant::now();
         loop {
             let mut untold = self.untold.lock().expect("a list is never left broken");
             while untold.is_empty() {
                 untold = self.bell.wait(untold).expect("a list is never left broken");
             }
+            while untold.iter().all(|(_, news)| matches!(news, News::Gives(..))) {
+                let left = next.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                untold = self.bell.wait_timeout(untold, left).expect("no list is left broken").0;
+            }
+            next = Instant::now() + WORDS;
             let count = untold.len().min(MOST_TOLD);
             let news: Vec<_> = untold.drain(..count).collect();
             drop(untold);

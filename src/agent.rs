@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::Result;
-use crate::board::once;
+use crate::board::{AWAY, once};
 use crate::channel::{Channel, Host};
 use crate::id::Hash;
 use crate::identity::Identity;
@@ -328,6 +328,8 @@ impl Agent {
                 said = error.to_string();
                 eprintln!("{said}. Trying again until it works");
             }
+            // By then the coordinator has given up the jobs, or is gone.
+            self.cool(|warm| Arc::strong_count(warm) > 1 || warm.idle() < AWAY);
             thread::sleep(Duration::from_secs(1));
         }
     }

@@ -548,6 +548,12 @@ fn answers_as_the_openai_api_at_one_address() {
 
     let open = pool.owner(&["answer", "model.gguf", "--listen", "0.0.0.0:0"]);
     assert!(!open.status.success() && text(&open.stderr).contains("SOBRAS_API_KEY"));
+
+    // Killed without a goodbye, a machine does not keep the model in its memory.
+    let work = pool.folder.join("a/work");
+    assert!(!cfg!(target_os = "linux") || inside(&work) >= 2);
+    pool.kill("a");
+    nothing_is_left(&work);
 }
 
 /// With a program that says what Blender would, because CI has none.
@@ -615,6 +621,24 @@ fn renders_the_frames_of_a_scene_with_the_blender_that_a_machine_has() {
     assert_eq!(names, ["0002.png", "0005.png", "0008.png"]);
 }
 
+/// The processes that are in a folder.
+#[cfg(unix)]
+fn inside(folder: &Path) -> usize {
+    let processes = fs::read_dir("/proc").into_iter().flatten().flatten();
+    let places = processes.filter_map(|process| fs::read_link(process.path().join("cwd")).ok());
+    places.filter(|place| place.starts_with(folder)).count()
+}
+
+/// The system ends them a little after it is told. Alone, they would last a minute.
+#[cfg(unix)]
+fn nothing_is_left(folder: &Path) {
+    let start = Instant::now();
+    while cfg!(target_os = "linux") && inside(folder) > 0 {
+        assert!(start.elapsed() < Duration::from_secs(2), "{} are still there", inside(folder));
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// A machine that says goodbye takes what its commands started with it.
 #[cfg(unix)]
 #[test]
@@ -635,27 +659,14 @@ fn a_machine_that_is_stopped_leaves_nothing_behind() {
         assert!(start.elapsed() < Duration::from_secs(10));
         thread::sleep(Duration::from_millis(20));
     }
-    let inside = || {
-        let processes = fs::read_dir("/proc").unwrap().flatten();
-        processes
-            .filter(|process| {
-                fs::read_link(process.path().join("cwd")).is_ok_and(|cwd| cwd.starts_with(&work))
-            })
-            .count()
-    };
-    assert!(!cfg!(target_os = "linux") || inside() >= 2);
+    assert!(!cfg!(target_os = "linux") || inside(&work) >= 2);
     let (_, mut agent) = pool.programs.pop().unwrap();
     let stopped = Command::new("kill").arg(agent.id().to_string()).status().unwrap();
     assert!(stopped.success());
     agent.wait().unwrap();
     // It said goodbye, so the coordinator knows at once.
     assert!(pool.machines()[0].contains("away"));
-    // The system ends them a little after it is told. Alone, they would last a minute.
-    let start = Instant::now();
-    while cfg!(target_os = "linux") && inside() > 0 {
-        assert!(start.elapsed() < Duration::from_secs(2), "{} are still there", inside());
-        thread::sleep(Duration::from_millis(10));
-    }
+    nothing_is_left(&work);
 }
 
 #[test]

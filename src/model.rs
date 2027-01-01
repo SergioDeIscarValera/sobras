@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 use crate::Result;
 use crate::items::Items;
+use crate::process;
 use crate::programs::{SOBRAS, VERSION, variable};
 use crate::protocol::Program;
 use crate::submit::Order;
@@ -179,7 +180,7 @@ impl Server {
         let program = std::env::var(variable(SERVER.0)).unwrap_or_else(|_| SERVER.1.into());
         // Nobody else takes it in the instant until the server does.
         let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port();
-        let child = Command::new(&program)
+        let child = process::tie(&mut Command::new(&program))
             .arg("--model")
             .arg(model)
             .args(["--host", "127.0.0.1", "--port", &port.to_string(), "--no-webui"])

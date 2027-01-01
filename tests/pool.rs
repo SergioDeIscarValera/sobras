@@ -361,9 +361,10 @@ fn a_command_that_stays_open_may_leave_its_pieces_to_others() {
 
 /// Joins a machine with a server that says what the one of llama.cpp would: the program
 /// that it starts only tells where to listen, and this answers there. Returns the most
-/// questions that it had at once, and the file with a line for each time it was started.
+/// questions that it had at once, the file with a line for each time it was started, and
+/// how many `endless` questions were left.
 #[cfg(unix)]
-fn join_with_a_model(pool: &mut Pool, machine: &str) -> (Arc<AtomicU32>, PathBuf) {
+fn join_with_a_model(pool: &mut Pool, machine: &str) -> (Arc<AtomicU32>, PathBuf, Arc<AtomicU32>) {
     use std::os::unix::fs::PermissionsExt;
     pool.kill(machine);
     let (program, told) = (pool.folder.join("llama"), pool.folder.join("port"));
@@ -379,6 +380,8 @@ fn join_with_a_model(pool: &mut Pool, machine: &str) -> (Arc<AtomicU32>, PathBuf
 
     let most = Arc::new(AtomicU32::new(0));
     let (seen, at) = (most.clone(), told.clone());
+    let left = Arc::new(AtomicU32::new(0));
+    let gone = left.clone();
     thread::spawn(move || {
         let port = loop {
             match fs::read_to_string(&at).ok().and_then(|port| port.trim().parse::<u16>().ok()) {
@@ -389,6 +392,7 @@ fn join_with_a_model(pool: &mut Pool, machine: &str) -> (Arc<AtomicU32>, PathBuf
         let now = Arc::new(AtomicU32::new(0));
         for socket in TcpListener::bind(("127.0.0.1", port)).unwrap().incoming() {
             let (mut socket, now, seen) = (socket.unwrap(), now.clone(), seen.clone());
+            let gone = gone.clone();
             thread::spawn(move || {
                 let mut from = BufReader::new(socket.try_clone().unwrap());
                 let (mut line, mut size) = (String::new(), 0);
@@ -401,6 +405,17 @@ fn join_with_a_model(pool: &mut Pool, machine: &str) -> (Arc<AtomicU32>, PathBuf
                 let mut body = vec![0; size];
                 from.read_exact(&mut body).unwrap();
                 let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                if body["messages"][0]["content"] == "endless" {
+                    if body["stream"] == true {
+                        let part = r#"data: {"id":"x","choices":[{"delta":{"content":"one"}}]}"#;
+                        write!(socket, "HTTP/1.1 200 OK\r\n\r\n{part}\n\n").unwrap();
+                    }
+                    socket.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+                    if from.read(&mut [0]).is_ok_and(|count| count == 0) {
+                        gone.fetch_add(1, Ordering::SeqCst);
+                    }
+                    return;
+                }
                 if body["stream"] == true {
                     // Word by word, and with a rest in the middle.
                     write!(socket, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
@@ -439,7 +454,7 @@ fn join_with_a_model(pool: &mut Pool, machine: &str) -> (Arc<AtomicU32>, PathBuf
             });
         }
     });
-    (most, told)
+    (most, told, left)
 }
 
 #[cfg(unix)]
@@ -447,7 +462,7 @@ fn join_with_a_model(pool: &mut Pool, machine: &str) -> (Arc<AtomicU32>, PathBuf
 fn asks_a_model_and_gives_the_answers_in_order() {
     const SLOTS: usize = 4;
     let mut pool = Pool::with(&["a"]);
-    let (most, told) = join_with_a_model(&mut pool, "a");
+    let (most, told, _) = join_with_a_model(&mut pool, "a");
     let questions: String = (0..60).map(|number| format!("question {number}\n\n")).collect();
     fs::write(pool.folder.join("here/questions"), questions + "refused\n").unwrap();
     let slots = SLOTS.to_string();
@@ -469,7 +484,7 @@ fn asks_a_model_and_gives_the_answers_in_order() {
 #[test]
 fn answers_as_the_openai_api_at_one_address() {
     let mut pool = Pool::with(&["a"]);
-    let (_, told) = join_with_a_model(&mut pool, "a");
+    let (_, told, left) = join_with_a_model(&mut pool, "a");
     let serve = ["answer", "model.gguf", "--listen", "127.0.0.1:0"];
     let mut serve = pool.command("owner", &serve);
     let mut serve = serve.env("SOBRAS_API_KEY", "secret").stdout(Stdio::piped()).spawn().unwrap();
@@ -539,6 +554,32 @@ fn answers_as_the_openai_api_at_one_address() {
         words.len() == 3 && words[1].contains("two") && words[2] == "data: [DONE]",
         "{lines:?}"
     );
+    // Two callers leave, one with a word and the other with none. The model leaves both.
+    for more in [r#","stream":true"#, ""] {
+        let mut socket = TcpStream::connect(&address).unwrap();
+        let body = format!(r#"{{"messages":[{{"role":"user","content":"endless"}}]{more}}}"#);
+        let size = body.len();
+        write!(
+            socket,
+            "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {size}\r\n{heads}\r\n{body}"
+        )
+        .unwrap();
+        let before = left.load(Ordering::SeqCst);
+        match more {
+            "" => thread::sleep(Duration::from_millis(300)),
+            _ => {
+                let mut lines = BufReader::new(&socket).lines().map(Result::unwrap);
+                assert!(lines.any(|line| line.contains("one")));
+            }
+        }
+        assert_eq!(left.load(Ordering::SeqCst), before);
+        drop(socket);
+        let start = Instant::now();
+        while left.load(Ordering::SeqCst) == before {
+            assert!(start.elapsed() < Duration::from_secs(5), "the model goes on: {more}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
     assert_eq!(ask("refused", "").0, 400);
     assert_eq!(post(heads, "[]").0, 400);
     assert_eq!(post("Content-Type: application/json\r\n", "{}").0, 401);

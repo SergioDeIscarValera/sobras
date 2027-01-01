@@ -145,7 +145,8 @@ It knows `/v1/chat/completions`, `/v1/completions` and `/v1/models`. Each questi
 the fastest machine that has room, and to another one if that machine is lost; the header
 `X-Sobras-Machine` says which one answered. A program that asks for a stream gets the
 words as the model gives them. If the machine is lost in the middle of one, the stream ends
-with an error: what another machine says would not fit with what was already read.
+with an error: what another machine says would not fit with what was already read. If the program leaves
+before the end, the model stops with that answer and takes another one.
 
 For other machines to ask, say where to listen and a key, which they give as the one of
 the API. It travels without encryption, so do this only in a network that you trust:

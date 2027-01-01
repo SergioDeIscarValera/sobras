@@ -530,6 +530,19 @@ impl Board {
         true
     }
 
+    /// Ends pieces of an open job that nobody waits for. Who has them is told to leave them.
+    pub fn forget(&mut self, job: u64, pieces: &[usize]) {
+        let Some(work) = self.jobs.get_mut(&job).filter(|work| work.job.open) else { return };
+        for &index in pieces {
+            if work.pieces.get(index).is_some_and(|piece| !piece.finished) {
+                work.finish(index, Err("nobody waits for it".into()));
+                for seat in self.seats.values_mut() {
+                    seat.holding.remove(&PieceId { job, index });
+                }
+            }
+        }
+    }
+
     pub fn has(&self, job: u64) -> bool {
         self.jobs.contains_key(&job)
     }
@@ -1350,8 +1363,14 @@ mod tests {
         add(&mut board, 4, 1);
         add(&mut board, 5, 2);
         assert_eq!((load(&mut board, B).len(), load(&mut board, A).len()), (1, 1));
+        // Of two that nobody waits for, one was in hand and the other had no machine yet.
+        add(&mut board, 7, 1);
+        let held: Vec<_> = board.seats[&A].holding.keys().copied().collect();
+        board.forget(number, &[held[0].index, 7, 99]);
+        assert_eq!(board.unwanted(A, &held), [held[0]]);
+        assert!(load(&mut board, A).is_empty());
         board.cancel(number);
-        assert!(!board.has(number) && !board.add(number, 7, &Items::default()));
+        assert!(!board.has(number) && !board.add(number, 8, &Items::default()));
     }
 
     #[test]

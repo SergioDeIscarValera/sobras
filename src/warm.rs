@@ -13,7 +13,8 @@
 //! answers in any order, with `@sobras {"id": 3, "code": 0, "print": "42\n"}`. If some
 //! are larger than others it says so, as `"size": 17`, to know how fast each machine is.
 //! Before that, `@sobras {"id": 3, "part": "4"}` gives something to whoever asked. It may
-//! be lost on the way, so the last answer has it all again.
+//! be lost on the way, so the last answer has it all again. One that is kept for a job
+//! that is open also reads `{"leave": 3}`, when nobody waits for that piece any more.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -85,8 +86,6 @@ pub type Give = Box<dyn Fn(String) + Send>;
 struct State {
     /// Whether somebody reads what it says.
     reading: bool,
-    /// The number of the next piece.
-    next: u64,
     /// Answers that their piece has not taken yet.
     answers: HashMap<u64, (i32, Vec<u8>, f64)>,
     gives: HashMap<u64, Give>,
@@ -167,7 +166,6 @@ impl Warm {
         let (group, (to, from)) = started.recv().map_err(io::Error::other)??;
         let state = State {
             reading: false,
-            next: 0,
             answers: HashMap::new(),
             gives: HashMap::new(),
             ended: None,
@@ -224,28 +222,22 @@ impl Warm {
         Ok(ready)
     }
 
-    /// Tells it a piece, and waits for its answer. If it is one of several at once it has
-    /// a number, and may `give` something before it ends.
+    /// Tells it a piece, and waits for its answer. If it is one of several at once it is
+    /// told its number, and may `give` something before it ends.
     pub fn work(
         &self,
+        id: u64,
         item: &str,
         folder: &Path,
         give: Option<Give>,
         chatter: &mut File,
     ) -> io::Result<Told> {
         let several = give.is_some();
-        let id = {
-            let mut state = self.state();
-            state.next += 1;
-            let id = state.next - 1;
-            give.and_then(|give| state.gives.insert(id, give));
-            id
-        };
+        give.and_then(|give| self.state().gives.insert(id, give));
         let mut line = serde_json::to_vec(&Task { id: several.then_some(id), item, folder })?;
         line.push(b'\n');
         let start = Instant::now();
-        // If it is not there to read it, it will not be there to answer either.
-        let _ = self.to.lock().expect("a pipe is never left broken").write_all(&line);
+        self.say(&line);
         let ended = self.wait(id, several, chatter);
         let seconds = start.elapsed().as_secs_f64();
         let mut state = self.state();
@@ -257,6 +249,19 @@ impl Warm {
         state.used = Instant::now();
         let need = if code.is_ok() { state.count(&self.group, busy) } else { None };
         Ok(Told { code, said, seconds, size, need, known })
+    }
+
+    /// Tells it that nobody waits for a piece. It still has to answer it, but may do so
+    /// at once.
+    pub fn leave(&self, id: u64) {
+        if self.state().gives.contains_key(&id) {
+            self.say(format!("{{\"leave\":{id}}}\n").as_bytes());
+        }
+    }
+
+    /// If it is not there to read it, it will not be there to answer either.
+    fn say(&self, line: &[u8]) {
+        let _ = self.to.lock().expect("a pipe is never left broken").write_all(line);
     }
 
     /// Reads until there is an answer for a piece, unless another one is reading.
@@ -370,6 +375,8 @@ impl Drop for Warm {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::*;
     use crate::identity::tests::Folder;
 
@@ -422,7 +429,7 @@ mod tests {
         let (warm, mut chatter) = open(&folder);
         assert!(warm.ready(&mut chatter).unwrap().is_ok());
         for (item, code) in [("1", 0), ("bad", 4), ("ñ \"2\"", 0)] {
-            let told = warm.work(item, &folder.0, None, &mut chatter).unwrap();
+            let told = warm.work(0, item, &folder.0, None, &mut chatter).unwrap();
             assert_eq!(told.code, Ok(code));
             assert_eq!(std::fs::read_to_string(folder.0.join("made")).unwrap(), item);
             assert_eq!(told.said, format!("for {item}\n").as_bytes());
@@ -439,7 +446,7 @@ mod tests {
         let folder = Folder::new();
         let (warm, mut chatter) = open(&folder);
         assert!(warm.ready(&mut chatter).unwrap().is_ok());
-        let told = warm.work("crash", &folder.0, None, &mut chatter).unwrap();
+        let told = warm.work(0, "crash", &folder.0, None, &mut chatter).unwrap();
         assert_eq!(told.code, Err(7));
     }
 
@@ -448,15 +455,17 @@ mod tests {
         let folder = Folder::new();
         let (warm, mut chatter) = open(&folder);
         assert!(warm.ready(&mut chatter).unwrap().is_ok());
+        let next = AtomicU64::new(0);
         let tell = |items: &[String]| {
             thread::scope(|scope| {
                 let tell = |item: &String| {
                     let (warm, folder, item) = (&warm, &folder.0, item.clone());
+                    let id = next.fetch_add(1, Ordering::Relaxed);
                     let mut chatter = chatter.try_clone().unwrap();
                     scope.spawn(move || {
                         let (sender, given) = channel();
                         let give = Box::new(move |part| sender.send(part).unwrap());
-                        let told = warm.work(&item, folder, Some(give), &mut chatter).unwrap();
+                        let told = warm.work(id, &item, folder, Some(give), &mut chatter).unwrap();
                         (told, given.into_iter().collect::<Vec<_>>())
                     })
                 };

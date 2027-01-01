@@ -2,11 +2,11 @@
 //! machine. Each request is a piece of one job that never ends.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -21,6 +21,8 @@ use crate::submit::{self, News};
 
 /// How long a connection may stay without a request.
 const QUIET: Duration = Duration::from_secs(60);
+/// How long an answer may be silent before looking whether its caller is still there.
+const LOOK: Duration = Duration::from_millis(250);
 const LARGEST_HEAD: u64 = 64 * 1024;
 const LARGEST_BODY: usize = 16 << 20;
 /// Requests that are read or wait for an answer.
@@ -71,7 +73,7 @@ pub fn serve(line: Arc<Line>, address: Address) -> Result<()> {
     for _ in 0..count {
         let (desk, hello) = (desk.clone(), hello.clone());
         let body = json!({ "messages": [{ "role": "user", "content": "Hi" }], "max_tokens": 8 });
-        thread::spawn(move || hello.send(whole(&desk.ask("/v1/chat/completions", &body))));
+        thread::spawn(move || hello.send(whole(desk.ask("/v1/chat/completions", &body, None))));
     }
     drop(hello);
     let listen = listener.local_addr()?;
@@ -133,26 +135,92 @@ impl Reached {
     }
 }
 
-struct Ask {
-    item: String,
-    to: Sender<Heard>,
+/// The number that the piece of a question has, once it has one.
+type Place = Arc<OnceLock<usize>>;
+
+enum Ask {
+    Item {
+        item: String,
+        to: Sender<Heard>,
+        place: Place,
+    },
+    /// Nobody waits for this one any more.
+    Leave(Place),
 }
 
 /// Adds to the job what is asked, with all that gathers while a message travels.
 fn add(line: &Line, job: u64, asked: Receiver<Ask>, waiting: &Waiting) -> Result<()> {
     let mut from = 0;
     while let Ok(first) = asked.recv() {
-        let some: Vec<Ask> = std::iter::once(first).chain(asked.try_iter()).collect();
-        let items: Items = some.iter().map(|ask| &ask.item).collect();
-        let count = items.len();
+        let (mut items, mut left) = (Vec::new(), Vec::new());
         let mut all = waiting.lock().expect("a list is never left broken");
-        all.extend(some.into_iter().enumerate().map(|(place, ask)| (from + place, ask.to)));
+        for ask in std::iter::once(first).chain(asked.try_iter()) {
+            match ask {
+                Ask::Item { item, to, place } => {
+                    let index = *place.get_or_init(|| from + items.len());
+                    all.insert(index, to);
+                    items.push(item);
+                }
+                // It was asked before it was left.
+                Ask::Leave(place) => left.extend(place.get().copied()),
+            }
+        }
         drop(all);
-        let request = Request::Add { job, from, items };
-        line.patiently(|| line.ask(&request))?;
-        from += count;
+        if !items.is_empty() {
+            let count = items.len();
+            let request = Request::Add { job, from, items: items.iter().collect() };
+            line.patiently(|| line.ask(&request))?;
+            from += count;
+        }
+        if !left.is_empty() {
+            let request = Request::Forget { job, pieces: left };
+            line.patiently(|| line.ask(&request))?;
+        }
     }
     Ok(())
+}
+
+/// What comes back to a caller, for as long as it is there. If it leaves before the end,
+/// the pool is told.
+struct Hearing {
+    heard: Receiver<Heard>,
+    place: Place,
+    asks: Sender<Ask>,
+    /// None if it is this program that asks.
+    caller: Option<TcpStream>,
+    whole: bool,
+}
+
+impl Iterator for Hearing {
+    type Item = Heard;
+
+    fn next(&mut self) -> Option<Heard> {
+        loop {
+            match self.heard.recv_timeout(LOOK) {
+                Ok(heard) => {
+                    self.whole |= matches!(heard, Heard::Whole(_));
+                    return Some(heard);
+                }
+                Err(RecvTimeoutError::Timeout) if !self.caller.as_ref().is_some_and(is_gone) => {}
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
+impl Drop for Hearing {
+    fn drop(&mut self) {
+        if !self.whole {
+            let _ = self.asks.send(Ask::Leave(self.place.clone()));
+        }
+    }
+}
+
+/// Whether a caller closed its connection. Only one thread uses it.
+fn is_gone(caller: &TcpStream) -> bool {
+    let seen = caller.set_nonblocking(true).and_then(|()| caller.peek(&mut [0]));
+    let back = caller.set_nonblocking(false);
+    back.is_err() || seen.map_or_else(|error| error.kind() != ErrorKind::WouldBlock, |n| n == 0)
 }
 
 /// Gives each answer to whoever waits for it.
@@ -237,9 +305,9 @@ impl Desk {
         let (mut from, mut to) = (BufReader::new(socket.try_clone()?), socket);
         while let Some(call) = hear(&mut from, &mut to)? {
             let stays = call.heads.get("connection").is_none_or(|how| *how != "close");
-            let Reached { code, body, host } = match self.reply(&call) {
+            let Reached { code, body, host } = match self.reply(&call, &to)? {
                 Said::All(reached) => reached,
-                Said::Comes { heard, usage } => match stream(&heard, usage, &mut to)? {
+                Said::Comes { heard, usage } => match stream(heard, usage, &mut to)? {
                     Some(reached) => reached,
                     // It ends when the connection does.
                     None => break,
@@ -262,9 +330,9 @@ impl Desk {
         Ok(())
     }
 
-    fn reply(&self, call: &Call) -> Said {
-        let refuse = |code, why| Said::All(Reached::failed(code, why));
-        let tell = |body| Said::All(Reached::here(200, body));
+    fn reply(&self, call: &Call, caller: &TcpStream) -> Result<Said> {
+        let refuse = |code, why| Ok(Said::All(Reached::failed(code, why)));
+        let tell = |body| Ok(Said::All(Reached::here(200, body)));
         let given = call.heads.get("authorization").and_then(|text| text.strip_prefix("Bearer "));
         if self.key.as_ref().is_some_and(|key| !given.is_some_and(|given| is_same(key, given))) {
             return refuse(401, "the key is not the one of this address");
@@ -285,12 +353,12 @@ impl Desk {
                 let Ok(body @ Value::Object(_)) = serde_json::from_slice(&call.body) else {
                     return refuse(400, "the body is not an object of JSON");
                 };
-                let heard = self.ask(path, &body);
+                let heard = self.ask(path, &body, Some(caller.try_clone()?));
                 if body["stream"] == true {
                     let usage = body["stream_options"]["include_usage"] == true;
-                    return Said::Comes { heard, usage };
+                    return Ok(Said::Comes { heard, usage });
                 }
-                Said::All(whole(&heard))
+                Ok(Said::All(whole(heard)))
             }
             (_, "/health" | "/v1/models" | "/v1/chat/completions" | "/v1/completions") => {
                 refuse(405, "that is asked in another way")
@@ -300,11 +368,11 @@ impl Desk {
     }
 
     /// Asks the pool. If it is gone, nothing will be heard.
-    fn ask(&self, path: &str, body: &Value) -> Receiver<Heard> {
+    fn ask(&self, path: &str, body: &Value, caller: Option<TcpStream>) -> Hearing {
         let item = json!({ "path": path, "body": body }).to_string();
-        let (to, heard) = channel();
-        let _ = self.asks.send(Ask { item, to });
-        heard
+        let ((to, heard), place) = (channel(), Place::default());
+        let _ = self.asks.send(Ask::Item { item, to, place: place.clone() });
+        Hearing { heard, place, asks: self.asks.clone(), caller, whole: false }
     }
 }
 
@@ -313,7 +381,7 @@ enum Said {
     All(Reached),
     /// It comes little by little, and with what it took if that was asked.
     Comes {
-        heard: Receiver<Heard>,
+        heard: Hearing,
         usage: bool,
     },
 }
@@ -324,8 +392,8 @@ fn by(host: Option<&str>) -> String {
 }
 
 /// Waits for all of an answer.
-fn whole(heard: &Receiver<Heard>) -> Reached {
-    let whole = heard.iter().find_map(|heard| match heard {
+fn whole(mut heard: impl Iterator<Item = Heard>) -> Reached {
+    let whole = heard.find_map(|heard| match heard {
         Heard::Whole(reached) => Some(reached),
         Heard::Part(_) => None,
     });
@@ -333,7 +401,11 @@ fn whole(heard: &Receiver<Heard>) -> Reached {
 }
 
 /// Writes an answer as it comes. Returns it if it failed before anything was written.
-fn stream(heard: &Receiver<Heard>, usage: bool, to: &mut impl Write) -> Result<Option<Reached>> {
+fn stream(
+    heard: impl Iterator<Item = Heard>,
+    usage: bool,
+    to: &mut impl Write,
+) -> Result<Option<Reached>> {
     // How many parts were written, and of which answer: if its machine was lost in the
     // middle another one started again, and the two do not fit together.
     let (mut count, mut id) = (0, None::<String>);
@@ -454,7 +526,7 @@ mod tests {
         all.into_iter().for_each(|one| to.send(one).unwrap());
         drop(to);
         let mut text = Vec::new();
-        let reached = stream(&heard, false, &mut text).unwrap();
+        let reached = stream(heard.into_iter(), false, &mut text).unwrap();
         (String::from_utf8(text).unwrap(), reached)
     }
 

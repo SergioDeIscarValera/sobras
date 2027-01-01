@@ -401,6 +401,24 @@ fn join_with_a_model(pool: &mut Pool, machine: &str) -> (Arc<AtomicU32>, PathBuf
                 let mut body = vec![0; size];
                 from.read_exact(&mut body).unwrap();
                 let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                if body["stream"] == true {
+                    // Word by word, and with a rest in the middle.
+                    write!(socket, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                        .unwrap();
+                    let word =
+                        |word| serde_json::json!([{ "index": 0, "delta": { "content": word } }]);
+                    for choices in [word("one"), word("two"), serde_json::json!([])] {
+                        let mut part = serde_json::json!({ "id": "x", "choices": choices });
+                        if choices == serde_json::json!([]) {
+                            part["usage"] = serde_json::json!({ "completion_tokens": 2 });
+                        }
+                        let part = format!("data: {part}\n\n");
+                        write!(socket, "{:x}\r\n{part}\r\n", part.len()).unwrap();
+                        thread::sleep(Duration::from_millis(400));
+                    }
+                    write!(socket, "e\r\ndata: [DONE]\n\n\r\n0\r\n\r\n").unwrap();
+                    return;
+                }
                 let (mut code, mut answer) = (200, serde_json::json!({}));
                 if let Some(question) = body["messages"][0]["content"].as_str() {
                     seen.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
@@ -492,11 +510,35 @@ fn answers_as_the_openai_api_at_one_address() {
             });
         }
     });
-    let (code, body) = ask("question 1", r#","stream":true"#);
-    let parts: Vec<&str> = body.lines().filter_map(|line| line.strip_prefix("data: ")).collect();
-    assert_eq!((code, parts.len(), parts[2]), (200, 3, "[DONE]"));
-    let first: serde_json::Value = serde_json::from_str(parts[0]).unwrap();
-    assert_eq!(first["choices"][0]["delta"]["content"], "to question 1");
+    let (code, body) =
+        ask("question 1", r#","stream":true,"stream_options":{"include_usage":true}"#);
+    assert_eq!((code, body.matches("data: ").count()), (200, 4));
+    assert!(body.contains("completion_tokens") && body.ends_with("data: [DONE]\n\n"), "{body}");
+    // The first word comes long before the last one, and nobody asked for the usage.
+    let mut socket = TcpStream::connect(&address).unwrap();
+    let body = r#"{"messages":[{"role":"user","content":"1"}],"stream":true}"#;
+    let size = body.len();
+    write!(
+        socket,
+        "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {size}\r\n{heads}\r\n{body}"
+    )
+    .unwrap();
+    let mut first = None;
+    let lines: Vec<String> = BufReader::new(socket)
+        .lines()
+        .map(Result::unwrap)
+        .inspect(|line| {
+            if line.contains("one") {
+                first = Some(Instant::now());
+            }
+        })
+        .collect();
+    assert!(first.unwrap().elapsed() > Duration::from_millis(600), "{lines:?}");
+    let words: Vec<_> = lines.iter().filter(|line| line.starts_with("data: ")).collect();
+    assert!(
+        words.len() == 3 && words[1].contains("two") && words[2] == "data: [DONE]",
+        "{lines:?}"
+    );
     assert_eq!(ask("refused", "").0, 400);
     assert_eq!(post(heads, "[]").0, 400);
     assert_eq!(post("Content-Type: application/json\r\n", "{}").0, 401);

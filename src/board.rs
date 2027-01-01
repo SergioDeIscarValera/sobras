@@ -8,7 +8,9 @@ use crate::check::{Answer, agreed, judge, may};
 use crate::id::{Hash, Key};
 use crate::items::{Items, WORDS, words};
 use crate::need::Need;
-use crate::protocol::{Finished, Job, Machine, Outcome, Piece, PieceId, Printed, Program, Said};
+use crate::protocol::{
+    Finished, Job, Machine, Outcome, Part, Piece, PieceId, Printed, Program, Said,
+};
 use crate::span::{Slicer, Span};
 use crate::store::Named;
 
@@ -36,6 +38,8 @@ const MOST_CARE: usize = 4;
 const AGAIN: f64 = 5.0;
 /// As many results as fit well in one message.
 const BATCH: usize = 1000;
+/// What pieces gave before they ended, and waits for somebody to take it.
+const MOST_PARTS: usize = 100_000;
 /// How much longer a piece takes each time that the pieces at once are twice as many,
 /// until it is measured. Graphics cards gave from 1.2 to 1.5 with a language model.
 const SLOWER: f64 = 1.4;
@@ -161,6 +165,8 @@ struct Work {
     unable: HashMap<Key, String>,
     /// What its pieces say, if they are followed and nobody was told yet.
     lines: BTreeMap<usize, Said>,
+    /// What they have given before they end, that nobody was told yet.
+    parts: Vec<Part>,
     /// When it will be given up, if nobody asks for it before.
     until: Instant,
 }
@@ -498,6 +504,7 @@ impl Board {
             shares: HashMap::new(),
             unable: HashMap::new(),
             lines: BTreeMap::new(),
+            parts: Vec::new(),
             until: now + AWAY,
             job,
         };
@@ -593,6 +600,25 @@ impl Board {
             let said = Said { index: id.index, host: seat.machine.host.clone(), line };
             work.lines.insert(id.index, said);
         }
+    }
+
+    /// Notes something that a piece gives before it ends.
+    pub fn give(&mut self, key: Key, id: PieceId, from: usize, text: String) {
+        let Some(seat) = self.seats.get(&key).filter(|seat| seat.holding.contains_key(&id)) else {
+            return;
+        };
+        // If nobody takes them they are lost, and come again when the piece ends.
+        if let Some(work) = self.jobs.get_mut(&id.job)
+            && work.parts.len() < MOST_PARTS
+        {
+            let host = seat.machine.host.clone();
+            work.parts.push(Part { index: id.index, host, from, text });
+        }
+    }
+
+    /// What the pieces of a job have given since the last time.
+    pub fn parts(&mut self, job: u64) -> Vec<Part> {
+        self.jobs.get_mut(&job).map(|work| std::mem::take(&mut work.parts)).unwrap_or_default()
     }
 
     /// What the pieces of a job have said since the last time.
@@ -1054,7 +1080,8 @@ impl Board {
         work.until = now + AWAY;
         let known = work.seen + work.finished.len();
         let new = known.saturating_sub(seen);
-        Some((new > 0, new >= BATCH || known == work.total()))
+        let some = new > 0 || !work.parts.is_empty();
+        Some((some, new >= BATCH || known == work.total()))
     }
 
     /// What finished in a job after the first `seen`, how many run now, and how

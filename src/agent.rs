@@ -26,7 +26,7 @@ use crate::protocol::{Machine, Outcome, PORT, Piece, PieceId, Printed, Reply, Re
 use crate::share::{self, LARGE, Share};
 use crate::store::{Blob, Named, Store, blob_of, inside, matches, walk};
 use crate::swarm::Neighbour;
-use crate::warm::{Told, Warm};
+use crate::warm::{Give, Told, Warm};
 
 /// Where what a piece prints is kept, in its folder.
 const OUTPUT: &str = "output";
@@ -217,6 +217,8 @@ enum News {
     Exited,
     Uses(Need),
     Says(String),
+    /// Something it gives before it ends, and how many it gave before.
+    Gives(usize, String),
     Done(Outcome),
 }
 
@@ -670,11 +672,13 @@ impl Agent {
             drop(untold);
             let (mut exited, mut needs, mut longest) = (Vec::new(), Vec::new(), 0.0_f64);
             let (mut done, mut ended, mut lines) = (Vec::new(), Vec::new(), Vec::new());
+            let mut parts = Vec::new();
             for (turn, news) in news.into_iter().filter(|(turn, _)| self.holds(*turn)) {
                 match news {
                     News::Exited => exited.push(turn.id),
                     News::Uses(need) => needs.push((turn.id, need)),
                     News::Says(line) => lines.push((turn.id, line)),
+                    News::Gives(from, text) => parts.push((turn.id, from, text)),
                     News::Done(outcome) => {
                         if let Outcome::Ended { seconds, .. } = outcome {
                             longest = longest.max(seconds);
@@ -684,10 +688,11 @@ impl Agent {
                     }
                 }
             }
-            if exited.is_empty() && needs.is_empty() && lines.is_empty() && done.is_empty() {
+            let some = !(exited.is_empty() && needs.is_empty() && lines.is_empty());
+            if !some && parts.is_empty() && done.is_empty() {
                 continue;
             }
-            let report = Request::Report { exited, needs, lines, done };
+            let report = Request::Report { exited, needs, lines, parts, done };
             // If it does not get there, the coordinator gives the pieces to others.
             let _ = self.insist(&ended, longest, || self.timed(|| self.line.ask(&report)));
             let mut held = self.held();
@@ -859,7 +864,13 @@ impl Agent {
         drop(alone);
         // Loading is not part of what a piece takes: it is done once.
         let others = self.telling.fetch_add(1, Ordering::Relaxed);
-        let told = ready.map(|_| warm.work(item, folder, piece.shared, &mut output));
+        let (agent, given) = (busy.agent.clone(), AtomicUsize::new(0));
+        let give = move |text| {
+            let from = given.fetch_add(1, Ordering::Relaxed);
+            agent.tell(turn, News::Gives(from, text));
+        };
+        let give = piece.shared.then_some(Box::new(give) as Give);
+        let told = ready.map(|_| warm.work(item, folder, give, &mut output));
         let still = self.telling.fetch_sub(1, Ordering::Relaxed) - 1;
         let told = told.unwrap_or_else(|code| Ok(Told::ended(code)))?;
         if piece.pairs {

@@ -113,7 +113,9 @@ The model has to fit in the card of each machine that takes part: `--on` chooses
 ### Ask a language model many things
 
 Each machine needs the server of [llama.cpp](https://github.com/ggml-org/llama.cpp/releases),
-in the build for its card. It says where it is, unless `llama-server` is in its PATH:
+in the build for its card. For an NVIDIA one that is CUDA: an RTX 3050 Ti answered 18.1
+questions a second with it, and 13.6 with Vulkan. It says where it is, unless
+`llama-server` is in its PATH:
 
 ```bash
 sobras join --program llama=/home/me/llama/llama-server

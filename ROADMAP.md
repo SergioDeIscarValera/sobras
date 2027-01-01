@@ -170,7 +170,7 @@ One address, compatible with the OpenAI API, in front of every machine.
 - [x] One address, which gives each request to the fastest machine that has room
 - [x] Batch jobs over thousands of prompts
 - [ ] Several models at one address, each request to a machine that has it in memory
-- [ ] Answers that come word by word
+- [x] Answers that come word by word
 
 **Closes at** 80 % efficiency on a batch job. Reached: 97 % with three graphics cards, of
 NVIDIA and AMD, on Linux and Windows. They answered 1900 questions in 92.8 s, 20.5 a second,

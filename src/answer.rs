@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -16,7 +16,7 @@ use crate::Result;
 use crate::items::Items;
 use crate::line::{Line, surprise};
 use crate::model::{self, Questions};
-use crate::protocol::{Outcome, Printed, Reply, Request};
+use crate::protocol::{Outcome, Part, Printed, Reply, Request};
 use crate::submit::{self, News};
 
 /// How long a connection may stay without a request.
@@ -71,7 +71,7 @@ pub fn serve(line: Arc<Line>, address: Address) -> Result<()> {
     for _ in 0..count {
         let (desk, hello) = (desk.clone(), hello.clone());
         let body = json!({ "messages": [{ "role": "user", "content": "Hi" }], "max_tokens": 8 });
-        thread::spawn(move || hello.send(desk.ask("/v1/chat/completions", &body)));
+        thread::spawn(move || hello.send(whole(&desk.ask("/v1/chat/completions", &body))));
     }
     drop(hello);
     let listen = listener.local_addr()?;
@@ -107,7 +107,14 @@ pub fn serve(line: Arc<Line>, address: Address) -> Result<()> {
 }
 
 /// Those that wait for the answer to a piece, in the order of the pieces.
-type Waiting = Mutex<HashMap<usize, Sender<Reached>>>;
+type Waiting = Mutex<HashMap<usize, Sender<Heard>>>;
+
+/// What comes back of a question.
+enum Heard {
+    /// Some of it, if it was asked as a stream.
+    Part(Part),
+    Whole(Reached),
+}
 
 /// An answer, and the machine that gave it.
 struct Reached {
@@ -128,7 +135,7 @@ impl Reached {
 
 struct Ask {
     item: String,
-    to: Sender<Reached>,
+    to: Sender<Heard>,
 }
 
 /// Adds to the job what is asked, with all that gathers while a message travels.
@@ -154,7 +161,18 @@ fn give(line: &Line, job: u64, waiting: &Waiting) -> Result<()> {
     thread::scope(|scope| {
         let follower = scope.spawn(move || submit::follow(line, job, &sender));
         for news in news {
-            let News::Finished(finished) = news else { continue };
+            let finished = match news {
+                News::Finished(finished) => finished,
+                News::Parts(parts) => {
+                    let all = waiting.lock().expect("a list is never left broken");
+                    for part in parts {
+                        // Whoever asked may have left.
+                        all.get(&part.index).map(|to| to.send(Heard::Part(part)));
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
             for finished in finished {
                 let mut all = waiting.lock().expect("a list is never left broken");
                 let to = all.remove(&finished.index);
@@ -168,11 +186,10 @@ fn give(line: &Line, job: u64, waiting: &Waiting) -> Result<()> {
                     Ok(_) => Err(surprise()),
                     Err(reason) => Err(reason.into()),
                 };
-                // Whoever asked may have left.
                 let mut reached =
                     reached.unwrap_or_else(|why| Reached::failed(503, &why.to_string()));
                 reached.host = finished.host;
-                to.map(|to| to.send(reached));
+                to.map(|to| to.send(Heard::Whole(reached)));
             }
         }
         follower.join().expect("it does not panic")
@@ -182,7 +199,8 @@ fn give(line: &Line, job: u64, waiting: &Waiting) -> Result<()> {
 fn read(line: &Line, output: Printed) -> Result<Reached> {
     let mut whole: Value = serde_json::from_str(&text(line, output)?)?;
     let code = whole["code"].as_u64().ok_or_else(surprise)?;
-    Ok(Reached::here(code as u32, whole["body"].take()))
+    let body = if whole["parts"].is_null() { "body" } else { "parts" };
+    Ok(Reached::here(code as u32, whole[body].take()))
 }
 
 fn text(line: &Line, printed: Printed) -> Result<String> {
@@ -219,19 +237,23 @@ impl Desk {
         let (mut from, mut to) = (BufReader::new(socket.try_clone()?), socket);
         while let Some(call) = hear(&mut from, &mut to)? {
             let stays = call.heads.get("connection").is_none_or(|how| *how != "close");
-            let (Reached { code, body, host }, stream) = self.reply(&call);
-            let (kind, body) = match stream {
-                true => ("text/event-stream", pour(&body)),
-                false => ("application/json", body.to_string()),
+            let Reached { code, body, host } = match self.reply(&call) {
+                Said::All(reached) => reached,
+                Said::Comes { heard, usage } => match stream(&heard, usage, &mut to)? {
+                    Some(reached) => reached,
+                    // It ends when the connection does.
+                    None => break,
+                },
             };
+            let body = body.to_string();
             let after = if stays { "keep-alive" } else { "close" };
-            let host = host.map_or(String::new(), |host| format!("X-Sobras-Machine: {host}\r\n"));
             write!(
                 to,
-                "HTTP/1.1 {code} {}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
-                 Connection: {after}\r\n{host}\r\n{body}",
+                "HTTP/1.1 {code} {}\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: {after}\r\n{}\r\n{body}",
                 if code == 200 { "OK" } else { "Error" },
-                body.len()
+                body.len(),
+                by(host.as_deref())
             )?;
             if !stays {
                 break;
@@ -240,10 +262,9 @@ impl Desk {
         Ok(())
     }
 
-    /// An answer, and whether it goes as a stream.
-    fn reply(&self, call: &Call) -> (Reached, bool) {
-        let refuse = |code, why| (Reached::failed(code, why), false);
-        let tell = |body| (Reached::here(200, body), false);
+    fn reply(&self, call: &Call) -> Said {
+        let refuse = |code, why| Said::All(Reached::failed(code, why));
+        let tell = |body| Said::All(Reached::here(200, body));
         let given = call.heads.get("authorization").and_then(|text| text.strip_prefix("Bearer "));
         if self.key.as_ref().is_some_and(|key| !given.is_some_and(|given| is_same(key, given))) {
             return refuse(401, "the key is not the one of this address");
@@ -261,17 +282,15 @@ impl Desk {
                 if !kind.to_ascii_lowercase().starts_with("application/json") {
                     return refuse(415, "the body has to be application/json");
                 }
-                let Ok(Value::Object(mut body)) = serde_json::from_slice(&call.body) else {
+                let Ok(body @ Value::Object(_)) = serde_json::from_slice(&call.body) else {
                     return refuse(400, "the body is not an object of JSON");
                 };
-                let stream = body.remove("stream") == Some(true.into());
-                let options = body.remove("stream_options");
-                let mut reached = self.ask(path, &body.into());
-                if stream && options.is_none_or(|options| options["include_usage"] != true) {
-                    reached.body.as_object_mut().map(|body| body.remove("usage"));
+                let heard = self.ask(path, &body);
+                if body["stream"] == true {
+                    let usage = body["stream_options"]["include_usage"] == true;
+                    return Said::Comes { heard, usage };
                 }
-                let stream = stream && reached.code == 200;
-                (reached, stream)
+                Said::All(whole(&heard))
             }
             (_, "/health" | "/v1/models" | "/v1/chat/completions" | "/v1/completions") => {
                 refuse(405, "that is asked in another way")
@@ -280,16 +299,105 @@ impl Desk {
         }
     }
 
-    /// Asks the pool, and waits for the answer.
-    fn ask(&self, path: &str, body: &Value) -> Reached {
+    /// Asks the pool. If it is gone, nothing will be heard.
+    fn ask(&self, path: &str, body: &Value) -> Receiver<Heard> {
         let item = json!({ "path": path, "body": body }).to_string();
-        let (to, reached) = channel();
-        let gone = |_| Reached::failed(503, "the pool is gone");
-        if self.asks.send(Ask { item, to }).is_err() {
-            return gone(());
-        }
-        reached.recv().unwrap_or_else(|_| gone(()))
+        let (to, heard) = channel();
+        let _ = self.asks.send(Ask { item, to });
+        heard
     }
+}
+
+/// What to say to a request.
+enum Said {
+    All(Reached),
+    /// It comes little by little, and with what it took if that was asked.
+    Comes {
+        heard: Receiver<Heard>,
+        usage: bool,
+    },
+}
+
+/// The header with the machine that answered.
+fn by(host: Option<&str>) -> String {
+    host.map_or(String::new(), |host| format!("X-Sobras-Machine: {host}\r\n"))
+}
+
+/// Waits for all of an answer.
+fn whole(heard: &Receiver<Heard>) -> Reached {
+    let whole = heard.iter().find_map(|heard| match heard {
+        Heard::Whole(reached) => Some(reached),
+        Heard::Part(_) => None,
+    });
+    whole.unwrap_or_else(|| Reached::failed(503, "the pool is gone"))
+}
+
+/// Writes an answer as it comes. Returns it if it failed before anything was written.
+fn stream(heard: &Receiver<Heard>, usage: bool, to: &mut impl Write) -> Result<Option<Reached>> {
+    // How many parts were written, and of which answer: if its machine was lost in the
+    // middle another one started again, and the two do not fit together.
+    let (mut count, mut id) = (0, None::<String>);
+    let mut write = |parts: &[String], host: Option<&str>, to: &mut dyn Write| -> Result<bool> {
+        let mut text = String::new();
+        for part in parts {
+            let body: Value = serde_json::from_str(part)?;
+            let its = body["id"].to_string();
+            if id.is_none() {
+                text += "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                         Cache-Control: no-cache\r\nConnection: close\r\n";
+                text += &format!("{}\r\n", by(host));
+            }
+            if *id.get_or_insert_with(|| its.clone()) != its {
+                return Ok(false);
+            }
+            let last = body["choices"].as_array().is_some_and(Vec::is_empty);
+            if usage || !last {
+                text += &format!("data: {part}\n\n");
+            }
+        }
+        to.write_all(text.as_bytes())?;
+        Ok(true)
+    };
+    let mut failed = None;
+    for heard in heard {
+        match heard {
+            // One that is not the next comes again at the end.
+            Heard::Part(part) if part.from == count => {
+                if write(&[part.text], Some(&part.host), to)? {
+                    count += 1;
+                }
+            }
+            Heard::Part(_) => {}
+            Heard::Whole(reached) => {
+                let parts: Option<Vec<String>> = match &reached.body {
+                    Value::Array(parts) if reached.code == 200 => {
+                        parts.iter().map(|part| part.as_str().map(Into::into)).collect()
+                    }
+                    _ => None,
+                };
+                let Some(parts) = parts else {
+                    failed = Some(reached);
+                    break;
+                };
+                let first = &parts[..parts.len().min(1)];
+                let rest = parts.get(count..).unwrap_or_default();
+                // Nothing is left to write of the first: it only says if it is the same.
+                let same = count == 0 || write(first, None, &mut std::io::sink())?;
+                if same && write(rest, reached.host.as_deref(), to)? {
+                    to.write_all(b"data: [DONE]\n\n")?;
+                    return Ok(None);
+                }
+                break;
+            }
+        }
+    }
+    if count == 0 {
+        return Ok(Some(failed.unwrap_or_else(|| Reached::failed(503, "the pool is gone"))));
+    }
+    let lost = Reached::failed(503, "the machine was lost in the middle of the answer");
+    let Reached { body, .. } = failed.unwrap_or(lost);
+    write!(to, "data: {body}\n\n")?;
+    Ok(None)
 }
 
 /// Compares two keys in a time that does not say where they differ.
@@ -336,48 +444,81 @@ fn hear(from: &mut impl BufRead, to: &mut impl Write) -> Result<Option<Call>> {
     Ok(Some(Call { how, path, heads, body }))
 }
 
-/// A whole answer as a stream of one part, for those that only know how to read that.
-fn pour(answer: &Value) -> String {
-    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
-    let created = answer["created"].as_u64().unwrap_or(now.map_or(0, |now| now.as_secs()));
-    let part = |choices: Value| {
-        let mut part = json!({
-            "id": answer["id"], "created": created, "model": answer["model"], "choices": choices,
-            "object": "chat.completion.chunk",
-        });
-        if answer["object"] == "text_completion" {
-            part["object"] = "text_completion".into();
-        }
-        part
-    };
-    let list = answer["choices"].as_array().cloned().unwrap_or_default();
-    let mut parts = Vec::new();
-    for mut choice in list {
-        let end = json!({ "index": choice["index"], "finish_reason": choice["finish_reason"] });
-        let mut end = end;
-        choice["finish_reason"] = Value::Null;
-        if let Some(choice) = choice.as_object_mut()
-            && let Some(mut message) = choice.remove("message")
-        {
-            // Of each call to a tool, the parts say which one it is.
-            for (index, call) in
-                message["tool_calls"].as_array_mut().into_iter().flatten().enumerate()
-            {
-                call["index"] = index.into();
-            }
-            choice.insert("delta".into(), message);
-            end["delta"] = json!({});
-        } else {
-            end["text"] = "".into();
-        }
-        parts.push(part(json!([choice])));
-        parts.push(part(json!([end])));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a caller reads of a stream, and the answer if it failed before it began.
+    fn read_stream(all: Vec<Heard>) -> (String, Option<Reached>) {
+        let (to, heard) = channel();
+        all.into_iter().for_each(|one| to.send(one).unwrap());
+        drop(to);
+        let mut text = Vec::new();
+        let reached = stream(&heard, false, &mut text).unwrap();
+        (String::from_utf8(text).unwrap(), reached)
     }
-    if !answer["usage"].is_null() {
-        let mut last = part(json!([]));
-        last["usage"] = answer["usage"].clone();
-        parts.push(last);
+
+    fn text(id: &str, place: usize) -> String {
+        json!({ "id": id, "choices": [place] }).to_string()
     }
-    let parts: String = parts.iter().map(|part| format!("data: {part}\n\n")).collect();
-    parts + "data: [DONE]\n\n"
+
+    fn part(host: &str, id: &str, from: usize) -> Heard {
+        Heard::Part(Part { index: 0, host: host.into(), from, text: text(id, from) })
+    }
+
+    fn end(id: &str) -> Heard {
+        let parts: Vec<_> = (0..4).map(|place| text(id, place)).collect();
+        Heard::Whole(Reached::here(200, json!(parts)))
+    }
+
+    /// The places of the parts that were written, when all went well.
+    fn places(text: &str) -> Vec<u64> {
+        assert!(text.starts_with("HTTP/1.1 200") && text.ends_with("data: [DONE]\n\n"), "{text}");
+        let parts = text.lines().filter_map(|line| line.strip_prefix("data: {"));
+        let parts = parts.map(|part| serde_json::from_str::<Value>(&format!("{{{part}")).unwrap());
+        parts.map(|part| part["choices"][0].as_u64().unwrap()).collect()
+    }
+
+    #[test]
+    fn a_stream_has_each_part_once_whatever_is_lost_or_repeated() {
+        let all: [Vec<Heard>; 5] = [
+            (0..4).map(|from| part("a", "x", from)).chain([end("x")]).collect(),
+            vec![end("x")],
+            vec![part("a", "x", 1), part("a", "x", 2), end("x")],
+            vec![part("a", "x", 0), part("a", "x", 2), part("a", "x", 3), end("x")],
+            vec![part("a", "x", 0), part("a", "x", 0), part("a", "x", 1), end("x")],
+        ];
+        for heard in all {
+            let (text, reached) = read_stream(heard);
+            assert!(reached.is_none());
+            assert_eq!(places(&text), [0, 1, 2, 3]);
+        }
+    }
+
+    #[test]
+    fn two_answers_are_never_mixed_in_a_stream() {
+        // The machine was lost in the middle, and another one began again.
+        let heard = vec![
+            part("a", "x", 0),
+            part("b", "y", 0),
+            part("b", "y", 1),
+            part("b", "y", 2),
+            end("y"),
+        ];
+        let (text, reached) = read_stream(heard);
+        assert!(reached.is_none() && text.contains("lost in the middle"), "{text}");
+        assert!(!text.contains("\"y\"") && !text.contains("[DONE]"), "{text}");
+        // If nobody had read anything, it does not matter.
+        let (text, _) = read_stream(vec![part("a", "x", 1), part("b", "y", 0), end("y")]);
+        assert_eq!(places(&text), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_stream_that_never_began_has_its_own_code() {
+        let refused = Reached::here(400, json!({ "error": { "message": "too long" } }));
+        let (text, reached) = read_stream(vec![Heard::Whole(refused)]);
+        assert!(text.is_empty() && reached.is_some_and(|reached| reached.code == 400));
+        let (text, reached) = read_stream(Vec::new());
+        assert!(text.is_empty() && reached.is_some_and(|reached| reached.code == 503));
+    }
 }

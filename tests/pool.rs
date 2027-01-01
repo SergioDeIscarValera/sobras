@@ -401,6 +401,24 @@ fn join_with_a_model(pool: &mut Pool, machine: &str) -> (Arc<AtomicU32>, PathBuf
                 let mut body = vec![0; size];
                 from.read_exact(&mut body).unwrap();
                 let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                if body["stream"] == true {
+                    // Word by word, and with a rest in the middle.
+                    write!(socket, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                        .unwrap();
+                    let word =
+                        |word| serde_json::json!([{ "index": 0, "delta": { "content": word } }]);
+                    for choices in [word("one"), word("two"), serde_json::json!([])] {
+                        let mut part = serde_json::json!({ "id": "x", "choices": choices });
+                        if choices == serde_json::json!([]) {
+                            part["usage"] = serde_json::json!({ "completion_tokens": 2 });
+                        }
+                        let part = format!("data: {part}\n\n");
+                        write!(socket, "{:x}\r\n{part}\r\n", part.len()).unwrap();
+                        thread::sleep(Duration::from_millis(400));
+                    }
+                    write!(socket, "e\r\ndata: [DONE]\n\n\r\n0\r\n\r\n").unwrap();
+                    return;
+                }
                 let (mut code, mut answer) = (200, serde_json::json!({}));
                 if let Some(question) = body["messages"][0]["content"].as_str() {
                     seen.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
@@ -492,11 +510,35 @@ fn answers_as_the_openai_api_at_one_address() {
             });
         }
     });
-    let (code, body) = ask("question 1", r#","stream":true"#);
-    let parts: Vec<&str> = body.lines().filter_map(|line| line.strip_prefix("data: ")).collect();
-    assert_eq!((code, parts.len(), parts[2]), (200, 3, "[DONE]"));
-    let first: serde_json::Value = serde_json::from_str(parts[0]).unwrap();
-    assert_eq!(first["choices"][0]["delta"]["content"], "to question 1");
+    let (code, body) =
+        ask("question 1", r#","stream":true,"stream_options":{"include_usage":true}"#);
+    assert_eq!((code, body.matches("data: ").count()), (200, 4));
+    assert!(body.contains("completion_tokens") && body.ends_with("data: [DONE]\n\n"), "{body}");
+    // The first word comes long before the last one, and nobody asked for the usage.
+    let mut socket = TcpStream::connect(&address).unwrap();
+    let body = r#"{"messages":[{"role":"user","content":"1"}],"stream":true}"#;
+    let size = body.len();
+    write!(
+        socket,
+        "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {size}\r\n{heads}\r\n{body}"
+    )
+    .unwrap();
+    let mut first = None;
+    let lines: Vec<String> = BufReader::new(socket)
+        .lines()
+        .map(Result::unwrap)
+        .inspect(|line| {
+            if line.contains("one") {
+                first = Some(Instant::now());
+            }
+        })
+        .collect();
+    assert!(first.unwrap().elapsed() > Duration::from_millis(600), "{lines:?}");
+    let words: Vec<_> = lines.iter().filter(|line| line.starts_with("data: ")).collect();
+    assert!(
+        words.len() == 3 && words[1].contains("two") && words[2] == "data: [DONE]",
+        "{lines:?}"
+    );
     assert_eq!(ask("refused", "").0, 400);
     assert_eq!(post(heads, "[]").0, 400);
     assert_eq!(post("Content-Type: application/json\r\n", "{}").0, 401);
@@ -506,6 +548,12 @@ fn answers_as_the_openai_api_at_one_address() {
 
     let open = pool.owner(&["answer", "model.gguf", "--listen", "0.0.0.0:0"]);
     assert!(!open.status.success() && text(&open.stderr).contains("SOBRAS_API_KEY"));
+
+    // Killed without a goodbye, a machine does not keep the model in its memory.
+    let work = pool.folder.join("a/work");
+    assert!(!cfg!(target_os = "linux") || inside(&work) >= 2);
+    pool.kill("a");
+    nothing_is_left(&work);
 }
 
 /// With a program that says what Blender would, because CI has none.
@@ -573,6 +621,24 @@ fn renders_the_frames_of_a_scene_with_the_blender_that_a_machine_has() {
     assert_eq!(names, ["0002.png", "0005.png", "0008.png"]);
 }
 
+/// The processes that are in a folder.
+#[cfg(unix)]
+fn inside(folder: &Path) -> usize {
+    let processes = fs::read_dir("/proc").into_iter().flatten().flatten();
+    let places = processes.filter_map(|process| fs::read_link(process.path().join("cwd")).ok());
+    places.filter(|place| place.starts_with(folder)).count()
+}
+
+/// The system ends them a little after it is told. Alone, they would last a minute.
+#[cfg(unix)]
+fn nothing_is_left(folder: &Path) {
+    let start = Instant::now();
+    while cfg!(target_os = "linux") && inside(folder) > 0 {
+        assert!(start.elapsed() < Duration::from_secs(2), "{} are still there", inside(folder));
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// A machine that says goodbye takes what its commands started with it.
 #[cfg(unix)]
 #[test]
@@ -580,7 +646,8 @@ fn a_machine_that_is_stopped_leaves_nothing_behind() {
     let mut pool = Pool::with(&["a"]);
     let run = ["run", "--"];
     let script = "echo > started; (sleep 60; true) & sleep 60";
-    let mut job = pool.command("owner", &[&run[..], &shell(script)].concat()).spawn().unwrap();
+    let job = pool.command("owner", &[&run[..], &shell(script)].concat()).spawn().unwrap();
+    pool.programs.insert(0, ("job".into(), job));
     pool.wait_for(1, "1 pieces in hand");
     let work = pool.folder.join("a/work");
     let start = Instant::now();
@@ -592,24 +659,14 @@ fn a_machine_that_is_stopped_leaves_nothing_behind() {
         assert!(start.elapsed() < Duration::from_secs(10));
         thread::sleep(Duration::from_millis(20));
     }
-    let inside = || {
-        let processes = fs::read_dir("/proc").unwrap().flatten();
-        processes
-            .filter(|process| {
-                fs::read_link(process.path().join("cwd")).is_ok_and(|cwd| cwd.starts_with(&work))
-            })
-            .count()
-    };
-    assert!(!cfg!(target_os = "linux") || inside() >= 2);
+    assert!(!cfg!(target_os = "linux") || inside(&work) >= 2);
     let (_, mut agent) = pool.programs.pop().unwrap();
     let stopped = Command::new("kill").arg(agent.id().to_string()).status().unwrap();
     assert!(stopped.success());
     agent.wait().unwrap();
     // It said goodbye, so the coordinator knows at once.
     assert!(pool.machines()[0].contains("away"));
-    assert!(!cfg!(target_os = "linux") || inside() == 0);
-    job.kill().unwrap();
-    job.wait().unwrap();
+    nothing_is_left(&work);
 }
 
 #[test]

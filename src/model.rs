@@ -2,7 +2,7 @@
 //! llama.cpp server that it has, and answers as many at once as it was told.
 
 use std::fs;
-use std::io::{BufRead, Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 use crate::Result;
 use crate::items::Items;
+use crate::process;
 use crate::programs::{SOBRAS, VERSION, variable};
 use crate::protocol::Program;
 use crate::submit::Order;
@@ -138,7 +139,10 @@ pub fn work(model: &Path, at_once: usize, whole: bool) -> Result<()> {
             scope.spawn(|| {
                 let next = || asked.lock().expect("a list is never left broken").recv();
                 while let Ok(Task { id, item }) = next() {
-                    let (code, size, print) = match server.ask(&item, whole) {
+                    let give = |part: &str| {
+                        println!("@sobras {}", json!({ "id": id, "part": part }));
+                    };
+                    let (code, size, print) = match server.ask(&item, whole, &give) {
                         Ok((tokens, answer)) => (0, tokens, format!("{answer}\n")),
                         Err(error) => {
                             eprintln!("{error}");
@@ -176,7 +180,7 @@ impl Server {
         let program = std::env::var(variable(SERVER.0)).unwrap_or_else(|_| SERVER.1.into());
         // Nobody else takes it in the instant until the server does.
         let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port();
-        let child = Command::new(&program)
+        let child = process::tie(&mut Command::new(&program))
             .arg("--model")
             .arg(model)
             .args(["--host", "127.0.0.1", "--port", &port.to_string(), "--no-webui"])
@@ -187,7 +191,7 @@ impl Server {
             .spawn()
             .map_err(|error| format!("it has no llama.cpp server: {program}: {error}"))?;
         let mut server = Self { child, port };
-        while !server.post("GET", "/health", "").is_ok_and(|(code, _)| code == 200) {
+        while !server.call("GET", "/health", "").is_ok_and(|(code, _)| code == 200) {
             if let Some(status) = server.child.try_wait()? {
                 return Err(format!("the llama.cpp server did not open the model: {status}").into());
             }
@@ -198,26 +202,38 @@ impl Server {
 
     /// Answers a question. One that the server refuses has an error for an answer,
     /// because it would be refused everywhere. Returns its tokens too.
-    fn ask(&self, request: &str, whole: bool) -> Result<(f64, Value)> {
+    fn ask(&self, request: &str, whole: bool, give: &dyn Fn(&str)) -> Result<(f64, Value)> {
         const CHAT: &str = "/v1/chat/completions";
-        let (code, body) = if whole {
-            let Asked { path, body } = serde_json::from_str(request)?;
-            self.post("POST", &path, &body.to_string())?
+        let (code, mut from) = if whole {
+            let Asked { path, mut body } = serde_json::from_str(request)?;
+            let stream = body["stream"] == true;
+            if stream {
+                // To know how large it was.
+                body["stream_options"] = json!({ "include_usage": true });
+            }
+            let (code, from) = self.call("POST", &path, &body.to_string())?;
+            if stream && code == 200 {
+                let (tokens, parts) = pour(from, give)?;
+                return Ok((tokens, json!({ "code": code, "parts": parts })));
+            }
+            (code, from)
         } else {
-            self.post("POST", CHAT, request)?
+            self.call("POST", CHAT, request)?
         };
+        let mut body = String::new();
+        from.read_to_string(&mut body)?;
         if code >= 500 {
             return Err(format!("the llama.cpp server failed: {body}").into());
         }
         let body: Value = serde_json::from_str(&body).unwrap_or_else(|_| body.into());
-        let tokens = body["usage"]["completion_tokens"].as_f64().unwrap_or(1.0).max(1.0);
         let answer =
             if whole { json!({ "code": code, "body": body }) } else { answer(code, &body) };
-        Ok((tokens, answer))
+        Ok((tokens(&body).unwrap_or(1.0), answer))
     }
 
-    /// Asks the server something. It is in this machine, so a connection costs nothing.
-    fn post(&self, how: &str, path: &str, body: &str) -> Result<(u32, String)> {
+    /// Asks the server something, and returns the code and what has its body. It is in
+    /// this machine, so a connection costs nothing.
+    fn call(&self, how: &str, path: &str, body: &str) -> Result<(u32, Box<dyn BufRead>)> {
         let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port))?;
         write!(
             socket,
@@ -225,36 +241,91 @@ impl Server {
              Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         )?;
-        let mut whole = Vec::new();
-        socket.read_to_end(&mut whole)?;
-        parse(&String::from_utf8_lossy(&whole))
+        hear(BufReader::new(socket))
     }
 }
 
-/// The code and the body of an answer that ended when the connection did.
-fn parse(whole: &str) -> Result<(u32, String)> {
-    let (head, body) = whole.split_once("\r\n\r\n").ok_or("the server hung up")?;
-    let code = head.split(' ').nth(1).and_then(|code| code.parse().ok());
-    let chunked = head.to_ascii_lowercase().contains("transfer-encoding: chunked");
-    let body = if chunked { join_chunks(body)? } else { body.into() };
-    Ok((code.ok_or("the server does not speak HTTP")?, body))
+fn tokens(body: &Value) -> Option<f64> {
+    body["usage"]["completion_tokens"].as_f64().map(|tokens| tokens.max(1.0))
 }
 
-fn join_chunks(mut body: &str) -> Result<String> {
-    let mut whole = String::new();
-    loop {
-        let (size, rest) = body.split_once("\r\n").ok_or("an answer was cut")?;
-        let size = usize::from_str_radix(size.trim(), 16)?;
-        if size == 0 {
-            return Ok(whole);
+/// Gives each part of an answer as it comes. Returns its tokens, and all the parts.
+fn pour(from: impl BufRead, give: &dyn Fn(&str)) -> Result<(f64, Vec<String>)> {
+    let (mut size, mut parts) = (1.0, Vec::new());
+    for line in from.lines() {
+        let line = line?;
+        let Some(part) = line.strip_prefix("data: ") else { continue };
+        if part == "[DONE]" {
+            return Ok((size, parts));
         }
-        whole += rest.get(..size).ok_or("an answer was cut")?;
-        body = rest.get(size + 2..).ok_or("an answer was cut")?;
+        let body: Value = serde_json::from_str(part)?;
+        if !body["error"].is_null() {
+            return Err(format!("the llama.cpp server failed: {part}").into());
+        }
+        size = tokens(&body).unwrap_or(size);
+        give(part);
+        parts.push(part.to_owned());
+    }
+    Err("an answer was cut".into())
+}
+
+/// The code of an answer, and what has the body, which ends when the connection does.
+fn hear(mut from: impl BufRead + 'static) -> Result<(u32, Box<dyn BufRead>)> {
+    let (mut code, mut chunked) = (None, false);
+    loop {
+        let mut line = String::new();
+        if from.read_line(&mut line)? == 0 {
+            return Err("the server hung up".into());
+        }
+        let line = line.trim_end().to_ascii_lowercase();
+        if line.is_empty() {
+            break;
+        }
+        code = code.or_else(|| line.split(' ').nth(1)?.parse().ok());
+        chunked |= line == "transfer-encoding: chunked";
+    }
+    let code = code.ok_or("the server does not speak HTTP")?;
+    Ok((
+        code,
+        if chunked { Box::new(BufReader::new(Chunks { from, left: 0 })) } else { Box::new(from) },
+    ))
+}
+
+/// A body that comes in chunks, each after its size.
+struct Chunks<R> {
+    from: R,
+    /// What is left of this one.
+    left: u64,
+}
+
+impl<R: BufRead> Read for Chunks<R> {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        let cut = || std::io::Error::other("an answer was cut");
+        if self.left == 0 {
+            let mut line = String::new();
+            // After each chunk comes the end of its line.
+            while line.trim().is_empty() {
+                line.clear();
+                if self.from.read_line(&mut line)? == 0 {
+                    return Err(cut());
+                }
+            }
+            self.left = u64::from_str_radix(line.trim(), 16).map_err(|_| cut())?;
+            if self.left == 0 {
+                return Ok(0);
+            }
+        }
+        let most = bytes.len().min(self.left as usize);
+        let count = self.from.read(&mut bytes[..most])?;
+        self.left -= count as u64;
+        if count == 0 && most > 0 { Err(cut()) } else { Ok(count) }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
     use super::*;
 
     #[test]
@@ -280,12 +351,27 @@ mod tests {
             second.len()
         );
         for whole in [plain, chunked] {
-            let (code, body) = parse(&whole).unwrap();
+            let (code, mut from) = hear(Cursor::new(whole)).unwrap();
+            let mut body = String::new();
+            from.read_to_string(&mut body).unwrap();
             let expected = json!({ "answer": "hi\n", "tokens": 2, "ended": "stop" });
             assert_eq!(answer(code, &serde_json::from_str(&body).unwrap()), expected);
         }
-        assert!(parse("HTTP/1.1 200 OK\r\n").is_err());
+        assert!(hear(Cursor::new("HTTP/1.1 200 OK\r\n")).is_err());
         let refused = answer(400, &json!({ "error": { "message": "too long" } }));
         assert_eq!(refused, json!({ "error": "too long" }));
+    }
+    #[test]
+    fn gives_an_answer_as_it_comes() {
+        let parts = [r#"{"choices":[1]}"#, r#"{"choices":[],"usage":{"completion_tokens":7}}"#];
+        let stream = parts.map(|part| format!("data: {part}\n\n")).concat();
+        let given = std::cell::RefCell::new(Vec::new());
+        let give = |part: &str| given.borrow_mut().push(part.to_owned());
+        let whole = pour(Cursor::new(stream.clone() + "data: [DONE]\n\n"), &give).unwrap();
+        assert_eq!(whole, (7.0, parts.map(Into::into).to_vec()));
+        assert_eq!(given.take(), parts);
+        // Cut in the middle, it is not a whole answer.
+        assert!(pour(Cursor::new(stream), &give).is_err());
+        assert!(pour(Cursor::new("data: {\"error\":{}}\n"), &give).is_err());
     }
 }

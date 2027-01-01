@@ -165,6 +165,17 @@ pub struct Said {
     pub line: String,
 }
 
+/// Something that a piece gives before it ends. It may be lost on the way, so a piece
+/// gives it all again at the end.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Part {
+    pub index: usize,
+    pub host: String,
+    /// How many it gave before this one.
+    pub from: usize,
+    pub text: String,
+}
+
 impl Finished {
     /// Its place in the job, which goes on where another ends.
     pub fn place(&self) -> Span {
@@ -216,6 +227,8 @@ pub enum Request {
         needs: Vec<(PieceId, Need)>,
         /// The last line that those that are followed have printed.
         lines: Vec<(PieceId, String)>,
+        /// What others give before they end, each with how many it gave before.
+        parts: Vec<(PieceId, usize, String)>,
         done: Vec<(PieceId, Outcome)>,
     },
     Leave,
@@ -288,6 +301,7 @@ pub enum Reply {
     Progress {
         finished: Vec<Finished>,
         lines: Vec<Said>,
+        parts: Vec<Part>,
         running: usize,
         machines: usize,
         /// The pieces known until now, and one more if there is something to cut.

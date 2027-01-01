@@ -26,7 +26,7 @@ use crate::protocol::{Machine, Outcome, PORT, Piece, PieceId, Printed, Reply, Re
 use crate::share::{self, LARGE, Share};
 use crate::store::{Blob, Named, Store, blob_of, inside, matches, walk};
 use crate::swarm::Neighbour;
-use crate::warm::{Told, Warm};
+use crate::warm::{Give, Told, Warm};
 
 /// Where what a piece prints is kept, in its folder.
 const OUTPUT: &str = "output";
@@ -52,6 +52,8 @@ const SETTLE: Duration = Duration::from_secs(1);
 const TELLING: Duration = Duration::from_secs(5);
 /// What a program uses says nothing until it has started.
 const STARTED: Duration = Duration::from_millis(250);
+/// The least time between two messages that only have words of answers.
+const WORDS: Duration = Duration::from_millis(25);
 /// Below this, stopping a piece gives nothing back.
 const SMALL: u64 = 64 << 20;
 /// Without memory, this part of it is got back at once: what runs goes on growing.
@@ -217,6 +219,8 @@ enum News {
     Exited,
     Uses(Need),
     Says(String),
+    /// Something it gives before it ends, and how many it gave before.
+    Gives(usize, String),
     Done(Outcome),
 }
 
@@ -660,21 +664,32 @@ impl Agent {
     /// Tells the coordinator what ended. While a message is on its way, the
     /// news for the next one gather.
     fn report(&self) {
+        let mut next = Instant::now();
         loop {
             let mut untold = self.untold.lock().expect("a list is never left broken");
             while untold.is_empty() {
                 untold = self.bell.wait(untold).expect("a list is never left broken");
             }
+            while untold.iter().all(|(_, news)| matches!(news, News::Gives(..))) {
+                let left = next.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                untold = self.bell.wait_timeout(untold, left).expect("no list is left broken").0;
+            }
+            next = Instant::now() + WORDS;
             let count = untold.len().min(MOST_TOLD);
             let news: Vec<_> = untold.drain(..count).collect();
             drop(untold);
             let (mut exited, mut needs, mut longest) = (Vec::new(), Vec::new(), 0.0_f64);
             let (mut done, mut ended, mut lines) = (Vec::new(), Vec::new(), Vec::new());
+            let mut parts = Vec::new();
             for (turn, news) in news.into_iter().filter(|(turn, _)| self.holds(*turn)) {
                 match news {
                     News::Exited => exited.push(turn.id),
                     News::Uses(need) => needs.push((turn.id, need)),
                     News::Says(line) => lines.push((turn.id, line)),
+                    News::Gives(from, text) => parts.push((turn.id, from, text)),
                     News::Done(outcome) => {
                         if let Outcome::Ended { seconds, .. } = outcome {
                             longest = longest.max(seconds);
@@ -684,10 +699,11 @@ impl Agent {
                     }
                 }
             }
-            if exited.is_empty() && needs.is_empty() && lines.is_empty() && done.is_empty() {
+            let some = !(exited.is_empty() && needs.is_empty() && lines.is_empty());
+            if !some && parts.is_empty() && done.is_empty() {
                 continue;
             }
-            let report = Request::Report { exited, needs, lines, done };
+            let report = Request::Report { exited, needs, lines, parts, done };
             // If it does not get there, the coordinator gives the pieces to others.
             let _ = self.insist(&ended, longest, || self.timed(|| self.line.ask(&report)));
             let mut held = self.held();
@@ -859,7 +875,13 @@ impl Agent {
         drop(alone);
         // Loading is not part of what a piece takes: it is done once.
         let others = self.telling.fetch_add(1, Ordering::Relaxed);
-        let told = ready.map(|_| warm.work(item, folder, piece.shared, &mut output));
+        let (agent, given) = (busy.agent.clone(), AtomicUsize::new(0));
+        let give = move |text| {
+            let from = given.fetch_add(1, Ordering::Relaxed);
+            agent.tell(turn, News::Gives(from, text));
+        };
+        let give = piece.shared.then_some(Box::new(give) as Give);
+        let told = ready.map(|_| warm.work(item, folder, give, &mut output));
         let still = self.telling.fetch_sub(1, Ordering::Relaxed) - 1;
         let told = told.unwrap_or_else(|code| Ok(Told::ended(code)))?;
         if piece.pairs {

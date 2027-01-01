@@ -13,7 +13,7 @@ use crate::Result;
 use crate::items::Items;
 use crate::join::{Join, Total};
 use crate::line::{Line, surprise};
-use crate::protocol::{Finished, Job, Outcome, Printed, Program, Reply, Request, Said};
+use crate::protocol::{Finished, Job, Outcome, Part, Printed, Program, Reply, Request, Said};
 use crate::span::Span;
 use crate::store::{Blob, Named, blob_of, inside, receive, walk};
 
@@ -126,6 +126,7 @@ fn names(inputs: &[PathBuf]) -> Result<Vec<(String, PathBuf)>> {
 
 pub enum News {
     Lines(Vec<Said>),
+    Parts(Vec<Part>),
     Finished(Vec<Finished>),
     Status { running: usize, machines: usize },
     Broken(crate::Error),
@@ -136,12 +137,15 @@ pub fn follow(line: &Line, job: u64, news: &Sender<News>) -> Result<()> {
     let (mut seen, mut total) = (0, usize::MAX);
     while seen < total {
         let reply = line.patiently(|| line.ask(&Request::Watch { job, seen }))?;
-        let Reply::Progress { finished, lines, running, machines, total: known } = reply else {
+        let Reply::Progress { finished, lines, parts, running, machines, total: known } = reply
+        else {
             return Err(surprise());
         };
         total = known;
         seen += finished.len();
         news.send(News::Lines(lines))?;
+        // Before the pieces that end: some of these are theirs.
+        news.send(News::Parts(parts))?;
         news.send(News::Finished(finished))?;
         news.send(News::Status { running, machines })?;
     }
@@ -410,6 +414,7 @@ pub fn run(line: Arc<Line>, order: Order) -> Result<bool> {
                     }
                 }
             }
+            News::Parts(_) => {}
             News::Lines(lines) => {
                 for Said { index, host, line } in lines {
                     let clean = if terminal { "\r\x1b[K" } else { "" };

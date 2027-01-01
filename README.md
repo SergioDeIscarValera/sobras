@@ -113,7 +113,9 @@ The model has to fit in the card of each machine that takes part: `--on` chooses
 ### Ask a language model many things
 
 Each machine needs the server of [llama.cpp](https://github.com/ggml-org/llama.cpp/releases),
-in the build for its card. It says where it is, unless `llama-server` is in its PATH:
+in the build for its card. For an NVIDIA one that is CUDA: an RTX 3050 Ti answered 18.1
+questions a second with it, and 13.6 with Vulkan. It says where it is, unless
+`llama-server` is in its PATH:
 
 ```bash
 sobras join --program llama=/home/me/llama/llama-server
@@ -142,7 +144,8 @@ sobras answer Qwen3-1.7B-Q8_0.gguf      # answering at http://127.0.0.1:8080/v1
 It knows `/v1/chat/completions`, `/v1/completions` and `/v1/models`. Each question goes to
 the fastest machine that has room, and to another one if that machine is lost; the header
 `X-Sobras-Machine` says which one answered. A program that asks for a stream gets the
-whole answer at the end, in one part.
+words as the model gives them. If the machine is lost in the middle of one, the stream ends
+with an error: what another machine says would not fit with what was already read.
 
 For other machines to ask, say where to listen and a key, which they give as the one of
 the API. It travels without encryption, so do this only in a network that you trust:

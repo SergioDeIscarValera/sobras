@@ -12,6 +12,8 @@
 //! with a number: `{"id": 3, "item": "7", "folder": "/where/to/leave/files"}`. It
 //! answers in any order, with `@sobras {"id": 3, "code": 0, "print": "42\n"}`. If some
 //! are larger than others it says so, as `"size": 17`, to know how fast each machine is.
+//! Before that, `@sobras {"id": 3, "part": "4"}` gives something to whoever asked. It may
+//! be lost on the way, so the last answer has it all again.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -45,6 +47,9 @@ struct Task<'a> {
 #[derive(Deserialize)]
 struct Answer {
     id: u64,
+    /// Something that it gives before it ends.
+    part: Option<String>,
+    #[serde(default)]
     code: i32,
     #[serde(default)]
     print: String,
@@ -74,6 +79,9 @@ pub struct Warm {
     _scratch: Scratch,
 }
 
+/// What to do with what a piece gives before it ends.
+pub type Give = Box<dyn Fn(String) + Send>;
+
 struct State {
     /// Whether somebody reads what it says.
     reading: bool,
@@ -81,6 +89,7 @@ struct State {
     next: u64,
     /// Answers that their piece has not taken yet.
     answers: HashMap<u64, (i32, Vec<u8>, f64)>,
+    gives: HashMap<u64, Give>,
     /// The code it ended with.
     ended: Option<i32>,
     /// Pieces it did. The first one takes longer.
@@ -160,6 +169,7 @@ impl Warm {
             reading: false,
             next: 0,
             answers: HashMap::new(),
+            gives: HashMap::new(),
             ended: None,
             count: 0,
             cpu: 0.0,
@@ -214,28 +224,33 @@ impl Warm {
         Ok(ready)
     }
 
-    /// Tells it a piece, and waits for its answer. If it is one of `several` at once,
-    /// it has a number.
+    /// Tells it a piece, and waits for its answer. If it is one of several at once it has
+    /// a number, and may `give` something before it ends.
     pub fn work(
         &self,
         item: &str,
         folder: &Path,
-        several: bool,
+        give: Option<Give>,
         chatter: &mut File,
     ) -> io::Result<Told> {
+        let several = give.is_some();
         let id = {
             let mut state = self.state();
             state.next += 1;
-            state.next - 1
+            let id = state.next - 1;
+            give.and_then(|give| state.gives.insert(id, give));
+            id
         };
         let mut line = serde_json::to_vec(&Task { id: several.then_some(id), item, folder })?;
         line.push(b'\n');
         let start = Instant::now();
         // If it is not there to read it, it will not be there to answer either.
         let _ = self.to.lock().expect("a pipe is never left broken").write_all(&line);
-        let (code, said, size) = self.wait(id, several, chatter)?;
+        let ended = self.wait(id, several, chatter);
         let seconds = start.elapsed().as_secs_f64();
         let mut state = self.state();
+        state.gives.remove(&id);
+        let (code, said, size) = ended?;
         let known = state.count > 0;
         // Of those that went at the same time, the time counts once.
         let busy = start.max(state.used).elapsed().as_secs_f64();
@@ -266,7 +281,7 @@ impl Warm {
             }
             state.reading = true;
             drop(state);
-            let says = self.listen(chatter);
+            let says = self.listen_for_all(chatter);
             state = self.state();
             state.reading = false;
             self.bell.notify_all();
@@ -277,11 +292,28 @@ impl Warm {
                     return Ok((Ok(line.parse().unwrap_or(1)), said, 1.0));
                 }
                 Says::Line(line) => {
-                    let Answer { id, code, print, size } = serde_json::from_str(&line)?;
+                    let Answer { id, code, print, size, .. } = serde_json::from_str(&line)?;
                     state.answers.insert(id, (code, print.into_bytes(), size));
                 }
                 Says::End(code) => state.ended = Some(code),
             }
+        }
+    }
+
+    /// Reads until something ends. What pieces give before is given at once, without a
+    /// word to those that wait: there may be a thousand a second.
+    fn listen_for_all(&self, chatter: &mut File) -> io::Result<Says> {
+        loop {
+            let says = self.listen(chatter)?;
+            if let Says::Line(line) = &says
+                && let Ok(Answer { id, part: Some(part), .. }) = serde_json::from_str(line)
+            {
+                if let Some(give) = self.state().gives.get(&id) {
+                    give(part);
+                }
+                continue;
+            }
+            return Ok(says);
         }
     }
 
@@ -356,6 +388,10 @@ mod tests {
             let made = Path::new(task["folder"].as_str().unwrap()).join("made");
             std::fs::write(made, item).unwrap();
             if let Some(id) = task["id"].as_u64() {
+                for some in ["some", "more"] {
+                    let part = serde_json::json!({ "id": id, "part": format!("{some} of {item}") });
+                    println!("@sobras {part}");
+                }
                 // Several at once: the first of each two is answered last.
                 let print = format!("for {item}\n");
                 late.push(serde_json::json!({ "id": id, "code": 0, "print": print }));
@@ -386,7 +422,7 @@ mod tests {
         let (warm, mut chatter) = open(&folder);
         assert!(warm.ready(&mut chatter).unwrap().is_ok());
         for (item, code) in [("1", 0), ("bad", 4), ("ñ \"2\"", 0)] {
-            let told = warm.work(item, &folder.0, false, &mut chatter).unwrap();
+            let told = warm.work(item, &folder.0, None, &mut chatter).unwrap();
             assert_eq!(told.code, Ok(code));
             assert_eq!(std::fs::read_to_string(folder.0.join("made")).unwrap(), item);
             assert_eq!(told.said, format!("for {item}\n").as_bytes());
@@ -403,7 +439,7 @@ mod tests {
         let folder = Folder::new();
         let (warm, mut chatter) = open(&folder);
         assert!(warm.ready(&mut chatter).unwrap().is_ok());
-        let told = warm.work("crash", &folder.0, false, &mut chatter).unwrap();
+        let told = warm.work("crash", &folder.0, None, &mut chatter).unwrap();
         assert_eq!(told.code, Err(7));
     }
 
@@ -417,7 +453,12 @@ mod tests {
                 let tell = |item: &String| {
                     let (warm, folder, item) = (&warm, &folder.0, item.clone());
                     let mut chatter = chatter.try_clone().unwrap();
-                    scope.spawn(move || warm.work(&item, folder, true, &mut chatter).unwrap())
+                    scope.spawn(move || {
+                        let (sender, given) = channel();
+                        let give = Box::new(move |part| sender.send(part).unwrap());
+                        let told = warm.work(&item, folder, Some(give), &mut chatter).unwrap();
+                        (told, given.into_iter().collect::<Vec<_>>())
+                    })
                 };
                 let all: Vec<_> = items.iter().map(tell).collect();
                 all.into_iter().map(|one| one.join().unwrap()).collect::<Vec<_>>()
@@ -425,13 +466,14 @@ mod tests {
         };
         for turn in 0..20 {
             let items: Vec<_> = (0..8).map(|item| format!("{turn}-{item}")).collect();
-            for (told, item) in tell(&items).iter().zip(&items) {
+            for ((told, given), item) in tell(&items).iter().zip(&items) {
                 assert_eq!(told.code, Ok(0));
+                assert_eq!(*given, [format!("some of {item}"), format!("more of {item}")]);
                 assert_eq!(told.said, format!("for {item}\n").as_bytes());
             }
         }
         // When it ends, it ends for all of them.
         let told = tell(&["alone".into(), "crash".into()]);
-        assert!(told.iter().all(|told| told.code == Err(7)), "{told:?}");
+        assert!(told.iter().all(|(told, _)| told.code == Err(7)), "{told:?}");
     }
 }

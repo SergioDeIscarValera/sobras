@@ -36,6 +36,20 @@ pub fn start(
     Ok(Running { child, group })
 }
 
+/// Ends a program when whoever started it is killed. On Windows they are in the same
+/// job already.
+pub fn tie(command: &mut Command) -> &mut Command {
+    #[cfg(target_os = "linux")]
+    // SAFETY: it only makes a system call, between the fork and the command.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(command, || {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            Ok(())
+        });
+    }
+    command
+}
+
 impl Running {
     pub fn group(&self) -> Group {
         self.group.clone()

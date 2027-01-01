@@ -621,6 +621,18 @@ fn renders_the_frames_of_a_scene_with_the_blender_that_a_machine_has() {
     assert_eq!(names, ["0002.png", "0005.png", "0008.png"]);
 }
 
+/// Sobras hears by itself that it has to end, and its commands must not be deaf for that.
+#[cfg(unix)]
+#[test]
+fn a_command_can_end_what_it_starts() {
+    let pool = Pool::with(&["a"]);
+    let start = Instant::now();
+    let output =
+        pool.owner(&[&["run", "--"], &shell("sleep 20 & kill $!; wait $!; echo $?")[..]].concat());
+    assert_eq!(text(&output.stdout).trim(), "143", "{}", text(&output.stderr));
+    assert!(start.elapsed() < Duration::from_secs(10));
+}
+
 /// The processes that are in a folder.
 #[cfg(unix)]
 fn inside(folder: &Path) -> usize {

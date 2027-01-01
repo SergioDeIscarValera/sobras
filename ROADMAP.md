@@ -166,11 +166,15 @@ the machine that did them alone, at 85 % efficiency.
 
 One address, compatible with the OpenAI API, in front of every machine.
 
-- [ ] llama.cpp managed on each machine, with a model that fits it
-- [ ] Requests routed by load and by what is already in memory
-- [ ] Batch jobs over thousands of prompts
+- [x] llama.cpp opened and closed on each machine, with as much context as fits its card
+- [x] One address, which gives each request to the fastest machine that has room
+- [x] Batch jobs over thousands of prompts
+- [ ] Several models at one address, each request to a machine that has it in memory
+- [ ] Answers that come word by word
 
-**Closes at** 80 % efficiency on a batch job.
+**Closes at** 80 % efficiency on a batch job. Reached: 97 % with three graphics cards, of
+NVIDIA and AMD, on Linux and Windows. They answered 1900 questions in 92.8 s, 20.5 a second,
+and 21.1 adding what each one does alone, with the time to open the model included.
 
 ### 6. AI, models too large for one machine
 

@@ -114,7 +114,8 @@ mod tests {
         let nothing = Printed::Text(String::new());
         let output = Printed::Text(text.into());
         let (code, files, seconds, need) = (0, Vec::new(), 1.0, None);
-        let outcome = Outcome::Ended { code, output, errors: nothing, files, seconds, need };
+        let outcome =
+            Outcome::Ended { code, output, errors: nothing, files, seconds, size: 1.0, need };
         Answer { key: Id([who; 32]), host: who.to_string(), outcome }
     }
 

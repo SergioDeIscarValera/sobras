@@ -359,15 +359,13 @@ fn a_command_that_stays_open_may_leave_its_pieces_to_others() {
     assert_eq!(one.parse::<u32>().unwrap() * 2, two.parse::<u32>().unwrap());
 }
 
-/// With a server that says what the one of llama.cpp would: the program that a machine
-/// starts only tells where to listen, and this test answers there.
+/// Joins a machine with a server that says what the one of llama.cpp would: the program
+/// that it starts only tells where to listen, and this answers there. Returns the most
+/// questions that it had at once, and the file with a line for each time it was started.
 #[cfg(unix)]
-#[test]
-fn asks_a_model_and_gives_the_answers_in_order() {
+fn join_with_a_model(pool: &mut Pool, machine: &str) -> (Arc<AtomicU32>, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
-    const SLOTS: usize = 4;
-    let mut pool = Pool::with(&["a"]);
-    pool.kill("a");
+    pool.kill(machine);
     let (program, told) = (pool.folder.join("llama"), pool.folder.join("port"));
     let script = format!(
         "#!/bin/sh\nwhile [ $1 != --port ]; do shift; done\necho $2 >> {}\nexec sleep 60\n",
@@ -375,11 +373,9 @@ fn asks_a_model_and_gives_the_answers_in_order() {
     );
     fs::write(&program, script).unwrap();
     fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
-    pool.join("a", &["--program", &format!("llama={}", program.display())]);
+    pool.join(machine, &["--program", &format!("llama={}", program.display())]);
     pool.wait_for(1, "idle");
     fs::write(pool.folder.join("here/model.gguf"), "a model").unwrap();
-    let questions: String = (0..60).map(|number| format!("question {number}\n\n")).collect();
-    fs::write(pool.folder.join("here/questions"), questions + "refused\n").unwrap();
 
     let most = Arc::new(AtomicU32::new(0));
     let (seen, at) = (most.clone(), told.clone());
@@ -410,11 +406,11 @@ fn asks_a_model_and_gives_the_answers_in_order() {
                     seen.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
                     // The first ones end last.
                     let turn = u64::from(question.bytes().last().unwrap() - b'0');
-                    thread::sleep(Duration::from_millis(60 - turn));
+                    thread::sleep(Duration::from_millis(60_u64.saturating_sub(turn)));
                     now.fetch_sub(1, Ordering::SeqCst);
                     let message = serde_json::json!({ "content": format!("to {question}") });
                     answer = serde_json::json!({
-                        "choices": [{ "message": message, "finish_reason": "stop" }],
+                        "choices": [{ "index": 0, "message": message, "finish_reason": "stop" }],
                         "usage": { "completion_tokens": 2 },
                     });
                     if question == "refused" {
@@ -425,6 +421,17 @@ fn asks_a_model_and_gives_the_answers_in_order() {
             });
         }
     });
+    (most, told)
+}
+
+#[cfg(unix)]
+#[test]
+fn asks_a_model_and_gives_the_answers_in_order() {
+    const SLOTS: usize = 4;
+    let mut pool = Pool::with(&["a"]);
+    let (most, told) = join_with_a_model(&mut pool, "a");
+    let questions: String = (0..60).map(|number| format!("question {number}\n\n")).collect();
+    fs::write(pool.folder.join("here/questions"), questions + "refused\n").unwrap();
     let slots = SLOTS.to_string();
     let output = pool.owner(&["ask", "model.gguf", "questions", "--at-once", &slots]);
     assert!(output.status.success(), "{}", text(&output.stderr));
@@ -435,9 +442,70 @@ fn asks_a_model_and_gives_the_answers_in_order() {
         assert_eq!(answer["answer"], format!("to question {number}"));
     }
     assert_eq!(answers[60], serde_json::json!({ "error": "no" }));
-    // All its slots were in use, and one server answered every piece.
+    // All its slots were in use, and one server answered every question.
     assert_eq!(most.load(Ordering::SeqCst), SLOTS as u32);
     assert_eq!(fs::read_to_string(told).unwrap().lines().count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn answers_as_the_openai_api_at_one_address() {
+    let mut pool = Pool::with(&["a"]);
+    let (_, told) = join_with_a_model(&mut pool, "a");
+    let serve = ["answer", "model.gguf", "--listen", "127.0.0.1:0"];
+    let mut serve = pool.command("owner", &serve);
+    let mut serve = serve.env("SOBRAS_API_KEY", "secret").stdout(Stdio::piped()).spawn().unwrap();
+    let mut said = String::new();
+    BufReader::new(serve.stdout.take().unwrap()).read_line(&mut said).unwrap();
+    pool.programs.push(("answer".into(), serve));
+    let address = said.trim().strip_prefix("answering at http://").unwrap();
+    let address = address.strip_suffix("/v1").unwrap().to_owned();
+
+    let post = |heads: &str, body: &str| {
+        let mut socket = TcpStream::connect(&address).unwrap();
+        write!(
+            socket,
+            "POST /v1/chat/completions HTTP/1.1\r\nConnection: close\r\nContent-Length: {}\r\n{heads}\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut answer = String::new();
+        socket.read_to_string(&mut answer).unwrap();
+        let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+        assert!(head.contains("X-Sobras-Machine: ") || !body.contains("choices"), "{head}");
+        (head.split(' ').nth(1).unwrap().parse::<u32>().unwrap(), body.to_owned())
+    };
+    let heads = "Authorization: Bearer secret\r\nContent-Type: application/json\r\n";
+    let ask = |question: &str, more: &str| {
+        let messages =
+            format!(r#"{{"messages":[{{"role":"user","content":"{question}"}}]{more}}}"#);
+        post(heads, &messages)
+    };
+    thread::scope(|scope| {
+        for number in 0..30 {
+            scope.spawn(move || {
+                let (code, body) = ask(&format!("question {number}"), "");
+                let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+                let answer = &body["choices"][0]["message"]["content"];
+                assert_eq!((code, answer), (200, &format!("to question {number}").into()));
+                assert_eq!(body["usage"]["completion_tokens"], 2);
+            });
+        }
+    });
+    let (code, body) = ask("question 1", r#","stream":true"#);
+    let parts: Vec<&str> = body.lines().filter_map(|line| line.strip_prefix("data: ")).collect();
+    assert_eq!((code, parts.len(), parts[2]), (200, 3, "[DONE]"));
+    let first: serde_json::Value = serde_json::from_str(parts[0]).unwrap();
+    assert_eq!(first["choices"][0]["delta"]["content"], "to question 1");
+    assert_eq!(ask("refused", "").0, 400);
+    assert_eq!(post(heads, "[]").0, 400);
+    assert_eq!(post("Content-Type: application/json\r\n", "{}").0, 401);
+    assert_eq!(post("Authorization: Bearer secret\r\n", "{}").0, 415);
+    // The model was opened once, and stays open with nothing to do.
+    assert_eq!(fs::read_to_string(told).unwrap().lines().count(), 1);
+
+    let open = pool.owner(&["answer", "model.gguf", "--listen", "0.0.0.0:0"]);
+    assert!(!open.status.success() && text(&open.stderr).contains("SOBRAS_API_KEY"));
 }
 
 /// With a program that says what Blender would, because CI has none.

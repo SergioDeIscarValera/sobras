@@ -204,6 +204,7 @@ impl Coordinator {
             let role = self.role(channel.peer);
             let needs = match request {
                 Request::Submit(_)
+                | Request::Add { .. }
                 | Request::Watch { .. }
                 | Request::Cancel(_)
                 | Request::Machines => Role::Sender,
@@ -281,9 +282,9 @@ impl Coordinator {
                 self.news.notify_all();
                 Reply::Ok
             }
-            Request::Next { holding, paused, paired, room, trip } => {
+            Request::Next { holding, paused, paired, room, trip, waits } => {
                 self.board().tune(peer, paired, room);
-                self.next(peer, &holding, paused, trip)
+                self.next(peer, &holding, paused, trip, waits)
             }
             Request::Report { exited, needs, lines, done } => {
                 let mut board = self.board();
@@ -321,9 +322,16 @@ impl Coordinator {
                 Reply::Lacking(hashes)
             }
             Request::Submit(job) => {
-                let number = self.board().submit(job, Instant::now());
+                let number = self.board().submit(*job, Instant::now());
                 self.news.notify_all();
                 Reply::Job(number)
+            }
+            Request::Add { job, from, items } => {
+                if !self.board().add(job, from, &items) {
+                    return Err(NO_JOB.into());
+                }
+                self.news.notify_all();
+                Reply::Ok
             }
             Request::Watch { job, seen } => self.watch(job, seen)?,
             Request::Cancel(job) => {
@@ -348,7 +356,14 @@ impl Coordinator {
         })
     }
 
-    fn next(&self, peer: Key, holding: &[PieceId], paused: bool, trip: f64) -> Reply {
+    fn next(
+        &self,
+        peer: Key,
+        holding: &[PieceId],
+        paused: bool,
+        trip: f64,
+        waits: Option<u64>,
+    ) -> Reply {
         let start = Instant::now();
         let mut board = self.board();
         if !board.hear(peer, holding, start) {
@@ -359,8 +374,10 @@ impl Coordinator {
             let pieces = if paused { Vec::new() } else { board.fill(peer, trip) };
             let calls = self.swarm().calls(peer);
             let left = PATIENCE.saturating_sub(start.elapsed());
-            if !pieces.is_empty() || !drop.is_empty() || !calls.is_empty() || left.is_zero() {
-                return Reply::Work { pieces, drop, calls };
+            let over = waits.is_some_and(|job| !board.has(job));
+            let some = !pieces.is_empty() || !drop.is_empty() || !calls.is_empty();
+            if some || over || left.is_zero() {
+                return Reply::Work { pieces, drop, over, calls };
             }
             board = self.news.wait_timeout(board, left).expect("the board is never left broken").0;
         }

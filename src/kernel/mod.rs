@@ -80,6 +80,7 @@ pub fn run(line: Arc<Line>, search: Search) -> Result<bool> {
         skip: Vec::new(),
         follow: false,
         lanes: 0,
+        open: false,
     };
     submit::run(line, order)
 }

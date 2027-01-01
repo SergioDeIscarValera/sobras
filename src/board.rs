@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::check::{Answer, agreed, judge, may};
 use crate::id::{Hash, Key};
-use crate::items::{WORDS, words};
+use crate::items::{Items, WORDS, words};
 use crate::need::Need;
 use crate::protocol::{Finished, Job, Machine, Outcome, Piece, PieceId, Printed, Program, Said};
 use crate::span::{Slicer, Span};
@@ -104,14 +104,18 @@ struct Work {
     seen: usize,
     made: Vec<Hash>,
     hosts: Vec<String>,
-    /// Seconds that a piece takes in each machine, lately.
+    /// Seconds that a piece of size 1 takes in each machine, lately.
     pace: HashMap<Key, f64>,
+    /// The size of a piece, lately.
+    size: f64,
     /// What its pieces were seen to use in each machine, and the most memory in any.
     needs: HashMap<Key, Need>,
     memory: u64,
     /// The most pieces at once for the machines where more went wrong, and how
     /// many went well since then.
     most: HashMap<Key, (usize, usize)>,
+    /// What the pieces that came later are about, until they are done.
+    added: HashMap<usize, String>,
     /// Pieces that failed with others at their side, and what `most` was there.
     /// If they fail again it was not for the company.
     doubts: HashMap<usize, (Key, Option<usize>)>,
@@ -174,7 +178,8 @@ impl Work {
     fn words(&self, index: usize) -> (Vec<String>, String) {
         let command = self.job.command.iter();
         let Some(span) = self.spans.get(index) else {
-            let item = self.job.items.get(index);
+            let added = self.added.get(&index);
+            let item = added.map_or_else(|| self.job.items.get(index), String::as_str);
             // Whoever sent it checked that they can be cut.
             let fill = |word: &String| match word.as_str() {
                 WORDS => words(item).unwrap_or_default(),
@@ -199,7 +204,7 @@ impl Work {
 
     /// The pieces it will have, or one more than now if nobody knows.
     fn total(&self) -> usize {
-        self.pieces.len() - self.void + usize::from(self.rest() > 0)
+        self.pieces.len() - self.void + usize::from(self.rest() > 0 || self.job.open)
     }
 
     /// Whether it has to be given as it was, and not cut.
@@ -317,6 +322,7 @@ impl Work {
         let tries = piece.tries;
         self.finished.push_back(Finished { index, span, host, tries, result, checked: None });
         self.failed_on.remove(&index);
+        self.added.remove(&index);
     }
 
     fn lose(&mut self, index: usize) {
@@ -447,9 +453,11 @@ impl Board {
             made: Vec::new(),
             hosts: Vec::new(),
             pace: HashMap::new(),
+            size: 1.0,
             needs: HashMap::new(),
             memory: 0,
             most: HashMap::new(),
+            added: HashMap::new(),
             doubts: HashMap::new(),
             failed_on: HashMap::new(),
             answers: HashMap::new(),
@@ -465,6 +473,24 @@ impl Board {
 
     pub fn inputs(&self, job: u64) -> Option<&Vec<Named>> {
         self.jobs.get(&job).map(|work| &work.job.inputs)
+    }
+
+    /// More items for a job that is open, after the first `from`: those that it has
+    /// already were said twice. Returns false if there is no such job.
+    pub fn add(&mut self, job: u64, from: usize, items: &Items) -> bool {
+        let Some(work) = self.jobs.get_mut(&job).filter(|work| work.job.open) else { return false };
+        for item in work.pieces.len().saturating_sub(from)..items.len() {
+            let index = work.pieces.len();
+            work.pieces.push(Progress::default());
+            work.added.insert(index, items.get(item).into());
+            work.enqueue(index, false);
+        }
+        self.give_up_impossible();
+        true
+    }
+
+    pub fn has(&self, job: u64) -> bool {
+        self.jobs.contains_key(&job)
     }
 
     pub fn cancel(&mut self, job: u64) {
@@ -589,7 +615,8 @@ impl Board {
         let open = |(_, work): &(&u64, &Work)| work.is_open() && fits(work, &key, &seat.machine);
         let Some((&number, work)) = jobs.find(open) else { return 0 };
         // Until one has ended, nobody knows how long they take.
-        let Some(&pace) = work.pace.get(&key) else { return 0 };
+        let Some(pace) = work.pace.get(&key) else { return 0 };
+        let pace = pace * work.size;
         let at_once = |key: &Key, seat: &Seat| work.at_once(number, key, seat) as f64;
         let threads = work.threads_in(number, &key, seat);
         let next = self.cut(&key, number, work).flatten();
@@ -598,7 +625,10 @@ impl Board {
         let mine = at_once(&key, seat) / pace;
         let able = self.seats.iter().filter(|(other, seat)| fits(work, other, &seat.machine));
         let all: f64 = able
-            .map(|(other, seat)| at_once(other, seat) / work.pace.get(other).unwrap_or(&pace))
+            .map(|(other, seat)| {
+                let its = work.pace.get(other).map_or(pace, |pace| pace * work.size);
+                at_once(other, seat) / its
+            })
             .sum();
         // A range is cut as it is given: what is left always gives for all.
         let queue = if work.rest() > 0 { f64::INFINITY } else { work.queue.len() as f64 };
@@ -646,6 +676,26 @@ impl Board {
         speed > 0.0 && (work.queue.len() as f64 + hands) / speed < *pace
     }
 
+    /// Whether faster machines have room for all that waits. One that did nothing yet
+    /// starts with one, and only if the others are full: it has to open its command.
+    fn leaves_it(&self, key: &Key, number: u64, work: &Work) -> bool {
+        let known = work.pace.get(key).copied();
+        if known.is_none() && self.seats.get(key).is_some_and(|seat| seat.active(number) > 0) {
+            return true;
+        }
+        let mine = known.unwrap_or(f64::INFINITY);
+        let faster = self.seats.iter().filter(|(other, seat)| {
+            fits(work, other, &seat.machine)
+                && work.pace.get(other).is_some_and(|pace| *pace < mine)
+        });
+        let room = |(other, seat): (&Key, &Seat)| {
+            let free = seat.load() == 0 || seat.active(number) > 0;
+            let most = if free { work.at_once(number, other, seat) } else { 0 };
+            most.saturating_sub(seat.active(number))
+        };
+        faster.map(room).sum::<usize>() >= work.queue.len()
+    }
+
     /// The next piece for a machine, if it has room for one or takes it `early`.
     fn next(&mut self, key: Key, early: bool) -> Option<Piece> {
         let seat = self.seats.get(&key)?;
@@ -655,7 +705,9 @@ impl Board {
                 continue;
             }
             let Some(count) = self.cut(&key, number, work) else { continue };
-            if work.slicer.is_none() && self.late(&key, number, work) {
+            if work.slicer.is_none() && self.late(&key, number, work)
+                || work.job.open && self.leaves_it(&key, number, work)
+            {
                 continue;
             }
             let threads = work.threads_in(number, &key, seat);
@@ -718,6 +770,7 @@ impl Board {
                 skip: work.job.skip.clone(),
                 follow: work.job.follow,
                 shared: work.job.lanes > 0,
+                stays: work.job.open,
             };
             let seat = self.seats.get_mut(&key)?;
             seat.holding.insert(id, Held { order: seat.given, threads, shared: piece.shared });
@@ -762,7 +815,7 @@ impl Board {
                     work.enqueue(id.index, true);
                 }
             }
-            Outcome::Ended { code, seconds, need, .. } => {
+            Outcome::Ended { code, seconds, size, need, .. } => {
                 let crowded = work.job.measured && beside > 0;
                 if code != 0 && crowded && !work.doubts.contains_key(&id.index) {
                     // Maybe they did not fit together: it gets another chance for free.
@@ -799,8 +852,14 @@ impl Board {
                     slicer.note(key, span.count(), seconds);
                 }
                 let seconds = seconds.max(1e-4);
-                let pace = work.pace.entry(key).or_insert(seconds);
-                *pace += (seconds - *pace) / 8.0;
+                let size = if size > 0.0 { size } else { 1.0 };
+                let each = seconds / size;
+                if work.pace.is_empty() {
+                    work.size = size;
+                }
+                work.size += (size - work.size) / 8.0;
+                let pace = work.pace.entry(key).or_insert(each);
+                *pace += (each - *pace) / 8.0;
                 let answers = work.answers.get(&id.index);
                 if (code == 0 && work.pieces[id.index].twice) || answers.is_some() {
                     // The same answer may arrive twice.
@@ -1075,6 +1134,7 @@ mod tests {
             skip: Vec::new(),
             follow: false,
             lanes: 0,
+            open: false,
         }
     }
 
@@ -1086,6 +1146,7 @@ mod tests {
             errors: nothing(),
             files: vec![],
             seconds: 1.0,
+            size: 1.0,
             need: None,
         }
     }
@@ -1161,6 +1222,40 @@ mod tests {
         assert_eq!(load(&mut board, B).len(), 1);
     }
 
+    #[test]
+    fn a_question_goes_to_the_fastest_machine_with_room() {
+        let (mut board, now) = pair();
+        let open = Job { lanes: 2, warm: true, open: true, ..job(0, None) };
+        let number = board.submit(open, now);
+        let add = |board: &mut Board, from, count: usize| {
+            assert!(board.add(number, from, &(0..count).map(|item| item.to_string()).collect()));
+        };
+        let after = |seconds, size| {
+            let Outcome::Ended { code, output, errors, files, need, .. } = ended(0) else {
+                panic!()
+            };
+            Outcome::Ended { code, output, errors, files, seconds, size, need }
+        };
+        // Of a machine that nobody knows, one is enough to begin.
+        add(&mut board, 0, 2);
+        let (first, second) = (load(&mut board, A), load(&mut board, B));
+        assert_eq!((first.len(), second.len()), (1, 1));
+        assert!(first[0].stays);
+        // `b` ended before, but it had much less to do.
+        board.done(A, first[0].id, after(2.0, 100.0));
+        board.done(B, second[0].id, after(1.0, 30.0));
+        add(&mut board, 2, 1);
+        assert!(load(&mut board, B).is_empty());
+        let held = load(&mut board, A);
+        assert_eq!((held.len(), &held[0].command[1][..]), (1, "--on=0"));
+        // The same said twice is not done twice. `a` has room for one, and `b` helps.
+        add(&mut board, 2, 1);
+        add(&mut board, 3, 2);
+        assert_eq!((load(&mut board, B).len(), load(&mut board, A).len()), (1, 1));
+        board.cancel(number);
+        assert!(!board.has(number) && !board.add(number, 5, &Items::default()));
+    }
+
     const GIB: u64 = 1 << 30;
 
     /// A board with one job, of pieces to be measured.
@@ -1173,7 +1268,7 @@ mod tests {
     fn using(cores: f64, memory: u64, code: i32) -> Outcome {
         let Outcome::Ended { output, errors, files, seconds, .. } = ended(code) else { panic!() };
         let need = Some(Need { cores, memory, card: false });
-        Outcome::Ended { code, output, errors, files, seconds, need }
+        Outcome::Ended { code, output, errors, files, seconds, size: 1.0, need }
     }
 
     /// Gives a machine all that it can start, and returns it.
@@ -1314,7 +1409,7 @@ mod tests {
 
     fn took(seconds: f64) -> Outcome {
         let Outcome::Ended { code, output, errors, files, need, .. } = ended(0) else { panic!() };
-        Outcome::Ended { code, output, errors, files, seconds, need }
+        Outcome::Ended { code, output, errors, files, seconds, size: 1.0, need }
     }
 
     /// The numbers that a piece was told to do.
@@ -1386,7 +1481,15 @@ mod tests {
 
     fn said(text: &str) -> Outcome {
         let Outcome::Ended { code, errors, files, seconds, need, .. } = ended(0) else { panic!() };
-        Outcome::Ended { code, output: Printed::Text(text.into()), errors, files, seconds, need }
+        Outcome::Ended {
+            code,
+            output: Printed::Text(text.into()),
+            errors,
+            files,
+            seconds,
+            size: 1.0,
+            need,
+        }
     }
 
     /// Two pieces that two machines have to do, one after another.
@@ -1783,7 +1886,11 @@ mod tests {
             let Outcome::Ended { code, output, errors, files, need, .. } = ended(0) else {
                 panic!()
             };
-            board.done(key, id, Outcome::Ended { code, output, errors, files, seconds, need });
+            board.done(
+                key,
+                id,
+                Outcome::Ended { code, output, errors, files, seconds, size: 1.0, need },
+            );
         }
         (board, now, number)
     }
@@ -1862,6 +1969,7 @@ mod tests {
                 errors: nothing(),
                 files,
                 seconds: 1.0,
+                size: 1.0,
                 need: None,
             };
             board.done(A, id, outcome);

@@ -6,8 +6,8 @@ use std::io::{BufRead, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::sync::mpsc::channel;
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -16,10 +16,9 @@ use serde_json::{Value, json};
 
 use crate::Result;
 use crate::items::Items;
-use crate::line::Line;
 use crate::programs::{SOBRAS, VERSION, variable};
 use crate::protocol::Program;
-use crate::submit::{self, Order};
+use crate::submit::Order;
 
 /// What `sobras` is called with to answer questions.
 pub const WORK: &str = "model";
@@ -28,26 +27,24 @@ const SERVER: (&str, &str) = ("llama", "llama-server");
 
 pub struct Questions {
     pub model: PathBuf,
-    pub file: PathBuf,
-    /// The most tokens of an answer, if the question does not say it.
-    pub tokens: u32,
+    /// Requests for the server, and more later if there are none.
+    pub items: Items,
     pub at_once: usize,
     pub hosts: Vec<String>,
     pub retries: u32,
+    /// Whether each one says its path, and is answered with all that the server said.
+    pub whole: bool,
 }
 
-/// Shares the questions out, and prints the answers in their order.
-pub fn run(line: Arc<Line>, questions: Questions) -> Result<bool> {
-    let items: Items = read(&questions.file, questions.tokens)?;
-    if items.is_empty() {
-        return Err(format!("{} has no questions", questions.file.display()).into());
-    }
+/// What to do on each machine.
+pub fn order(questions: Questions) -> Result<Order> {
     let name = questions.model.file_name().and_then(|name| name.to_str());
     let name = format!("./{}", name.ok_or("the model has no usable name")?);
-    let at_once = questions.at_once.to_string();
-    let order = Order {
-        command: [SOBRAS, WORK, &name, &at_once].map(Into::into).into(),
-        items,
+    let (at_once, whole) = (questions.at_once.to_string(), questions.whole.to_string());
+    Ok(Order {
+        command: [SOBRAS, WORK, &name, &at_once, &whole].map(Into::into).into(),
+        open: questions.items.is_empty(),
+        items: questions.items,
         split: None,
         join: None,
         inputs: vec![questions.model],
@@ -66,15 +63,18 @@ pub fn run(line: Arc<Line>, questions: Questions) -> Result<bool> {
         skip: Vec::new(),
         follow: false,
         lanes: questions.at_once,
-    };
-    submit::run(line, order)
+    })
 }
 
 /// The questions of a file, one in each line that has something.
-fn read(path: &Path, tokens: u32) -> Result<Items> {
+pub fn read(path: &Path, tokens: u32) -> Result<Items> {
     let text = fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let lines = text.lines().filter(|line| !line.trim().is_empty());
-    Ok(lines.map(|line| request(line, tokens)).collect())
+    let items: Items = lines.map(|line| request(line, tokens)).collect();
+    if items.is_empty() {
+        return Err(format!("{} has no questions", path.display()).into());
+    }
+    Ok(items)
 }
 
 /// What to send to the server for a line: a request of the OpenAI API as it is, or
@@ -97,8 +97,7 @@ fn asking(text: &str) -> serde_json::Map<String, Value> {
 }
 
 /// What is told of an answer, in one line.
-fn answer(code: u32, body: &str) -> Value {
-    let body: Value = serde_json::from_str(body).unwrap_or_else(|_| body.into());
+fn answer(code: u32, body: &Value) -> Value {
     let choice = &body["choices"][0];
     match choice["message"]["content"].as_str() {
         Some(text) if code == 200 => json!({
@@ -116,8 +115,14 @@ struct Task {
     item: String,
 }
 
+#[derive(Deserialize)]
+struct Asked {
+    path: String,
+    body: Value,
+}
+
 /// Answers the questions that it is told, several at once, as `warm` says.
-pub fn work(model: &Path, at_once: usize) -> Result<()> {
+pub fn work(model: &Path, at_once: usize, whole: bool) -> Result<()> {
     let server = match Server::open(model, at_once) {
         Ok(server) => server,
         Err(reason) => {
@@ -133,14 +138,15 @@ pub fn work(model: &Path, at_once: usize) -> Result<()> {
             scope.spawn(|| {
                 let next = || asked.lock().expect("a list is never left broken").recv();
                 while let Ok(Task { id, item }) = next() {
-                    let (code, print) = match server.ask(&item) {
-                        Ok(answer) => (0, format!("{answer}\n")),
+                    let (code, size, print) = match server.ask(&item, whole) {
+                        Ok((tokens, answer)) => (0, tokens, format!("{answer}\n")),
                         Err(error) => {
                             eprintln!("{error}");
-                            (1, String::new())
+                            (1, 1.0, String::new())
                         }
                     };
-                    println!("@sobras {}", json!({ "id": id, "code": code, "print": print }));
+                    let answer = json!({ "id": id, "code": code, "print": print, "size": size });
+                    println!("@sobras {answer}");
                 }
             });
         }
@@ -191,13 +197,23 @@ impl Server {
     }
 
     /// Answers a question. One that the server refuses has an error for an answer,
-    /// because it would be refused everywhere.
-    fn ask(&self, request: &str) -> Result<Value> {
-        let (code, body) = self.post("POST", "/v1/chat/completions", request)?;
+    /// because it would be refused everywhere. Returns its tokens too.
+    fn ask(&self, request: &str, whole: bool) -> Result<(f64, Value)> {
+        const CHAT: &str = "/v1/chat/completions";
+        let (code, body) = if whole {
+            let Asked { path, body } = serde_json::from_str(request)?;
+            self.post("POST", &path, &body.to_string())?
+        } else {
+            self.post("POST", CHAT, request)?
+        };
         if code >= 500 {
             return Err(format!("the llama.cpp server failed: {body}").into());
         }
-        Ok(answer(code, &body))
+        let body: Value = serde_json::from_str(&body).unwrap_or_else(|_| body.into());
+        let tokens = body["usage"]["completion_tokens"].as_f64().unwrap_or(1.0).max(1.0);
+        let answer =
+            if whole { json!({ "code": code, "body": body }) } else { answer(code, &body) };
+        Ok((tokens, answer))
     }
 
     /// Asks the server something. It is in this machine, so a connection costs nothing.
@@ -266,10 +282,10 @@ mod tests {
         for whole in [plain, chunked] {
             let (code, body) = parse(&whole).unwrap();
             let expected = json!({ "answer": "hi\n", "tokens": 2, "ended": "stop" });
-            assert_eq!(answer(code, &body), expected);
+            assert_eq!(answer(code, &serde_json::from_str(&body).unwrap()), expected);
         }
         assert!(parse("HTTP/1.1 200 OK\r\n").is_err());
-        let refused = answer(400, r#"{"error":{"message":"too long"}}"#);
+        let refused = answer(400, &json!({ "error": { "message": "too long" } }));
         assert_eq!(refused, json!({ "error": "too long" }));
     }
 }

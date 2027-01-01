@@ -201,6 +201,7 @@ pub fn run(line: Arc<Line>, shot: Shot) -> Result<bool> {
         skip: Vec::new(),
         follow: false,
         lanes: 0,
+        open: false,
     };
     let scene = match here.get(&version) {
         Some(blender) => look_here(blender, order("look"))?,

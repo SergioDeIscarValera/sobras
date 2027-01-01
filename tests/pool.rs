@@ -622,7 +622,8 @@ fn a_machine_that_is_stopped_leaves_nothing_behind() {
     let mut pool = Pool::with(&["a"]);
     let run = ["run", "--"];
     let script = "echo > started; (sleep 60; true) & sleep 60";
-    let mut job = pool.command("owner", &[&run[..], &shell(script)].concat()).spawn().unwrap();
+    let job = pool.command("owner", &[&run[..], &shell(script)].concat()).spawn().unwrap();
+    pool.programs.insert(0, ("job".into(), job));
     pool.wait_for(1, "1 pieces in hand");
     let work = pool.folder.join("a/work");
     let start = Instant::now();
@@ -649,9 +650,12 @@ fn a_machine_that_is_stopped_leaves_nothing_behind() {
     agent.wait().unwrap();
     // It said goodbye, so the coordinator knows at once.
     assert!(pool.machines()[0].contains("away"));
-    assert!(!cfg!(target_os = "linux") || inside() == 0);
-    job.kill().unwrap();
-    job.wait().unwrap();
+    // The system ends them a little after it is told. Alone, they would last a minute.
+    let start = Instant::now();
+    while cfg!(target_os = "linux") && inside() > 0 {
+        assert!(start.elapsed() < Duration::from_secs(2), "{} are still there", inside());
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]

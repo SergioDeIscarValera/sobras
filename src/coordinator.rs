@@ -205,6 +205,7 @@ impl Coordinator {
             let needs = match request {
                 Request::Submit(_)
                 | Request::Add { .. }
+                | Request::Forget { .. }
                 | Request::Watch { .. }
                 | Request::Cancel(_)
                 | Request::Machines => Role::Sender,
@@ -334,6 +335,11 @@ impl Coordinator {
                 if !self.board().add(job, from, &items) {
                     return Err(NO_JOB.into());
                 }
+                self.news.notify_all();
+                Reply::Ok
+            }
+            Request::Forget { job, pieces } => {
+                self.board().forget(job, &pieces);
                 self.news.notify_all();
                 Reply::Ok
             }

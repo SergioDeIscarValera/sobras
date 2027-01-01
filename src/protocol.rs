@@ -257,6 +257,11 @@ pub enum Request {
         from: usize,
         items: Items,
     },
+    /// Nobody waits any more for these pieces of a job that is open.
+    Forget {
+        job: u64,
+        pieces: Vec<usize>,
+    },
     /// What finished after the first `seen`. It may wait.
     Watch {
         job: u64,

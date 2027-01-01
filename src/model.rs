@@ -1,9 +1,10 @@
 //! Many questions for a language model. Each machine opens the model with the
 //! llama.cpp server that it has, and answers as many at once as it was told.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
@@ -116,6 +117,17 @@ struct Task {
     item: String,
 }
 
+/// A line of whoever asks.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Told {
+    Leave { leave: u64 },
+    Ask(Task),
+}
+
+/// Keeps the connection of a question, to cut it. It fails if it is not wanted any more.
+type Keep<'a> = &'a dyn Fn(&TcpStream) -> Result<()>;
+
 #[derive(Deserialize)]
 struct Asked {
     path: String,
@@ -132,6 +144,9 @@ pub fn work(model: &Path, at_once: usize, whole: bool) -> Result<()> {
         }
     };
     println!("@sobras ready");
+    // The questions that somebody waits for, each with its connection once it has one.
+    let wanted = Mutex::new(HashMap::<u64, Option<TcpStream>>::new());
+    let wants = || wanted.lock().expect("a list is never left broken");
     let (asks, asked) = channel::<Task>();
     let asked = Mutex::new(asked);
     thread::scope(|scope| {
@@ -142,10 +157,20 @@ pub fn work(model: &Path, at_once: usize, whole: bool) -> Result<()> {
                     let give = |part: &str| {
                         println!("@sobras {}", json!({ "id": id, "part": part }));
                     };
-                    let (code, size, print) = match server.ask(&item, whole, &give) {
+                    let keep = |socket: &TcpStream| {
+                        let mut wants = wants();
+                        let place = wants.get_mut(&id).ok_or("nobody waits for it")?;
+                        *place = Some(socket.try_clone()?);
+                        Ok(())
+                    };
+                    let answer = server.ask(&item, whole, &give, &keep);
+                    let wanted = wants().remove(&id).is_some();
+                    let (code, size, print) = match answer {
                         Ok((tokens, answer)) => (0, tokens, format!("{answer}\n")),
                         Err(error) => {
-                            eprintln!("{error}");
+                            if wanted {
+                                eprintln!("{error}");
+                            }
                             (1, 1.0, String::new())
                         }
                     };
@@ -157,7 +182,18 @@ pub fn work(model: &Path, at_once: usize, whole: bool) -> Result<()> {
         // Whoever asks is gone when there are no more lines, and they end with it.
         let asks = asks;
         for line in std::io::stdin().lock().lines() {
-            asks.send(serde_json::from_str(&line?)?)?;
+            match serde_json::from_str(&line?)? {
+                Told::Ask(task) => {
+                    wants().insert(task.id, None);
+                    asks.send(task)?;
+                }
+                // The server stops with the answer when nobody listens to it.
+                Told::Leave { leave } => {
+                    if let Some(Some(socket)) = wants().remove(&leave) {
+                        let _ = socket.shutdown(Shutdown::Both);
+                    }
+                }
+            }
         }
         Ok(())
     })
@@ -191,7 +227,7 @@ impl Server {
             .spawn()
             .map_err(|error| format!("it has no llama.cpp server: {program}: {error}"))?;
         let mut server = Self { child, port };
-        while !server.call("GET", "/health", "").is_ok_and(|(code, _)| code == 200) {
+        while !server.call("GET", "/health", "", &|_| Ok(())).is_ok_and(|(code, _)| code == 200) {
             if let Some(status) = server.child.try_wait()? {
                 return Err(format!("the llama.cpp server did not open the model: {status}").into());
             }
@@ -202,7 +238,13 @@ impl Server {
 
     /// Answers a question. One that the server refuses has an error for an answer,
     /// because it would be refused everywhere. Returns its tokens too.
-    fn ask(&self, request: &str, whole: bool, give: &dyn Fn(&str)) -> Result<(f64, Value)> {
+    fn ask(
+        &self,
+        request: &str,
+        whole: bool,
+        give: &dyn Fn(&str),
+        keep: Keep,
+    ) -> Result<(f64, Value)> {
         const CHAT: &str = "/v1/chat/completions";
         let (code, mut from) = if whole {
             let Asked { path, mut body } = serde_json::from_str(request)?;
@@ -211,14 +253,14 @@ impl Server {
                 // To know how large it was.
                 body["stream_options"] = json!({ "include_usage": true });
             }
-            let (code, from) = self.call("POST", &path, &body.to_string())?;
+            let (code, from) = self.call("POST", &path, &body.to_string(), keep)?;
             if stream && code == 200 {
                 let (tokens, parts) = pour(from, give)?;
                 return Ok((tokens, json!({ "code": code, "parts": parts })));
             }
             (code, from)
         } else {
-            self.call("POST", CHAT, request)?
+            self.call("POST", CHAT, request, keep)?
         };
         let mut body = String::new();
         from.read_to_string(&mut body)?;
@@ -233,8 +275,15 @@ impl Server {
 
     /// Asks the server something, and returns the code and what has its body. It is in
     /// this machine, so a connection costs nothing.
-    fn call(&self, how: &str, path: &str, body: &str) -> Result<(u32, Box<dyn BufRead>)> {
+    fn call(
+        &self,
+        how: &str,
+        path: &str,
+        body: &str,
+        keep: Keep,
+    ) -> Result<(u32, Box<dyn BufRead>)> {
         let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port))?;
+        keep(&socket)?;
         write!(
             socket,
             "{how} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\

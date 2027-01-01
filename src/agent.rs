@@ -121,6 +121,8 @@ struct Hold {
     group: Option<Group>,
     /// Whether its command does others of its job at the same time.
     shared: bool,
+    /// Whether its command stays when it has none.
+    stays: bool,
 }
 
 /// A piece, this time.
@@ -398,6 +400,8 @@ impl Agent {
             }
             self.cool(|warm| Arc::strong_count(warm) > 1 || warm.stays || warm.idle() < WARMTH);
             let waits = self.opened().iter().find(|warm| warm.stays).map(|warm| warm.job);
+            let opening = || Some(self.held().iter().find(|(_, hold)| hold.stays)?.0.job);
+            let waits = waits.or_else(opening);
             let holding = self.held().keys().copied().collect();
             let trip = self.trip.load(Ordering::Relaxed) as f64 / 1e6;
             let paired = self.pair().job();
@@ -410,11 +414,11 @@ impl Agent {
                         self.cool(|warm| Some(warm.job) != waits);
                     }
                     calls.into_iter().for_each(|call| self.visit(call));
-                    drop.iter().for_each(|id| self.drop_piece(id));
+                    drop.iter().for_each(|id| self.drop_piece(id, over && waits == Some(id.job)));
                     for piece in pieces {
                         let turn = self.turns.fetch_add(1, Ordering::Relaxed);
-                        self.held()
-                            .insert(piece.id, Hold { turn, group: None, shared: piece.shared });
+                        let (shared, stays) = (piece.shared, piece.stays);
+                        self.held().insert(piece.id, Hold { turn, group: None, shared, stays });
                         self.hands().waiting.push_back((piece, turn));
                     }
                     self.start_waiting();
@@ -613,9 +617,17 @@ impl Agent {
         self.squeezed.lock().expect("the list is never left broken")
     }
 
-    fn drop_piece(&self, id: &PieceId) {
+    fn drop_piece(&self, id: &PieceId, over: bool) {
         let mut held = self.held();
-        let Some(Hold { group: Some(group), shared, .. }) = held.remove(id) else { return };
+        let Some(Hold { group: Some(group), shared, stays, turn }) = held.remove(id) else {
+            return;
+        };
+        if stays && !over {
+            drop(held);
+            // If it is still opening, it will see that this one is gone.
+            let warm = self.opened().iter().find(|warm| warm.job == id.job).cloned();
+            return warm.iter().for_each(|warm| warm.leave(turn));
+        }
         // The others that it has are still wanted.
         if shared && held.keys().any(|other| other.job == id.job) {
             return;
@@ -764,7 +776,7 @@ impl Agent {
                 let running =
                     process::start(&command, &folder, &self.env(piece), piece.threads, pipes)
                         .map_err(|error| format!("cannot run {}: {error}", piece.command[0]))?;
-                self.grip(turn, Some(running.group()));
+                self.grip(turn, Some(running.group()), false);
                 self.begin(turn, 0.0, false);
                 let ((code, mut spent), seconds) = (running.wait()?, start.elapsed().as_secs_f64());
                 if let Some(run) = self.hands().running.get(&turn.turn) {
@@ -807,7 +819,7 @@ impl Agent {
     }
 
     /// Notes what to end if a piece is no longer wanted, or ends it now if it is late.
-    fn grip(&self, turn: Turn, group: Option<Group>) -> bool {
+    fn grip(&self, turn: Turn, group: Option<Group>, stays: bool) -> bool {
         let mut held = self.held();
         // Others may be in the same command.
         let shared = held.iter().any(|(id, hold)| hold.shared && id.job == turn.id.job);
@@ -816,7 +828,7 @@ impl Agent {
                 hold.group = group;
                 true
             }
-            _ if shared => false,
+            _ if shared || stays => false,
             _ => {
                 group.iter().for_each(Group::end);
                 false
@@ -862,7 +874,7 @@ impl Agent {
                 Arc::new(warm.map_err(|error| format!("cannot run {}: {error}", piece.command[0]))?)
             }
         };
-        self.grip(turn, Some(warm.group()));
+        self.grip(turn, Some(warm.group()), piece.stays);
         let mut ready = Ok(0.0);
         if fresh {
             self.begin(turn, 0.0, true);
@@ -873,6 +885,9 @@ impl Agent {
             self.opened().push(warm.clone());
         }
         drop(alone);
+        if piece.stays && !self.holds(turn) {
+            return Err("it was no longer wanted".into());
+        }
         // Loading is not part of what a piece takes: it is done once.
         let others = self.telling.fetch_add(1, Ordering::Relaxed);
         let (agent, given) = (busy.agent.clone(), AtomicUsize::new(0));
@@ -881,7 +896,7 @@ impl Agent {
             agent.tell(turn, News::Gives(from, text));
         };
         let give = piece.shared.then_some(Box::new(give) as Give);
-        let told = ready.map(|_| warm.work(item, folder, give, &mut output));
+        let told = ready.map(|_| warm.work(turn.turn, item, folder, give, &mut output));
         let still = self.telling.fetch_sub(1, Ordering::Relaxed) - 1;
         let told = told.unwrap_or_else(|code| Ok(Told::ended(code)))?;
         if piece.pairs {
@@ -900,7 +915,7 @@ impl Agent {
         // If this one was no longer wanted, the command was ended with it.
         if told.code.is_err() {
             self.opened().retain(|open| !Arc::ptr_eq(open, &warm));
-        } else if self.grip(turn, None) && !piece.shared {
+        } else if self.grip(turn, None, piece.stays) && !piece.shared {
             self.opened().push(warm);
         }
         Ok((told.code.unwrap_or_else(|code| code), told.seconds, told.size, told.need))

@@ -114,6 +114,10 @@ impl Group {
         unsafe {
             command.pre_exec(|| {
                 libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+                // It hears that it has to end, which `when_stopped` keeps from this program.
+                let mut none = std::mem::zeroed();
+                libc::sigemptyset(&mut none);
+                libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
                 // If Sobras is killed, the command does not stay behind.
                 #[cfg(target_os = "linux")]
                 {
@@ -322,8 +326,8 @@ impl Group {
 /// to be called before any other thread starts.
 #[cfg(unix)]
 pub fn when_stopped(tidy: impl FnOnce() + Send + 'static) {
-    // SAFETY: the set lives on the stack while the calls use it. Commands do
-    // not inherit it: the standard library gives them a clean one.
+    // SAFETY: the set lives on the stack while the calls use it. Commands would inherit
+    // it, so `Group::start` gives them a clean one.
     let signals = unsafe {
         let mut signals = std::mem::zeroed();
         libc::sigemptyset(&mut signals);

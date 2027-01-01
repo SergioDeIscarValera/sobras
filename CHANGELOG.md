@@ -20,6 +20,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/) and the versi
 - A machine that loses the network goes on with its work, and gives it back when it returns. So does `sobras run`, if the network is silent for less than five minutes.
 - `sobras ask model.gguf questions.txt` answers many questions with a language model on every machine that has the llama.cpp server.
 - `sobras answer model.gguf` answers as the OpenAI API does, at one address, with the model open on every machine. The words come as the model gives them, for who asks for a stream.
+- On Linux, the commands that the pool runs can be told to end by what started them, as `timeout` and `kill` do.
 - `sobras bench` measures the processor, memory, disk and graphics cards of a machine, on Linux and Windows, and writes a report.
 - `sobras listen` and `sobras bench --peer` measure the network between two machines.
 - `sobras compare` puts reports side by side and adds them up.

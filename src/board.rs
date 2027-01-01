@@ -36,9 +36,39 @@ const MOST_CARE: usize = 4;
 const AGAIN: f64 = 5.0;
 /// As many results as fit well in one message.
 const BATCH: usize = 1000;
+/// How much longer a piece takes each time that the pieces at once are twice as many,
+/// until it is measured. Graphics cards gave from 1.2 to 1.5 with a language model.
+const SLOWER: f64 = 1.4;
+
+/// Seconds that a piece of size 1 takes in a machine, by how many it does at once:
+/// one, two or three, from four to seven, and so on.
+#[derive(Default)]
+struct Paces([Option<f64>; 12]);
+
+impl Paces {
+    fn place(&self, at_once: usize) -> usize {
+        (at_once.max(1).ilog2() as usize).min(self.0.len() - 1)
+    }
+
+    fn note(&mut self, at_once: usize, seconds: f64) {
+        let place = self.place(at_once);
+        let pace = self.0[place].get_or_insert(seconds);
+        *pace += (seconds - *pace) / 4.0;
+    }
+
+    /// What it should take with so many. If it never had them, from the nearest known.
+    fn with(&self, at_once: usize) -> f64 {
+        let place = self.place(at_once);
+        let known = self.0.iter().enumerate().filter_map(|(at, pace)| Some((at, (*pace)?)));
+        let nearest = known.min_by_key(|(at, _)| at.abs_diff(place));
+        nearest.map_or(f64::INFINITY, |(at, pace)| pace * SLOWER.powi(place as i32 - at as i32))
+    }
+}
 
 struct Seat {
     machine: Machine,
+    /// Whether it takes no more for now.
+    paused: bool,
     /// When it will be given up for lost.
     until: Instant,
     holding: HashMap<PieceId, Held>,
@@ -106,6 +136,8 @@ struct Work {
     hosts: Vec<String>,
     /// Seconds that a piece of size 1 takes in each machine, lately.
     pace: HashMap<Key, f64>,
+    /// The same by how many it does at once, if its command does several.
+    paces: HashMap<Key, Paces>,
     /// The size of a piece, lately.
     size: f64,
     /// What its pieces were seen to use in each machine, and the most memory in any.
@@ -376,6 +408,7 @@ impl Board {
             holding: HashMap::new(),
             given: 0,
             paired: None,
+            paused: false,
             room: u64::MAX,
             ended: HashSet::new(),
         });
@@ -453,6 +486,7 @@ impl Board {
             made: Vec::new(),
             hosts: Vec::new(),
             pace: HashMap::new(),
+            paces: HashMap::new(),
             size: 1.0,
             needs: HashMap::new(),
             memory: 0,
@@ -523,6 +557,13 @@ impl Board {
             }
         }
         true
+    }
+
+    /// Notes whether a machine takes more work.
+    pub fn pause(&mut self, key: Key, paused: bool) {
+        if let Some(seat) = self.seats.get_mut(&key) {
+            seat.paused = paused;
+        }
     }
 
     /// Notes the job of which a machine does two pieces at once, and the memory it has.
@@ -676,24 +717,40 @@ impl Board {
         speed > 0.0 && (work.queue.len() as f64 + hands) / speed < *pace
     }
 
-    /// Whether faster machines have room for all that waits. One that did nothing yet
+    /// Whether all that waits would be done sooner by others, giving each to the machine
+    /// that would take the least with what it has by then. One that did nothing yet
     /// starts with one, and only if the others are full: it has to open its command.
     fn leaves_it(&self, key: &Key, number: u64, work: &Work) -> bool {
-        let known = work.pace.get(key).copied();
-        if known.is_none() && self.seats.get(key).is_some_and(|seat| seat.active(number) > 0) {
-            return true;
+        let mut rivals: Vec<_> = self
+            .seats
+            .iter()
+            .filter(|(other, seat)| {
+                let free = seat.load() == 0 || seat.active(number) > 0;
+                (*other == key || !seat.paused && free) && fits(work, other, &seat.machine)
+            })
+            .map(|(other, seat)| {
+                let paces = work.paces.get(other);
+                let most = paces.map_or(1, |_| work.at_once(number, other, seat));
+                (other, paces, seat.active(number), most)
+            })
+            .collect();
+        for _ in 0..work.queue.len() {
+            let takes = |(_, paces, active, _): &(&Key, Option<&Paces>, usize, usize)| {
+                paces.map_or(f64::INFINITY, |paces| paces.with(active + 1))
+            };
+            let room = rivals.iter_mut().filter(|(.., active, most)| active < most);
+            let Some(best) = room.min_by(|one, other| {
+                // Of two that are the same, this one: if both left it, nobody would do it.
+                takes(one).total_cmp(&takes(other)).then((other.0 == key).cmp(&(one.0 == key)))
+            }) else {
+                return true;
+            };
+            if best.0 == key {
+                return false;
+            }
+            best.2 += 1;
         }
-        let mine = known.unwrap_or(f64::INFINITY);
-        let faster = self.seats.iter().filter(|(other, seat)| {
-            fits(work, other, &seat.machine)
-                && work.pace.get(other).is_some_and(|pace| *pace < mine)
-        });
-        let room = |(other, seat): (&Key, &Seat)| {
-            let free = seat.load() == 0 || seat.active(number) > 0;
-            let most = if free { work.at_once(number, other, seat) } else { 0 };
-            most.saturating_sub(seat.active(number))
-        };
-        faster.map(room).sum::<usize>() >= work.queue.len()
+        true
     }
 
     /// The next piece for a machine, if it has room for one or takes it `early`.
@@ -860,6 +917,9 @@ impl Board {
                 work.size += (size - work.size) / 8.0;
                 let pace = work.pace.entry(key).or_insert(each);
                 *pace += (each - *pace) / 8.0;
+                if work.job.lanes > 0 && code == 0 {
+                    work.paces.entry(key).or_default().note(beside + 1, each);
+                }
                 let answers = work.answers.get(&id.index);
                 if (code == 0 && work.pieces[id.index].twice) || answers.is_some() {
                     // The same answer may arrive twice.
@@ -1248,12 +1308,35 @@ mod tests {
         assert!(load(&mut board, B).is_empty());
         let held = load(&mut board, A);
         assert_eq!((held.len(), &held[0].command[1][..]), (1, "--on=0"));
+        // If `a` is in use by its owner, `b` does not leave it a question.
+        board.done(A, held[0].id, after(2.0, 100.0));
+        add(&mut board, 3, 1);
+        assert!(load(&mut board, B).is_empty());
+        board.pause(A, true);
+        let held = load(&mut board, B);
+        assert_eq!(held.len(), 1);
+        board.pause(A, false);
+        board.done(B, held[0].id, after(1.0, 30.0));
+        add(&mut board, 4, 1);
+        assert_eq!(load(&mut board, A).len(), 1);
         // The same said twice is not done twice. `a` has room for one, and `b` helps.
-        add(&mut board, 2, 1);
-        add(&mut board, 3, 2);
+        add(&mut board, 4, 1);
+        add(&mut board, 5, 2);
         assert_eq!((load(&mut board, B).len(), load(&mut board, A).len()), (1, 1));
         board.cancel(number);
-        assert!(!board.has(number) && !board.add(number, 5, &Items::default()));
+        assert!(!board.has(number) && !board.add(number, 7, &Items::default()));
+    }
+
+    #[test]
+    fn a_machine_that_slows_down_when_it_is_full_is_known_by_then() {
+        let mut paces = Paces::default();
+        assert_eq!(paces.with(1), f64::INFINITY);
+        paces.note(1, 1.0);
+        assert_eq!((paces.with(1), paces.with(4)), (1.0, SLOWER * SLOWER));
+        paces.note(5, 9.0);
+        assert_eq!((paces.with(1), paces.with(7)), (1.0, 9.0));
+        assert!((paces.with(2) - SLOWER).abs() < 1e-9);
+        assert!(paces.with(1 << 20) > 9.0);
     }
 
     const GIB: u64 = 1 << 30;

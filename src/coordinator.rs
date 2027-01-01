@@ -283,7 +283,10 @@ impl Coordinator {
                 Reply::Ok
             }
             Request::Next { holding, paused, paired, room, trip, waits } => {
-                self.board().tune(peer, paired, room);
+                let mut board = self.board();
+                board.tune(peer, paired, room);
+                board.pause(peer, paused);
+                drop(board);
                 self.next(peer, &holding, paused, trip, waits)
             }
             Request::Report { exited, needs, lines, done } => {

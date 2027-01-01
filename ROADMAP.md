@@ -163,10 +163,13 @@ same one with several seeds. Their weights never cross the network while they le
 - [x] See how a long run goes before it ends
 - [ ] Jobs made of steps that depend on each other, written in one file: make the data, label
       it, train, join, judge. A step that is done is not done again
-- [ ] A run that is cut goes on from its last checkpoint, on any machine. With that, the last
-      runs also move to the machines that end first, and none waits for the slowest
-- [ ] Care of the card: no run starts on one that does not answer, and it rests when it is
-      too hot. It says so when a small charger holds it back
+- [ ] A run that is cut goes on from its last checkpoint, on any machine. By hand, a cut lost
+      up to 145 minutes. With that, the last runs also move to the machines that end first,
+      and none waits for the slowest
+- [ ] What slows a machine and gives no error is seen and said. By hand these cost the most:
+      a small charger, that left a card at a third of its speed; Windows, that put the work
+      on a slow core or the laptop to sleep; and a driver that was updated on its own, and
+      stopped a card for 2 hours and 40 minutes. A card that is too hot rests
 - [ ] Warn when runs to be compared go to cards that calculate in a different precision
 - [x] The rows of a dataset labelled by a large model on every machine. Two cards of
       different age and precision labelled 77.0 rows a second together, and 76.0 adding
@@ -179,9 +182,12 @@ same one with several seeds. Their weights never cross the network while they le
       not promised. Tried once, and with one setting
 
 **Closes when** a real distillation goes from its data to the judged model with one order,
-with the quality it had by hand, at 85 % efficiency in its trainings. By hand, on four
-laptops, seven trainings took about 10 hours of card in 3 of clock, and somebody copied
-the files and watched the queues. Here nobody does.
+with the quality it had by hand, at 90 % efficiency in its trainings, and nobody copies a
+file or watches a queue. By hand, on four laptops, seven trainings took 10 hours of card in
+2 hours and 55 minutes: 86 %. While a run cannot move from one machine to another, 87 % is
+the most that those seven allow, so the target needs the checkpoints. The same data and seed
+on two cards were right in 1720 and 1714 questions of 2387, a difference that proves
+nothing, but each variant is compared with a reference of its own machine.
 
 ### 5. AI, many requests
 

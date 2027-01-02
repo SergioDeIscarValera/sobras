@@ -1,5 +1,5 @@
-//! One address that answers as the OpenAI API does, with a model open on every
-//! machine. Each request is a piece of one job that never ends.
+//! One address that answers as the OpenAI API does, with one of its models open on
+//! every machine. Each model is a job that never ends, and each request a piece of one.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -13,7 +13,6 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::Result;
-use crate::items::Items;
 use crate::line::{Line, surprise};
 use crate::model::{self, Questions};
 use crate::protocol::{Outcome, Part, Printed, Reply, Request};
@@ -32,63 +31,76 @@ pub struct Address {
     pub listen: SocketAddr,
     /// What whoever asks has to know, if not everybody may.
     pub key: Option<String>,
-    pub model: PathBuf,
+    pub models: Vec<PathBuf>,
     pub at_once: usize,
     pub hosts: Vec<String>,
 }
 
-/// Opens the model on the machines and answers until something breaks.
+/// Opens the models on the machines and answers until something breaks.
 pub fn serve(line: Arc<Line>, address: Address) -> Result<()> {
     if address.key.is_none() && !address.listen.ip().is_loopback() {
         return Err("anybody in the network could ask: say a key in SOBRAS_API_KEY".into());
     }
     let listener = TcpListener::bind(address.listen)
         .map_err(|error| format!("cannot listen on {}: {error}", address.listen))?;
-    let name = address.model.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let Reply::Machines(machines) = line.ask(&Request::Machines)? else { return Err(surprise()) };
     let mine = |host: &String| address.hosts.is_empty() || address.hosts.contains(host);
     let here = machines.iter().filter(|listed| listed.working.is_some());
     let here = here.filter_map(|listed| listed.machine.as_ref()).filter(|one| mine(&one.host));
     let count = here.count().max(1);
-    let order = model::order(Questions {
-        model: address.model,
-        items: Items::default(),
-        at_once: address.at_once,
-        hosts: address.hosts,
-        retries: 2,
-        whole: true,
-    })?;
-    let (job, _) = submit::send(&line, order)?;
 
-    let (asks, asked) = channel();
-    let desk = Arc::new(Desk { name, key: address.key, asks, calls: Mutex::new(0) });
-    let waiting = Arc::new(Waiting::default());
     let (broken, breaks) = channel();
-    let (adder, fails) = ((line.clone(), waiting.clone()), broken.clone());
-    thread::spawn(move || fails.send(add(&adder.0, job, asked, &adder.1)));
-    thread::spawn(move || broken.send(give(&line, job, &waiting)));
-
-    // One for each machine, so that they open the model before anybody waits for it.
-    let (hello, opened) = channel();
-    for _ in 0..count {
-        let (desk, hello) = (desk.clone(), hello.clone());
+    let (mut models, mut opened) = (Vec::<Model>::new(), Vec::new());
+    for path in address.models {
+        let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        if models.iter().any(|model| model.name == name) {
+            return Err(format!("there are two models with the name {name}").into());
+        }
+        // One question for each machine, so that they open the model before anybody waits.
         let body = json!({ "messages": [{ "role": "user", "content": "Hi" }], "max_tokens": 8 });
-        thread::spawn(move || hello.send(whole(desk.ask("/v1/chat/completions", &body, None))));
+        let hello = item("/v1/chat/completions", &body);
+        let order = model::order(Questions {
+            model: path,
+            items: (0..count).map(|_| &hello).collect(),
+            at_once: address.at_once,
+            hosts: address.hosts.clone(),
+            retries: 2,
+            whole: true,
+            open: true,
+        })?;
+        let (job, _) = submit::send(&line, order)?;
+        let (asks, asked) = channel();
+        let (to, hellos) = channel();
+        let waiting = Arc::new(Waiting::new((0..count).map(|at| (at, to.clone())).collect()));
+        let (adder, fails) = ((line.clone(), waiting.clone()), broken.clone());
+        thread::spawn(move || fails.send(add(&adder.0, job, count, asked, &adder.1)));
+        let (giver, fails) = (line.clone(), broken.clone());
+        thread::spawn(move || fails.send(give(&giver, job, &waiting)));
+        models.push(Model { name: name.clone(), asks });
+        opened.push((name, hellos));
     }
-    drop(hello);
+    let desk = Arc::new(Desk { models, key: address.key, calls: Mutex::new(0) });
     let listen = listener.local_addr()?;
     thread::spawn(move || {
-        let mut last = String::new();
-        for answer in opened {
-            match answer {
-                Reached { code: 200, .. } => {
-                    println!("answering at http://{listen}/v1");
-                    return;
+        let mut some = false;
+        for (name, hellos) in opened {
+            let mut last = String::new();
+            let ready = hellos.iter().any(|heard| match heard {
+                Heard::Whole(Reached { code: 200, .. }) => true,
+                Heard::Whole(Reached { body, .. }) => {
+                    last = body.to_string();
+                    false
                 }
-                Reached { body, .. } => last = body.to_string(),
+                Heard::Part(_) => false,
+            });
+            some |= ready;
+            if !ready {
+                eprintln!("no machine could open {name}: {last}");
             }
         }
-        eprintln!("no machine could open the model: {last}");
+        if some {
+            println!("answering at http://{listen}/v1");
+        }
     });
     thread::spawn(move || {
         for socket in listener.incoming().flatten() {
@@ -148,9 +160,14 @@ enum Ask {
     Leave(Place),
 }
 
-/// Adds to the job what is asked, with all that gathers while a message travels.
-fn add(line: &Line, job: u64, asked: Receiver<Ask>, waiting: &Waiting) -> Result<()> {
-    let mut from = 0;
+/// Adds to the job what is asked, after its first pieces, with all that gathers while a message travels.
+fn add(
+    line: &Line,
+    job: u64,
+    mut from: usize,
+    asked: Receiver<Ask>,
+    waiting: &Waiting,
+) -> Result<()> {
     while let Ok(first) = asked.recv() {
         let (mut items, mut left) = (Vec::new(), Vec::new());
         let mut all = waiting.lock().expect("a list is never left broken");
@@ -186,8 +203,7 @@ struct Hearing {
     heard: Receiver<Heard>,
     place: Place,
     asks: Sender<Ask>,
-    /// None if it is this program that asks.
-    caller: Option<TcpStream>,
+    caller: TcpStream,
     whole: bool,
 }
 
@@ -201,7 +217,7 @@ impl Iterator for Hearing {
                     self.whole |= matches!(heard, Heard::Whole(_));
                     return Some(heard);
                 }
-                Err(RecvTimeoutError::Timeout) if !self.caller.as_ref().is_some_and(is_gone) => {}
+                Err(RecvTimeoutError::Timeout) if !is_gone(&self.caller) => {}
                 Err(_) => return None,
             }
         }
@@ -282,10 +298,15 @@ fn text(line: &Line, printed: Printed) -> Result<String> {
     }
 }
 
-struct Desk {
+struct Model {
+    /// The one of its file, without the extension.
     name: String,
-    key: Option<String>,
     asks: Sender<Ask>,
+}
+
+struct Desk {
+    models: Vec<Model>,
+    key: Option<String>,
     calls: Mutex<usize>,
 }
 
@@ -341,8 +362,9 @@ impl Desk {
         match (call.how.as_str(), path) {
             ("GET", "/health") => tell(json!({ "status": "ok" })),
             ("GET", "/v1/models") => {
-                let model = json!({ "id": self.name, "object": "model", "owned_by": "sobras" });
-                tell(json!({ "object": "list", "data": [model] }))
+                let tell_of = |model: &Model| json!({ "id": model.name, "object": "model", "owned_by": "sobras" });
+                let data: Vec<_> = self.models.iter().map(tell_of).collect();
+                tell(json!({ "object": "list", "data": data }))
             }
             ("POST", "/v1/chat/completions" | "/v1/completions") => {
                 // A web page that somebody visits cannot say this without permission.
@@ -353,7 +375,10 @@ impl Desk {
                 let Ok(body @ Value::Object(_)) = serde_json::from_slice(&call.body) else {
                     return refuse(400, "the body is not an object of JSON");
                 };
-                let heard = self.ask(path, &body, Some(caller.try_clone()?));
+                let Some(model) = self.model(&body["model"]) else {
+                    return refuse(404, "there is no model with that name: see /v1/models");
+                };
+                let heard = model.ask(path, &body, caller.try_clone()?);
                 if body["stream"] == true {
                     let usage = body["stream_options"]["include_usage"] == true;
                     return Ok(Said::Comes { heard, usage });
@@ -367,13 +392,28 @@ impl Desk {
         }
     }
 
+    /// The model that a request names. If there is only one, it does not matter how
+    /// it is called: many programs say one that they know.
+    fn model(&self, name: &Value) -> Option<&Model> {
+        let [first, others @ ..] = &self.models[..] else { return None };
+        let Some(name) = name.as_str().filter(|_| !others.is_empty()) else { return Some(first) };
+        let name = name.strip_suffix(".gguf").unwrap_or(name);
+        self.models.iter().find(|model| model.name == name)
+    }
+}
+
+impl Model {
     /// Asks the pool. If it is gone, nothing will be heard.
-    fn ask(&self, path: &str, body: &Value, caller: Option<TcpStream>) -> Hearing {
-        let item = json!({ "path": path, "body": body }).to_string();
-        let ((to, heard), place) = (channel(), Place::default());
+    fn ask(&self, path: &str, body: &Value, caller: TcpStream) -> Hearing {
+        let (item, (to, heard), place) = (item(path, body), channel(), Place::default());
         let _ = self.asks.send(Ask::Item { item, to, place: place.clone() });
         Hearing { heard, place, asks: self.asks.clone(), caller, whole: false }
     }
+}
+
+/// What a machine is told of a question.
+fn item(path: &str, body: &Value) -> String {
+    json!({ "path": path, "body": body }).to_string()
 }
 
 /// What to say to a request.

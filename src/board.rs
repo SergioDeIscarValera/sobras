@@ -44,6 +44,14 @@ const MOST_PARTS: usize = 100_000;
 /// until it is measured. Graphics cards gave from 1.2 to 1.5 with a language model.
 const SLOWER: f64 = 1.4;
 
+/// Seconds to open the command of an open job in a machine, until one is measured.
+const OPENING: f64 = 5.0;
+
+/// An open job that nobody attends gets a machine of another one after this many times
+/// what it takes to open it. One of them goes in opening the other, so with two that are
+/// asked without a pause three parts of four are work.
+const TURN: f64 = 4.0;
+
 /// Seconds that a piece of size 1 takes in a machine, by how many it does at once:
 /// one, two or three, from four to seven, and so on.
 #[derive(Default)]
@@ -86,6 +94,8 @@ struct Seat {
     ended: HashSet<PieceId>,
     /// What it was doing when it was given up for lost, if it still does it.
     before: Vec<(PieceId, Held)>,
+    /// The open job whose command it has, with or without pieces.
+    opened: Option<u64>,
 }
 
 /// A piece in the hands of a machine, which starts them in the order it got them.
@@ -95,6 +105,8 @@ struct Held {
     threads: usize,
     /// Whether they are the same for all those of its job.
     shared: bool,
+    /// When it was given, if it had to open the command of an open job.
+    opens: Option<Instant>,
 }
 
 impl Seat {
@@ -144,6 +156,10 @@ struct Work {
     paces: HashMap<Key, Paces>,
     /// The size of a piece, lately.
     size: f64,
+    /// The least seconds that its command took to open, if it is an open job.
+    opening: Option<f64>,
+    /// Since when it has pieces in the queue and nobody takes one.
+    ignored: Option<Instant>,
     /// What its pieces were seen to use in each machine, and the most memory in any.
     needs: HashMap<Key, Need>,
     memory: u64,
@@ -233,6 +249,21 @@ impl Work {
     /// Whether there is something to give.
     fn is_open(&self) -> bool {
         !self.queue.is_empty() || self.rest() > 0
+    }
+
+    /// Whether a piece of an open job is one of those it came with. There is one for each
+    /// machine, so that all of them open its command before anybody waits.
+    fn is_first(&self, index: usize) -> bool {
+        self.job.open && index < self.job.items.len()
+    }
+
+    /// The pieces that wait and any machine may take.
+    fn asked(&self) -> usize {
+        self.queue.iter().filter(|index| !self.is_first(**index)).count()
+    }
+
+    fn opening(&self) -> f64 {
+        self.opening.unwrap_or(OPENING)
     }
 
     /// Numbers of the range that are in no piece yet.
@@ -417,6 +448,7 @@ impl Board {
             paused: false,
             room: u64::MAX,
             ended: HashSet::new(),
+            opened: None,
         });
     }
 
@@ -494,6 +526,8 @@ impl Board {
             pace: HashMap::new(),
             paces: HashMap::new(),
             size: 1.0,
+            opening: None,
+            ignored: None,
             needs: HashMap::new(),
             memory: 0,
             most: HashMap::new(),
@@ -525,6 +559,7 @@ impl Board {
             work.pieces.push(Progress::default());
             work.added.insert(index, items.get(item).into());
             work.enqueue(index, false);
+            work.ignored.get_or_insert_with(Instant::now);
         }
         self.give_up_impossible();
         true
@@ -770,14 +805,22 @@ impl Board {
             .map(|(other, seat)| {
                 let paces = work.paces.get(other);
                 let most = paces.map_or(1, |_| work.at_once(number, other, seat));
-                (other, paces, seat.active(number), most)
+                // To change the command of a machine costs to open this one, and to open
+                // again the one it had.
+                let had = seat.opened.filter(|had| *had != number);
+                let had = had.and_then(|had| self.jobs.get(&had)).map_or(0.0, Work::opening);
+                let price = if seat.opened == Some(number) { 0.0 } else { work.opening() + had };
+                (other, paces, seat.active(number), most, price)
             })
             .collect();
-        for _ in 0..work.queue.len() {
-            let takes = |(_, paces, active, _): &(&Key, Option<&Paces>, usize, usize)| {
-                paces.map_or(f64::INFINITY, |paces| paces.with(active + 1))
-            };
-            let room = rivals.iter_mut().filter(|(.., active, most)| active < most);
+        for _ in 0..work.asked() {
+            let takes =
+                |(_, paces, active, _, price): &(&Key, Option<&Paces>, usize, usize, f64)| {
+                    let pace = paces.map_or(f64::INFINITY, |paces| paces.with(active + 1));
+                    // Once it is open for one, it is for the next.
+                    pace * work.size + if *active == 0 { *price } else { 0.0 }
+                };
+            let room = rivals.iter_mut().filter(|(_, _, active, most, _)| active < most);
             let Some(best) = room.min_by(|one, other| {
                 // Of two that are the same, this one: if both left it, nobody would do it.
                 takes(one).total_cmp(&takes(other)).then((other.0 == key).cmp(&(one.0 == key)))
@@ -792,6 +835,25 @@ impl Board {
         true
     }
 
+    /// Whether a machine with an open job has to leave it for another open one that nobody
+    /// attends, because all those that could are busy. The one with the least to end does.
+    fn yields(&self, key: &Key, number: u64) -> bool {
+        self.jobs.iter().any(|(&other, work)| {
+            let long = || Duration::from_secs_f64(work.opening() * TURN);
+            if other == number || !work.job.open || work.asked() == 0 {
+                return false;
+            }
+            let able = self.seats.iter().filter(|(_, seat)| !seat.paused);
+            let able = able.filter(|(key, seat)| fits(work, key, &seat.machine));
+            let least = able.min_by_key(|(key, seat)| (seat.holding.len(), **key));
+            let mine = self.jobs.get(&number).and_then(|work| work.ignored);
+            // Of two that wait the first one goes, or each would leave it to the other.
+            work.ignored.is_some_and(|since| {
+                since.elapsed() > long() && mine.is_none_or(|mine| since < mine)
+            }) && least.is_some_and(|(least, _)| least == key)
+        })
+    }
+
     /// The next piece for a machine, if it has room for one or takes it `early`.
     fn next(&mut self, key: Key, early: bool) -> Option<Piece> {
         let seat = self.seats.get(&key)?;
@@ -801,8 +863,11 @@ impl Board {
                 continue;
             }
             let Some(count) = self.cut(&key, number, work) else { continue };
+            let new = work.job.open && !work.paces.contains_key(&key) && seat.active(number) == 0;
+            let first = new && work.queue.iter().any(|index| work.is_first(*index));
             if work.slicer.is_none() && self.late(&key, number, work)
-                || work.job.open && self.leaves_it(&key, number, work)
+                || work.job.open && !first && self.leaves_it(&key, number, work)
+                || work.job.open && self.yields(&key, number)
             {
                 continue;
             }
@@ -810,6 +875,11 @@ impl Board {
             let full = || seat.active(number) >= work.at_once(number, &key, seat);
             let joins = work.job.lanes > 0 && seat.active(number) > 0;
             if !early && (threads > free && !joins || full()) {
+                // Two open jobs take turns: see `yields`.
+                let open = |id: &PieceId| self.jobs.get(&id.job).is_some_and(|work| work.job.open);
+                if work.job.open && seat.holding.keys().all(open) {
+                    continue;
+                }
                 // Later jobs wait too, or small ones would keep this one out for ever.
                 return None;
             }
@@ -817,9 +887,11 @@ impl Board {
             let others = || able.iter().filter(|other| **other != key);
             // A piece that failed here goes elsewhere, if there is an elsewhere.
             let suits = |index: &usize| {
-                work.failed_on.get(index).is_none_or(|failed| {
-                    !failed.contains(&key) || others().all(|other| failed.contains(other))
-                }) && work.may_check(*index, &key, &able)
+                work.is_first(*index) == first
+                    && work.failed_on.get(index).is_none_or(|failed| {
+                        !failed.contains(&key) || others().all(|other| failed.contains(other))
+                    })
+                    && work.may_check(*index, &key, &able)
             };
             let position = work.queue.iter().position(suits);
             if position.is_none() && (work.rest() == 0 || count.is_none()) {
@@ -868,8 +940,13 @@ impl Board {
                 shared: work.job.lanes > 0,
                 stays: work.job.open,
             };
+            work.ignored = (piece.stays && work.asked() > 0).then(Instant::now);
             let seat = self.seats.get_mut(&key)?;
-            seat.holding.insert(id, Held { order: seat.given, threads, shared: piece.shared });
+            let opened = piece.stays.then_some(number);
+            let opens = (piece.stays && seat.opened != opened).then(Instant::now);
+            seat.opened = opened;
+            let held = Held { order: seat.given, threads, shared: piece.shared, opens };
+            seat.holding.insert(id, held);
             seat.given += 1;
             seat.ended.remove(&id);
             return Some(piece);
@@ -878,9 +955,11 @@ impl Board {
     }
 
     pub fn done(&mut self, key: Key, id: PieceId, outcome: Outcome) {
-        let mut held = false;
+        let (mut held, mut opens) = (false, None);
         let host = self.seats.get_mut(&key).map(|seat| {
-            held = seat.holding.remove(&id).is_some();
+            let piece = seat.holding.remove(&id);
+            held = piece.is_some();
+            opens = piece.and_then(|piece| piece.opens);
             if held {
                 seat.ended.insert(id);
             }
@@ -892,6 +971,18 @@ impl Board {
             return;
         }
         let elsewhere = self.seats.values().any(|seat| seat.holding.contains_key(&id));
+        if work.is_first(id.index) && !matches!(outcome, Outcome::Ended { code: 0, .. }) {
+            // It was for this machine, and nobody waits for it.
+            let result = match outcome {
+                Outcome::Unable(reason) => {
+                    work.unable.insert(key, reason.clone());
+                    Err(reason)
+                }
+                outcome => Ok(outcome),
+            };
+            work.finish(id.index, result);
+            return self.give_up_impossible();
+        }
         let beside = self.seats.get(&key).map_or(0, |seat| seat.active(id.job));
         match outcome {
             Outcome::Squeezed { memory, alone } => {
@@ -948,6 +1039,10 @@ impl Board {
                     slicer.note(key, span.count(), seconds);
                 }
                 let seconds = seconds.max(1e-4);
+                if let Some(opens) = opens {
+                    let took = (opens.elapsed().as_secs_f64() - seconds).max(0.0);
+                    work.opening = Some(work.opening.map_or(took, |least| least.min(took)));
+                }
                 let size = if size > 0.0 { size } else { 1.0 };
                 let each = seconds / size;
                 if work.pace.is_empty() {
@@ -1371,6 +1466,80 @@ mod tests {
         assert!(load(&mut board, A).is_empty());
         board.cancel(number);
         assert!(!board.has(number) && !board.add(number, 8, &Items::default()));
+    }
+
+    #[test]
+    fn two_open_jobs_share_the_machines() {
+        let (mut board, now) = pair();
+        let open = || Job {
+            lanes: 2,
+            warm: true,
+            open: true,
+            items: (0..2).map(|item| item.to_string()).collect(),
+            ..job(0, None)
+        };
+        let ask = |board: &mut Board, job, count: usize| {
+            let from = board.jobs[&job].pieces.len();
+            assert!(board.add(job, from, &(0..count).map(|item| item.to_string()).collect()));
+        };
+        let jobs = |pieces: &[Piece]| pieces.iter().map(|piece| piece.id.job).collect::<Vec<_>>();
+        let (one, other) = (board.submit(open(), now), board.submit(open(), now));
+        // Each machine opens both, and one that is quick does not do it for the slow one.
+        for job in [one, other] {
+            let first = load(&mut board, A);
+            assert_eq!(jobs(&first), [job]);
+            board.done(A, first[0].id, ended(0));
+        }
+        assert!(load(&mut board, A).is_empty());
+        for job in [one, other] {
+            let first = load(&mut board, B);
+            assert_eq!(jobs(&first), [job]);
+            board.done(B, first[0].id, ended(0));
+        }
+        // Both have the other open. One changes, and the next question goes to it.
+        for work in board.jobs.values_mut() {
+            work.opening = Some(3.0);
+        }
+        ask(&mut board, one, 1);
+        let held = load(&mut board, A);
+        assert_eq!(jobs(&held), [one]);
+        ask(&mut board, other, 1);
+        assert!(load(&mut board, A).is_empty());
+        let beside = load(&mut board, B);
+        assert_eq!(jobs(&beside), [other]);
+        board.done(A, held[0].id, ended(0));
+        board.done(B, beside[0].id, ended(0));
+        ask(&mut board, one, 1);
+        assert!(load(&mut board, B).is_empty());
+        let held = load(&mut board, A);
+        assert_eq!(jobs(&held), [one]);
+        // With one machine, the one that is asked without a pause leaves it to the other.
+        board.pause(B, true);
+        ask(&mut board, other, 1);
+        ask(&mut board, one, 2);
+        let beside = load(&mut board, A);
+        assert_eq!(jobs(&beside), [one]);
+        let long = Duration::from_secs(13);
+        board.jobs.get_mut(&other).unwrap().ignored = Instant::now().checked_sub(long);
+        board.done(A, held[0].id, ended(0));
+        assert!(load(&mut board, A).is_empty());
+        board.done(A, beside[0].id, ended(0));
+        assert_eq!(jobs(&load(&mut board, A)), [other]);
+    }
+
+    #[test]
+    fn a_first_piece_that_fails_is_not_for_another_machine() {
+        let (mut board, now) = pair();
+        let items = (0..2).map(|item| item.to_string()).collect();
+        let open = Job { lanes: 2, warm: true, open: true, items, ..job(0, None) };
+        let number = board.submit(open, now);
+        let (first, second) = (load(&mut board, A), load(&mut board, B));
+        board.done(A, first[0].id, Outcome::Unable("it has no server".into()));
+        board.done(B, second[0].id, ended(0));
+        let results = results(&mut board, number, now);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].result.as_ref().unwrap_err(), "it has no server");
+        assert!(results[1].result.is_ok());
     }
 
     #[test]

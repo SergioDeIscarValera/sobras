@@ -19,7 +19,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/) and the versi
 - `sobras run --follow` shows the last line that each piece has printed, while it runs.
 - A machine that loses the network goes on with its work, and gives it back when it returns. So does `sobras run`, if the network is silent for less than five minutes.
 - `sobras ask model.gguf questions.txt` answers many questions with a language model on every machine that has the llama.cpp server.
-- `sobras answer model.gguf` answers as the OpenAI API does, at one address, with the model open on every machine. The words come as the model gives them, for who asks for a stream, and the model stops with an answer if who asked for it leaves.
+- `sobras answer model.gguf` answers as the OpenAI API does, at one address, with the model open on every machine. The words come as the model gives them, for who asks for a stream, and the model stops with an answer if who asked for it leaves. With several models, each request says which one it wants.
+- An input that is a link to a file is sent with the name of the link, as Hugging Face keeps its models, and the links to files in a folder are sent too.
 - On Linux, the commands that the pool runs can be told to end by what started them, as `timeout` and `kill` do.
 - `sobras bench` measures the processor, memory, disk and graphics cards of a machine, on Linux and Windows, and writes a report.
 - `sobras listen` and `sobras bench --peer` measure the network between two machines.

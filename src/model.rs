@@ -29,13 +29,15 @@ const SERVER: (&str, &str) = ("llama", "llama-server");
 
 pub struct Questions {
     pub model: PathBuf,
-    /// Requests for the server, and more later if there are none.
+    /// Requests for the server.
     pub items: Items,
     pub at_once: usize,
     pub hosts: Vec<String>,
     pub retries: u32,
     /// Whether each one says its path, and is answered with all that the server said.
     pub whole: bool,
+    /// Whether more may come later.
+    pub open: bool,
 }
 
 /// What to do on each machine.
@@ -45,7 +47,7 @@ pub fn order(questions: Questions) -> Result<Order> {
     let (at_once, whole) = (questions.at_once.to_string(), questions.whole.to_string());
     Ok(Order {
         command: [SOBRAS, WORK, &name, &at_once, &whole].map(Into::into).into(),
-        open: questions.items.is_empty(),
+        open: questions.open,
         items: questions.items,
         split: None,
         join: None,

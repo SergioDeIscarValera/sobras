@@ -158,7 +158,10 @@ impl Warm {
             match process::start(&command, &folder, &env, threads, pipes) {
                 Ok(mut running) => {
                     let _ = sender.send(Ok((running.group(), running.pipes())));
-                    let _ = last.send(running.wait());
+                    let (group, ended) = (running.group(), running.wait());
+                    // Another one may be about to take its place.
+                    group.clear();
+                    let _ = last.send(ended);
                 }
                 Err(error) => drop(sender.send(Err(error))),
             }

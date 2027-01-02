@@ -114,8 +114,9 @@ pub fn inside(folder: &Path, name: &str) -> Result<PathBuf> {
     Ok(name.split('/').fold(folder.to_path_buf(), |path, part| path.join(part)))
 }
 
-/// Every file under a folder, with its name relative to it. Links are left out.
-pub fn walk(folder: &Path) -> Result<Vec<(String, PathBuf)>> {
+/// Every file under a folder, with its name relative to it. Links are left out, or those
+/// to a file count as it.
+pub fn walk(folder: &Path, links: bool) -> Result<Vec<(String, PathBuf)>> {
     let mut found = Vec::new();
     let mut pending = vec![(String::new(), folder.to_path_buf())];
     while let Some((prefix, folder)) = pending.pop() {
@@ -130,7 +131,7 @@ pub fn walk(folder: &Path) -> Result<Vec<(String, PathBuf)>> {
             let kind = entry.file_type()?;
             if kind.is_dir() {
                 pending.push((format!("{name}/"), entry.path()));
-            } else if kind.is_file() {
+            } else if kind.is_file() || links && kind.is_symlink() && entry.path().is_file() {
                 found.push((name, entry.path()));
             }
         }
@@ -156,7 +157,7 @@ impl Store {
     pub fn open(folder: PathBuf, limit: u64) -> Result<Self> {
         fs::create_dir_all(&folder)?;
         let mut used = 0;
-        for (name, path) in walk(&folder)? {
+        for (name, path) in walk(&folder, false)? {
             // What was half received when the program ended.
             if name.ends_with(".part") {
                 fs::remove_file(path)?;
@@ -228,7 +229,7 @@ impl Store {
         }
         let needed = needed();
         let mut files = Vec::new();
-        for (name, path) in walk(&self.folder)? {
+        for (name, path) in walk(&self.folder, false)? {
             let Ok(hash) = name.parse::<Hash>() else { continue };
             match fs::metadata(&path) {
                 Ok(data) => files.push((data.modified()?, data.len(), hash, path)),
@@ -320,7 +321,7 @@ mod tests {
         let lie = store.receive(&Blob::of(b"promised"), |file| Ok(file.write_all(b"other")?));
         assert!(lie.is_err() && !store.has(&Blob::of(b"promised").hash));
         let names: Vec<_> =
-            walk(&folder.0.join("store")).unwrap().into_iter().map(|f| f.0).collect();
+            walk(&folder.0.join("store"), false).unwrap().into_iter().map(|f| f.0).collect();
         assert_eq!(names, [good.hash.to_string()]);
         // Again, over a file that is read only.
         put(&store, b"good");

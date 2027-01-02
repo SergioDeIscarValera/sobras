@@ -145,8 +145,19 @@ It knows `/v1/chat/completions`, `/v1/completions` and `/v1/models`. Each questi
 the fastest machine that has room, and to another one if that machine is lost; the header
 `X-Sobras-Machine` says which one answered. A program that asks for a stream gets the
 words as the model gives them. If the machine is lost in the middle of one, the stream ends
-with an error: what another machine says would not fit with what was already read. If the program leaves
-before the end, the model stops with that answer and takes another one.
+with an error: what another machine says would not fit with what was already read. If the
+program leaves before the end, the model stops with that answer and takes another one.
+
+Several models can be at the same address, each with the name of its file, and a request
+says which one it wants in `model`:
+
+```bash
+sobras answer Qwen3-1.7B-Q8_0.gguf Qwen3-4B-Q4_K_M.gguf
+```
+
+Each machine has one of them open at a time. A question goes where its model is open, or to
+a machine that changes, if that is sooner. With more models than machines they take turns,
+and each change takes what the model takes to open: 8 to 12 seconds on an integrated card.
 
 For other machines to ask, say where to listen and a key, which they give as the one of
 the API. It travels without encryption, so do this only in a network that you trust:

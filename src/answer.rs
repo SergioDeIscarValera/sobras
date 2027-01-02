@@ -13,8 +13,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::Result;
+use crate::form::{self, Field};
 use crate::line::{Line, surprise};
-use crate::model::{self, Questions};
+use crate::model::{self, Asked, CHAT, HELLO, Questions, SPEECH};
 use crate::protocol::{Outcome, Part, Printed, Reply, Request};
 use crate::submit::{self, News};
 use crate::trail::Trail;
@@ -25,8 +26,15 @@ const QUIET: Duration = Duration::from_secs(60);
 const LOOK: Duration = Duration::from_millis(250);
 const LARGEST_HEAD: u64 = 64 * 1024;
 const LARGEST_BODY: usize = 16 << 20;
+/// Of what was asked at once, the most that travels in a message. The one that passes it
+/// goes too, and both fit in what a message may be.
+const LARGEST_LOAD: usize = 16 << 20;
 /// Requests that are read or wait for an answer.
 const MOST_CALLS: usize = 1024;
+const JSON: &str = "application/json";
+const NO_MODEL: &str = "there is no model with that name: see /v1/models";
+const WORDS: &str = "/v1/completions";
+const HEARD: &str = "/v1/audio/transcriptions";
 
 pub struct Address {
     pub listen: SocketAddr,
@@ -53,13 +61,15 @@ pub fn serve(line: Arc<Line>, address: Address) -> Result<()> {
     let (broken, breaks) = channel();
     let (mut models, mut opened) = (Vec::<Model>::new(), Vec::new());
     for path in address.models {
-        let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        // A folder may have a point in its name.
+        let name = if path.is_dir() { path.file_name() } else { path.file_stem() };
+        let name = name.unwrap_or_default().to_string_lossy().into_owned();
         if models.iter().any(|model| model.name == name) {
             return Err(format!("there are two models with the name {name}").into());
         }
         // One question for each machine, so that they open the model before anybody waits.
-        let body = json!({ "messages": [{ "role": "user", "content": "Hi" }], "max_tokens": 8 });
-        let hello = item("/v1/chat/completions", &body);
+        let hello = Asked { path: HELLO.into(), ..Asked::default() };
+        let hello = serde_json::to_string(&hello)?;
         let order = model::order(Questions {
             model: path,
             items: (0..count).map(|_| &hello).collect(),
@@ -135,12 +145,14 @@ enum Heard {
 struct Reached {
     code: u32,
     body: Value,
+    /// In place of a body in JSON, what it is and its bytes.
+    file: Option<(String, Vec<u8>)>,
     host: Option<String>,
 }
 
 impl Reached {
     fn here(code: u32, body: Value) -> Self {
-        Self { code, body, host: None }
+        Self { code, body, file: None, host: None }
     }
 
     fn failed(code: u32, why: &str) -> Self {
@@ -173,17 +185,20 @@ fn add(
     while let Ok(first) = asked.recv() {
         let (mut items, mut trails, mut left) = (Vec::new(), Vec::new(), Vec::new());
         let mut all = waiting.lock().expect("a list is never left broken");
-        for ask in std::iter::once(first).chain(asked.try_iter()) {
+        let (mut next, mut load) = (Some(first), 0);
+        while let Some(ask) = next {
             match ask {
                 Ask::Item { item, trail, to, place } => {
                     let index = *place.get_or_init(|| from + items.len());
                     all.insert(index, to);
+                    load += item.len();
                     items.push(item);
                     trails.push(trail);
                 }
                 // It was asked before it was left.
                 Ask::Leave(place) => left.extend(place.get().copied()),
             }
+            next = if load < LARGEST_LOAD { asked.try_recv().ok() } else { None };
         }
         drop(all);
         if !items.is_empty() {
@@ -287,7 +302,12 @@ fn read(line: &Line, output: Printed) -> Result<Reached> {
     let mut whole: Value = serde_json::from_str(&text(line, output)?)?;
     let code = whole["code"].as_u64().ok_or_else(surprise)?;
     let body = if whole["parts"].is_null() { "body" } else { "parts" };
-    Ok(Reached::here(code as u32, whole[body].take()))
+    let mut reached = Reached::here(code as u32, whole[body].take());
+    if !whole["file"].is_null() {
+        let (kind, bytes): (String, String) = serde_json::from_value(whole["file"].take())?;
+        reached.file = Some((kind, form::unpack(&bytes).ok_or_else(surprise)?));
+    }
+    Ok(reached)
 }
 
 fn text(line: &Line, printed: Printed) -> Result<String> {
@@ -329,7 +349,7 @@ impl Desk {
         let (mut from, mut to) = (BufReader::new(socket.try_clone()?), socket);
         while let Some(call) = hear(&mut from, &mut to)? {
             let stays = call.heads.get("connection").is_none_or(|how| *how != "close");
-            let Reached { code, body, host } = match self.reply(&call, &to)? {
+            let Reached { code, body, file, host } = match self.reply(&call, &to)? {
                 Said::All(reached) => reached,
                 Said::Comes { heard, usage } => match stream(heard, usage, &mut to)? {
                     Some(reached) => reached,
@@ -337,16 +357,17 @@ impl Desk {
                     None => break,
                 },
             };
-            let body = body.to_string();
+            let (kind, body) = file.unwrap_or_else(|| (JSON.into(), body.to_string().into_bytes()));
             let after = if stays { "keep-alive" } else { "close" };
             write!(
                 to,
-                "HTTP/1.1 {code} {}\r\nContent-Type: application/json\r\n\
-                 Content-Length: {}\r\nConnection: {after}\r\n{}\r\n{body}",
+                "HTTP/1.1 {code} {}\r\nContent-Type: {kind}\r\n\
+                 Content-Length: {}\r\nConnection: {after}\r\n{}\r\n",
                 if code == 200 { "OK" } else { "Error" },
                 body.len(),
                 by(host.as_deref())
             )?;
+            to.write_all(&body)?;
             if !stays {
                 break;
             }
@@ -362,6 +383,7 @@ impl Desk {
             return refuse(401, "the key is not the one of this address");
         }
         let path = call.path.split('?').next().unwrap_or_default();
+        let kind = call.heads.get("content-type").map_or("", String::as_str);
         match (call.how.as_str(), path) {
             ("GET", "/health") => tell(json!({ "status": "ok" })),
             ("GET", "/v1/models") => {
@@ -369,26 +391,50 @@ impl Desk {
                 let data: Vec<_> = self.models.iter().map(tell_of).collect();
                 tell(json!({ "object": "list", "data": data }))
             }
-            ("POST", "/v1/chat/completions" | "/v1/completions") => {
+            ("POST", CHAT | WORDS | SPEECH) => {
                 // A web page that somebody visits cannot say this without permission.
-                let kind = call.heads.get("content-type").map_or("", String::as_str);
-                if !kind.to_ascii_lowercase().starts_with("application/json") {
+                if !kind.to_ascii_lowercase().starts_with(JSON) {
                     return refuse(415, "the body has to be application/json");
                 }
                 let Ok(body @ Value::Object(_)) = serde_json::from_slice(&call.body) else {
                     return refuse(400, "the body is not an object of JSON");
                 };
-                let Some(model) = self.model(&body["model"]) else {
-                    return refuse(404, "there is no model with that name: see /v1/models");
+                let Some(model) = self.model(body["model"].as_str()) else {
+                    return refuse(404, NO_MODEL);
                 };
-                let heard = model.ask(path, &body, caller.try_clone()?);
-                if body["stream"] == true {
-                    let usage = body["stream_options"]["include_usage"] == true;
+                let (trail, stream) = (Trail::of(&body), body["stream"] == true);
+                let usage = body["stream_options"]["include_usage"] == true;
+                let asked = Asked { path: path.into(), body, file: None };
+                let heard = model.ask(&asked, trail, caller.try_clone()?)?;
+                if stream && path != SPEECH {
                     return Ok(Said::Comes { heard, usage });
                 }
                 Ok(Said::All(whole(heard)))
             }
-            (_, "/health" | "/v1/models" | "/v1/chat/completions" | "/v1/completions") => {
+            ("POST", HEARD) => {
+                // A web page can send a form without permission, but then it says whose it is.
+                if call.heads.contains_key("origin") {
+                    return refuse(403, "a web page cannot ask this");
+                }
+                let Some(fields) = form::read(kind, &call.body) else {
+                    return refuse(400, "the body is not a whole multipart/form-data");
+                };
+                let field = |name| {
+                    let field = fields.iter().find(|field: &&Field| field.name == name)?;
+                    str::from_utf8(field.value).ok()
+                };
+                if field("stream") == Some("true") {
+                    return refuse(400, "what is heard comes all at once: ask it without stream");
+                }
+                let Some(model) = self.model(field("model")) else {
+                    return refuse(404, NO_MODEL);
+                };
+                let file = Some((kind.to_owned(), form::pack(&call.body)));
+                let asked = Asked { path: path.into(), body: Value::Null, file };
+                let heard = model.ask(&asked, Trail::default(), caller.try_clone()?)?;
+                Ok(Said::All(whole(heard)))
+            }
+            (_, "/health" | "/v1/models" | CHAT | WORDS | SPEECH | HEARD) => {
                 refuse(405, "that is asked in another way")
             }
             _ => refuse(404, "there is nothing here: ask /v1/chat/completions"),
@@ -397,9 +443,9 @@ impl Desk {
 
     /// The model that a request names. If there is only one, it does not matter how
     /// it is called: many programs say one that they know.
-    fn model(&self, name: &Value) -> Option<&Model> {
+    fn model(&self, name: Option<&str>) -> Option<&Model> {
         let [first, others @ ..] = &self.models[..] else { return None };
-        let Some(name) = name.as_str().filter(|_| !others.is_empty()) else { return Some(first) };
+        let Some(name) = name.filter(|_| !others.is_empty()) else { return Some(first) };
         let name = name.strip_suffix(".gguf").unwrap_or(name);
         self.models.iter().find(|model| model.name == name)
     }
@@ -407,17 +453,12 @@ impl Desk {
 
 impl Model {
     /// Asks the pool. If it is gone, nothing will be heard.
-    fn ask(&self, path: &str, body: &Value, caller: TcpStream) -> Hearing {
-        let (item, (to, heard), place) = (item(path, body), channel(), Place::default());
-        let _ =
-            self.asks.send(Ask::Item { item, trail: Trail::of(body), to, place: place.clone() });
-        Hearing { heard, place, asks: self.asks.clone(), caller, whole: false }
+    fn ask(&self, asked: &Asked, trail: Trail, caller: TcpStream) -> Result<Hearing> {
+        let (item, (to, heard)) = (serde_json::to_string(asked)?, channel());
+        let place = Place::default();
+        let _ = self.asks.send(Ask::Item { item, trail, to, place: place.clone() });
+        Ok(Hearing { heard, place, asks: self.asks.clone(), caller, whole: false })
     }
-}
-
-/// What a machine is told of a question.
-fn item(path: &str, body: &Value) -> String {
-    json!({ "path": path, "body": body }).to_string()
 }
 
 /// What to say to a request.

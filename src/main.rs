@@ -93,7 +93,7 @@ enum Command {
     Ask(Ask),
     /// Answer as the OpenAI API does, at one address, with a model on every machine that has llama.cpp
     Answer {
-        /// The models, in GGUF. A machine has one open at a time
+        /// The models, each a file in GGUF or a folder. A machine has one open at a time
         #[arg(required = true, value_name = "MODEL")]
         models: Vec<PathBuf>,
         /// Where to listen. Outside of this machine it needs a key, in SOBRAS_API_KEY

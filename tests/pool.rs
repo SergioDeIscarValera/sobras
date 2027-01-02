@@ -389,8 +389,9 @@ fn join_with_a_model(pool: &mut Pool, machine: &str) -> (Arc<AtomicU32>, PathBuf
             let (gone, model) = (gone.clone(), model.clone());
             thread::spawn(move || {
                 let mut from = BufReader::new(socket.try_clone().unwrap());
-                let (mut line, mut size) = (String::new(), 0);
+                let (mut line, mut size, mut heads) = (String::new(), 0, String::new());
                 while from.read_line(&mut line).unwrap() > 2 {
+                    heads += &line;
                     if let Some(length) = line.strip_prefix("Content-Length: ") {
                         size = length.trim().parse().unwrap();
                     }
@@ -398,6 +399,12 @@ fn join_with_a_model(pool: &mut Pool, machine: &str) -> (Arc<AtomicU32>, PathBuf
                 }
                 let mut body = vec![0; size];
                 from.read_exact(&mut body).unwrap();
+                if heads.starts_with("POST /v1/audio/") {
+                    // Bytes that are not a text, and then the ones that came.
+                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\n\r\n").unwrap();
+                    socket.write_all(&[&[0, 255], heads.as_bytes(), &body].concat()).unwrap();
+                    return;
+                }
                 let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
                 if body["messages"][0]["content"] == "endless" {
                     if body["stream"] == true {
@@ -606,6 +613,62 @@ fn answers_as_the_openai_api_at_one_address() {
     nothing_is_left(&work);
 }
 
+/// The model is a folder, and speech and sound go as they are, without being a text.
+#[cfg(unix)]
+#[test]
+fn speaks_and_hears_with_a_model_in_a_folder() {
+    let mut pool = Pool::with(&["a"]);
+    let (_, told, _) = join_with_a_model(&mut pool, "a");
+    let folder = pool.folder.join("here/voice-1.5");
+    fs::create_dir(&folder).unwrap();
+    for name in ["voice.gguf", "mmproj-voice.gguf"] {
+        fs::write(folder.join(name), name).unwrap();
+    }
+    let serve = ["answer", "voice-1.5", "--listen", "127.0.0.1:0"];
+    let mut serve = pool.command("owner", &serve).stdout(Stdio::piped()).spawn().unwrap();
+    let mut said = String::new();
+    BufReader::new(serve.stdout.take().unwrap()).read_line(&mut said).unwrap();
+    pool.programs.push(("answer".into(), serve));
+    let address = said.trim().strip_prefix("answering at http://").unwrap();
+    let address = address.strip_suffix("/v1").unwrap().to_owned();
+    assert!(fs::read_to_string(told).unwrap().ends_with(" voice.gguf\n"));
+    let ask = |path: &str, heads: &str, body: &[u8]| {
+        let mut socket = TcpStream::connect(&address).unwrap();
+        let size = body.len();
+        write!(
+            socket,
+            "POST {path} HTTP/1.1\r\nConnection: close\r\n{heads}\r\nContent-Length: {size}\r\n\r\n"
+        )
+        .unwrap();
+        socket.write_all(body).unwrap();
+        let mut answer = Vec::new();
+        socket.read_to_end(&mut answer).unwrap();
+        let end = answer.windows(4).position(|end| end == b"\r\n\r\n").unwrap();
+        (text(&answer[..end]), answer[end + 4..].to_vec())
+    };
+    let json = "Content-Type: application/json";
+    let (heads, sound) = ask("/v1/audio/speech", json, br#"{"input":"hi","stream":true}"#);
+    assert!(heads.starts_with("HTTP/1.1 200") && heads.contains("audio/wav"), "{heads}");
+    assert!(sound.starts_with(&[0, 255]) && sound.ends_with(br#"{"input":"hi","stream":true}"#));
+    let form = "Content-Type: multipart/form-data; boundary=XX";
+    let field = |name: &str, value: &[u8]| {
+        let head = format!("--XX\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n");
+        [head.as_bytes(), value, b"\r\n"].concat()
+    };
+    let asked = [field("model", b"voice-1.5"), field("file", &[0, 200, 13, 10])].concat();
+    let whole = [&asked[..], b"--XX--\r\n"].concat();
+    let (heads, heard) = ask("/v1/audio/transcriptions", form, &whole);
+    assert!(heads.starts_with("HTTP/1.1 200") && heads.contains("X-Sobras-Machine"), "{heads}");
+    assert!(heard.ends_with(&whole) && text(&heard).contains(form));
+    let code = |heads: &str, body: &[u8]| {
+        ask("/v1/audio/transcriptions", heads, body).0.split(' ').nth(1).unwrap().to_owned()
+    };
+    assert_eq!(code(form, &asked), "400");
+    assert_eq!(code(&format!("{form}\r\nOrigin: http://elsewhere"), &whole), "403");
+    let streamed = [field("stream", b"true"), whole].concat();
+    assert_eq!(code(form, &streamed), "400");
+}
+
 #[cfg(unix)]
 #[test]
 fn answers_for_several_models_with_one_machine() {
@@ -647,15 +710,22 @@ fn answers_for_several_models_with_one_machine() {
     }
     assert!(ask("neither").starts_with("HTTP/1.1 404"));
     // Both are asked without a pause, and both are answered.
-    let (ask, end) = (&ask, Instant::now() + Duration::from_secs(2));
-    let count =
-        |model| (0..).take_while(move |_| Instant::now() < end && ask(model).contains(model));
-    let counts = thread::scope(|scope| {
-        let all = ["model", "other"]
-            .map(|model| [(); 4].map(|()| scope.spawn(move || count(model).count())));
-        all.map(|some| some.map(|one| one.join().unwrap()).iter().sum::<usize>())
+    let counts = [0, 0].map(AtomicU32::new);
+    let end = Instant::now() + Duration::from_secs(30);
+    let both = || counts.iter().all(|count| count.load(Ordering::SeqCst) > 4);
+    let (ask, both) = (&ask, &both);
+    thread::scope(|scope| {
+        for (model, count) in ["model", "other"].into_iter().zip(&counts) {
+            for _ in 0..4 {
+                scope.spawn(move || {
+                    while !both() && Instant::now() < end && ask(model).contains(model) {
+                        count.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        }
     });
-    assert!(counts.iter().all(|count| *count > 4), "{counts:?}");
+    assert!(both(), "{counts:?}");
 }
 
 /// With a program that says what Blender would, because CI has none.

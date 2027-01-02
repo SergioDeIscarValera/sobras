@@ -141,7 +141,7 @@ answers them all at one address:
 sobras answer Qwen3-1.7B-Q8_0.gguf      # answering at http://127.0.0.1:8080/v1
 ```
 
-It knows `/v1/chat/completions`, `/v1/completions` and `/v1/models`. Each question goes to
+It knows `/v1/chat/completions`, `/v1/completions` and `/v1/models`, and two more for sound. Each question goes to
 the machine that should end it first, and to another one if that machine is lost; the header
 `X-Sobras-Machine` says which one answered. A program that asks for a stream gets the
 words as the model gives them. If the machine is lost in the middle of one, the stream ends
@@ -159,6 +159,25 @@ sobras answer Qwen3-1.7B-Q8_0.gguf Qwen3-4B-Q4_K_M.gguf
 Each machine has one of them open at a time. A question goes where its model is open, or to
 a machine that changes, if that is sooner. With more models than machines they take turns,
 and each change takes what the model takes to open: 8 to 12 seconds on an integrated card.
+
+A model may also be a folder, if it needs more than one file. What lets it see or hear is
+the file `mmproj-*.gguf` that comes next to it, and a file `options` may have more words for
+its server, like `-c 8192`. Its name is the one of the folder:
+
+```bash
+sobras answer Qwen3-1.7B-Q8_0.gguf SmolVLM2-500M/ Qwen3-ASR-0.6B/ Kokoro-82M/
+```
+
+With a model that can, a question has images in its messages, `/v1/audio/transcriptions`
+writes what a sound says, and `/v1/audio/speech` says a text, in `wav`:
+
+```bash
+curl http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/json' \
+    -d '{"model": "Kokoro-82M", "input": "Nobody waits for the slow one."}' -o said.wav
+curl http://127.0.0.1:8080/v1/audio/transcriptions -F model=Qwen3-ASR-0.6B -F file=@said.wav
+```
+
+Each of these is done by one machine, and what is sent may have up to 16 MB.
 
 For other machines to ask, say where to listen and a key, which they give as the one of
 the API. It travels without encryption, so do this only in a network that you trust:

@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::Result;
 use crate::form::{self, Field};
-use crate::layers::{self, Who};
+use crate::layers::{self, Able, Who};
 use crate::line::{Line, surprise};
 use crate::model::{self, Asked, CHAT, Engine, HELLO, IMAGE, Questions, SPEECH, WORDS};
 use crate::protocol::{Outcome, Part, Printed, Reply, Request};
@@ -74,6 +74,7 @@ pub fn serve(line: Arc<Line>, address: Address) -> Result<()> {
     let (mut models, mut opened) = (Vec::<Model>::new(), Vec::new());
     // They are placed in the order given: each one waits until the one before has its job.
     let mut turn = None;
+    let able = Arc::new(OnceLock::new());
     for (place, (path, engine)) in address.models.into_iter().enumerate() {
         // A folder may have a point in its name.
         let name = if path.is_dir() { path.file_name() } else { path.file_stem() };
@@ -92,6 +93,7 @@ pub fn serve(line: Arc<Line>, address: Address) -> Result<()> {
             hosts: address.hosts.clone(),
             count,
             others: [&sizes[..place], &sizes[place + 1..]].concat(),
+            able: able.clone(),
         };
         let (done, next) = channel();
         let before: Option<Receiver<()>> = turn.replace(next);
@@ -155,6 +157,9 @@ struct Opens {
     count: usize,
     /// The MiB of the other models that may be beside.
     others: Vec<u64>,
+    /// What the machines lend, asked once for all the models: after the first one they are
+    /// busy, and it would wait for them.
+    able: Arc<OnceLock<Able>>,
 }
 
 impl Opens {
@@ -164,7 +169,12 @@ impl Opens {
         let (mut hello, mut turn) = (Some(hello), Some(turn));
         loop {
             let who = match self.engine {
-                Engine::Llama => layers::place(&self.line, &self.path, &self.hosts)?,
+                Engine::Llama => {
+                    let ask = || layers::able(&self.line, &self.hosts);
+                    // Later it may have changed: somebody went away.
+                    let now = if turn.is_some() { self.able.get_or_init(ask) } else { &ask() };
+                    layers::place(&self.path, &self.hosts, now)?
+                }
                 Engine::Sd => Who::Each(self.hosts.clone()),
             };
             let (team, hosts) = match who {

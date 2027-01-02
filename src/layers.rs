@@ -473,7 +473,9 @@ pub fn weigh(build: String, cards: &str, free: Option<u64>) -> Result<()> {
 }
 
 /// What each machine that has nothing in hand can lend, with its name.
-fn ask_all(line: &Line, hosts: &[String]) -> Result<Vec<(Key, String, Weighed)>> {
+pub type Able = Vec<(Key, String, Weighed)>;
+
+fn ask_all(line: &Line, hosts: &[String]) -> Result<Able> {
     let mut order = Order {
         command: vec![SOBRAS.into(), WEIGH.into()],
         hosts: hosts.to_vec(),
@@ -508,10 +510,11 @@ pub enum Who {
     Team(Vec<Key>),
 }
 
-/// Says who has to open a model, of these machines or of any if there are none.
-pub fn place(line: &Line, model: &Path, hosts: &[String]) -> Result<Who> {
+/// Asks these machines what they can lend, or all of them if there are none. Nobody is there if
+/// they do not say it.
+pub fn able(line: &Line, hosts: &[String]) -> Able {
     let mut tries = 0;
-    let able = loop {
+    loop {
         tries += 1;
         match ask_all(line, hosts) {
             Ok(able) => break able,
@@ -522,7 +525,11 @@ pub fn place(line: &Line, model: &Path, hosts: &[String]) -> Result<Who> {
                 break Vec::new();
             }
         }
-    };
+    }
+}
+
+/// Says who has to open a model, of these machines or of any if there are none.
+pub fn place(model: &Path, hosts: &[String], able: &Able) -> Result<Who> {
     if able.is_empty() {
         return Ok(Who::Each(hosts.to_vec()));
     }

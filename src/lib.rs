@@ -15,6 +15,7 @@ pub mod items;
 pub mod join;
 pub mod kernel;
 pub mod lanes;
+pub mod layers;
 pub mod limits;
 pub mod line;
 pub mod link;

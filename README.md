@@ -303,6 +303,29 @@ the API. It travels without encryption, so do this only in a network that you tr
 SOBRAS_API_KEY=a-long-secret sobras answer model.gguf --listen 0.0.0.0:8080
 ```
 
+#### A model too large for one card
+
+If no card has room for a model, `sobras answer` asks the machines how much they can lend, how
+fast their memory is and how far they are from each other, and says what it will do. With numbers made up for the example:
+
+```
+Qwen3-32B-Q4_K_M.gguf takes 18.4 GiB, and no card has room for it: desk, laptop, tower open it together
+  for one question, about 9.1 tokens a second
+  desk alone, with a part in its memory: about 3.3 tokens a second
+```
+
+The layers go to as few cards as it takes, and the address is the same. If one machine alone
+would be faster, with what does not fit in its ordinary memory, it says so and each machine
+opens the model alone. Those numbers are an estimate, from the memory that is read for each
+token and the distance. More machines give room, and not speed: the layers work one after
+another, and each token goes to every machine and back.
+
+The machines have to be of the same version of llama.cpp, with the `ggml-rpc-server` that
+comes in its builds next to `llama-server`. They do nothing else for as long as the model is
+open. Each one keeps the layers that it was given, those of the last model only, so the next time
+they do not travel. If one goes away, the questions that were waiting end with an error, and the
+others open the model again, if they can.
+
 The models stay in memory until you stop it. A machine that gets other work closes its
 model, and opens it again for the next question that it has to answer.
 

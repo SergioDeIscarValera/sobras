@@ -550,9 +550,10 @@ impl Board {
             }
         }
         held.truncate(started);
-        for id in held.iter().map(|(id, _)| *id).collect::<Vec<_>>() {
-            if self.jobs.get(&id.job).is_some_and(|work| !work.job.team.is_empty()) {
-                self.disband(id.job, &format!("{} went away", seat.machine.host));
+        let bound = self.binds(&key);
+        for job in held.iter().map(|(id, _)| id.job).chain(bound).collect::<Vec<_>>() {
+            if self.jobs.get(&job).is_some_and(|work| !work.job.team.is_empty()) {
+                self.disband(job, &format!("{} went away", seat.machine.host));
             }
         }
         Some((seat.machine, held))
@@ -640,9 +641,18 @@ impl Board {
                 work.finish(index, Err(reason.into()));
             }
         }
+        // If it was open there is nobody to take more.
+        work.job.open = false;
         for seat in self.seats.values_mut() {
             seat.holding.retain(|id, _| id.job != job);
         }
+    }
+
+    /// Whether a job that is open has this machine in its team. It does nothing else then:
+    /// another command would take the memory that it lends.
+    fn binds(&self, key: &Key) -> Option<u64> {
+        let mut jobs = self.jobs.iter();
+        jobs.find(|(_, work)| work.job.open && work.job.team.contains(key)).map(|(job, _)| *job)
     }
 
     pub fn inputs(&self, job: u64) -> Option<&Vec<Named>> {
@@ -718,8 +728,16 @@ impl Board {
 
     /// Notes the open jobs whose command a machine has.
     pub fn keeps(&mut self, key: Key, jobs: &[u64]) {
-        if let Some(seat) = self.seats.get_mut(&key) {
-            seat.opened = jobs.to_vec();
+        let Some(seat) = self.seats.get_mut(&key) else { return };
+        seat.opened = jobs.to_vec();
+        let host = seat.machine.host.clone();
+        // The others of a team wait for a command that ended.
+        if let Some(job) = self.binds(&key).filter(|job| !jobs.contains(job))
+            && let Some(work) = self.jobs.get(&job)
+            && let Some(place) = work.job.team.iter().position(|one| *one == key)
+            && work.pieces[place].finished
+        {
+            self.disband(job, &format!("what {host} had open for the team ended"));
         }
     }
 
@@ -1029,6 +1047,7 @@ impl Board {
         let mut rivals: Vec<_> = self
             .seats
             .iter()
+            .filter(|(other, _)| work.job.team.first().is_none_or(|head| head == *other))
             .filter(|(other, seat)| {
                 let free = seat.load() == 0 || seat.active(number) > 0 || seat.has_open(number);
                 (*other == key || !seat.paused && free) && fits(work, other, &seat.machine)
@@ -1095,8 +1114,12 @@ impl Board {
     fn next(&mut self, key: Key, early: bool, now: Instant) -> Option<Piece> {
         let seat = self.seats.get(&key)?;
         let free = seat.machine.threads.saturating_sub(seat.load());
+        let bound = self.binds(&key);
         for (&number, work) in &self.jobs {
-            if !work.is_open() || !fits(work, &key, &seat.machine) {
+            if bound.is_some_and(|bound| bound != number)
+                || !work.is_open()
+                || !fits(work, &key, &seat.machine)
+            {
                 continue;
             }
             let Some(count) = self.cut(&key, number, work) else { continue };
@@ -1125,12 +1148,21 @@ impl Board {
                 // Later jobs wait too, or small ones would keep this one out for ever.
                 return None;
             }
-            let able: Vec<Key> = able(&self.seats, work).collect();
+            let mut able: Vec<Key> = able(&self.seats, work).collect();
+            if !work.job.team.is_empty() {
+                // Each piece has its machine.
+                able.retain(|one| *one == key);
+            }
             let others = || able.iter().filter(|other| **other != key);
             // A piece that failed here goes elsewhere, if there is an elsewhere.
             let suits = |index: &usize| {
                 work.is_first(*index) == first
-                    && work.job.team.get(*index).is_none_or(|one| *one == key)
+                    && work
+                        .job
+                        .team
+                        .get(*index)
+                        .or(work.job.team.first())
+                        .is_none_or(|one| *one == key)
                     && work.failed_on.get(index).is_none_or(|failed| {
                         !failed.contains(&key) || others().all(|other| failed.contains(other))
                     })
@@ -1194,7 +1226,9 @@ impl Board {
                 command,
                 item: work.job.warm.then_some(item),
                 program: work.job.program.clone(),
-                inputs: !work.job.inputs.is_empty(),
+                // Whoever lends its card to the first of a team has no use for them.
+                inputs: !work.job.inputs.is_empty()
+                    && !(work.job.open && index > 0 && index < work.job.team.len()),
                 pairs: work.job.pairs && work.job.threads.is_none(),
                 threads,
                 measured: work.job.measured && !work.needs.contains_key(&key),
@@ -1254,7 +1288,9 @@ impl Board {
         if work.pieces.get(id.index).is_none_or(|piece| piece.finished) {
             return;
         }
-        if !work.job.team.is_empty() {
+        // To who answers for an open one, one question that fails is not the end.
+        let first = id.index < work.job.team.len();
+        if first || !work.job.open && !work.job.team.is_empty() {
             let reason = match &outcome {
                 Outcome::Ended { code: 0, .. } => None,
                 Outcome::Ended { code, .. } => Some(format!("ended with {code}")),
@@ -1423,7 +1459,8 @@ impl Board {
                     Some(seat) => format!("{}: {}", seat.machine.host, lack(work, &seat.machine)),
                     None => "a machine of the team is not here".into(),
                 };
-                (!work.pieces.get(index)?.finished).then_some(reason)
+                let over = work.pieces.get(index)?.finished && !work.job.open;
+                (!over).then_some(reason)
             };
             Some((*number, work.job.team.iter().enumerate().find_map(lacks)?))
         };
@@ -1538,10 +1575,13 @@ impl Board {
         Some((news, self.seats.values().map(mine).sum(), total))
     }
 
-    pub fn machines(&self) -> impl Iterator<Item = (Key, &Machine, usize, &[String])> {
-        let about = |(key, seat): (&Key, _)| {
+    /// Each machine with its pieces in hand, what slows it down, and whether it takes no more
+    /// work: it does not want it, or it is in a team for as long as its job is open.
+    pub fn machines(&self) -> impl Iterator<Item = (Key, &Machine, usize, &[String], bool)> {
+        let about = move |(key, seat): (&Key, _)| {
             let seat: &Seat = seat;
-            (*key, &seat.machine, seat.holding.len(), &seat.slow[..])
+            let paused = seat.paused || self.binds(key).is_some();
+            (*key, &seat.machine, seat.holding.len(), &seat.slow[..], paused)
         };
         self.seats.iter().map(about)
     }
@@ -1858,6 +1898,40 @@ mod tests {
         let third = team(&mut board, now);
         board.sweep(now);
         assert_eq!(results(&mut board, third, now).len(), 2);
+    }
+
+    #[test]
+    fn an_open_team_answers_by_its_head_and_has_its_machines_for_itself() {
+        let (mut board, now) = pair();
+        let inputs = vec![Named { name: "model".into(), blob: Blob::of(b"model") }];
+        let (team, open) = (vec![B, A], true);
+        let open = Job { team, open, lanes: 4, inputs, ..job(2, None) };
+        let model = board.submit(open, now);
+        let (lends, head) = (next(&mut board, A).unwrap(), next(&mut board, B).unwrap());
+        assert!(head.inputs && !lends.inputs);
+        // Neither takes another job meanwhile.
+        board.submit(job(5, Some(1)), now);
+        for (key, piece) in [(A, &lends), (B, &head)] {
+            board.done(key, piece.id, ended(0));
+            board.keeps(key, &[model]);
+            assert!(next(&mut board, key).is_none());
+        }
+        let more = ["x", "y"].into_iter().collect();
+        assert!(board.add(model, 2, &more, Vec::new()));
+        assert!(next(&mut board, A).is_none());
+        let asked = next(&mut board, B).unwrap();
+        // A question that fails is tried again there, and it is not the end.
+        board.done(B, asked.id, ended(1));
+        let second = next(&mut board, B).unwrap();
+        board.done(B, second.id, ended(0));
+        assert_eq!((second.id.index, next(&mut board, B).unwrap().id.index), (3, 2));
+        // What the other lent is not there any more.
+        board.keeps(A, &[]);
+        let finished = results(&mut board, model, now);
+        let why = finished.iter().filter_map(|finished| finished.result.as_ref().err());
+        assert_eq!(why.count(), 1);
+        assert!(!board.add(model, 4, &["z"].into_iter().collect(), Vec::new()));
+        assert!(next(&mut board, A).is_some() && next(&mut board, B).is_some());
     }
 
     #[test]

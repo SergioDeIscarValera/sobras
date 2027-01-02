@@ -445,7 +445,10 @@ impl Agent {
                 }
                 paused = reason;
             }
-            self.cool(|warm| Arc::strong_count(warm) > 1 || warm.stays || warm.idle() < WARMTH);
+            self.cool(|warm| {
+                Arc::strong_count(warm) > 1
+                    || !warm.is_gone() && (warm.stays || warm.idle() < WARMTH)
+            });
             let waits = self.waits();
             let holding = self.held().keys().copied().collect();
             let trip = self.trip.load(Ordering::Relaxed) as f64 / 1e6;
@@ -1026,9 +1029,16 @@ impl Agent {
                 if piece.stays {
                     env.push((BESIDE.into(), serde_json::to_string(&self.beside(job))?));
                 }
+                let team = piece.team.then(|| busy.agent.team(turn)).transpose()?;
+                env.extend(team.iter().flat_map(|team| team.links.env()));
                 let warm =
                     Warm::start(job, command, place, env, piece.threads, piece.stays, scratch);
-                Arc::new(warm.map_err(|error| format!("cannot run {}: {error}", piece.command[0]))?)
+                let mut warm =
+                    warm.map_err(|error| format!("cannot run {}: {error}", piece.command[0]))?;
+                if let Some(team) = team {
+                    warm.keep(team);
+                }
+                Arc::new(warm)
             }
         };
         self.grip(turn, Some(warm.group()), piece.stays);

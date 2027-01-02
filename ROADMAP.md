@@ -254,11 +254,18 @@ its builds for Linux.
       trip takes what the network takes, and 6.1 MB/s go and 7.7 come. By hand, a model of 0.5 GB
       cut in half between the two opened in 72 s instead of the 134 of a single connection, and
       wrote 12.7 tokens a second
-- [ ] Layers placed by memory, speed and latency
-- [ ] The weights travel once. At 2 MB/s, 20 GB take almost three hours
-- [ ] Says before it starts how fast it will go, and refuses, with the reason, when one
-      machine alone would do better with what does not fit in its ordinary memory
-- [ ] The same address as milestone 5
+- [x] Layers placed by memory, speed and latency: as few cards as it takes, by the time that
+      each token would take in them and on the way
+- [ ] The weights travel once. At 2 MB/s, 20 GB take almost three hours. Each machine keeps what
+      it was given, but llama.cpp only keeps the tensors of more than 10 MB, and the model
+      goes whole to the one that answers. To measure with a large one
+- [x] Says before it starts how fast it will go, and refuses, with the reason, when one
+      machine alone would do better with what does not fit in its ordinary memory. In a trial with
+      0.5 GB over two machines at 20-30 ms, it said 11.8 tokens a second and gave 11.9-12.5. The
+      model fits in any card: the two were told that theirs was smaller and their memory slower,
+      so the choice itself is still to measure with one that does not fit
+- [x] The same address as milestone 5. When what lent a card was killed it was seen in 3 s,
+      and the model opened again by itself
 - [ ] Every kind here too: a large model that reads images and sound, a large one that makes
       images, and one that speaks. What makes images comes in parts that work one after another,
       so it may be enough to put each part on a machine, and no layer has to be cut. Its engine

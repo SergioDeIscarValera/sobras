@@ -5,9 +5,9 @@ use std::fs::{self, File};
 use std::io::{Error, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::Result;
 use crate::board::has;
@@ -27,6 +27,7 @@ const BATCH: usize = 100;
 /// Letters of what a piece is about, when it has to be named.
 const LONGEST: usize = 100;
 
+#[derive(Default)]
 pub struct Order {
     pub command: Vec<String>,
     pub items: Items,
@@ -361,14 +362,14 @@ impl Desk<'_> {
     }
 }
 
-/// Chooses a machine for each piece of a team: those that were asked for, in that order, or
-/// the ones with the most threads.
-pub fn team(line: &Line, order: &Order) -> Result<Vec<Key>> {
+/// The machines that could do an order now, by its words: those that were asked for, in that
+/// order, or first the ones with the most threads.
+pub fn able(line: &Line, order: &Order) -> Result<Vec<(Key, Machine)>> {
     let Reply::Machines(listed) = line.ask(&Request::Machines)? else { return Err(surprise()) };
     let place = |host: &String| order.hosts.iter().position(|one| one == host);
     let mut able: Vec<(Key, Machine)> = listed
         .into_iter()
-        .filter(|one| one.working.is_some())
+        .filter(|one| one.working.is_some() && !one.paused)
         .filter_map(|one| Some((one.key, one.machine?)))
         .filter(|(_, machine)| {
             (order.hosts.is_empty() || place(&machine.host).is_some())
@@ -377,7 +378,13 @@ pub fn team(line: &Line, order: &Order) -> Result<Vec<Key>> {
         })
         .collect();
     able.sort_by_key(|(key, one)| (place(&one.host), std::cmp::Reverse(one.threads), *key));
-    let (wanted, found) = (order.items.len(), able.len());
+    Ok(able)
+}
+
+/// A machine for each piece of a team.
+pub fn team(line: &Line, order: &Order) -> Result<Vec<Key>> {
+    let (wanted, able) = (order.items.len(), able(line, order)?);
+    let found = able.len();
     if found < wanted {
         return Err(format!("the team is of {wanted}, and {found} machines can do it").into());
     }
@@ -444,16 +451,35 @@ fn submit(line: &Line, job: Job, files: &Files) -> Result<(u64, Items)> {
 
 /// Runs a job of one piece and returns what came of it, without printing it.
 pub fn ask(line: &Line, order: Order) -> Result<Finished> {
+    ask_all(line, order, Duration::MAX)?.pop().ok_or_else(surprise)
+}
+
+/// The same for all its pieces, in any order. It is an error if they take longer than this.
+pub fn ask_all(line: &Line, order: Order, patience: Duration) -> Result<Vec<Finished>> {
     let (number, _) = send(line, order)?;
     let (sender, news) = channel();
-    follow(line, number, &sender)?;
-    line.ask(&Request::Cancel(number))?;
-    drop(sender);
-    let finished = news.into_iter().find_map(|news| match news {
-        News::Finished(finished) => finished.into_iter().next(),
-        _ => None,
+    let start = Instant::now();
+    let mut all = Vec::new();
+    let heard = thread::scope(|scope| {
+        let follower = scope.spawn(move || follow(line, number, &sender));
+        loop {
+            match news.recv_timeout(patience.saturating_sub(start.elapsed())) {
+                Ok(News::Finished(finished)) => all.extend(finished),
+                Ok(_) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    // Who follows it ends with the job.
+                    line.ask(&Request::Cancel(number))?;
+                    let _ = follower.join();
+                    return Err("it took too long".into());
+                }
+            }
+        }
+        follower.join().expect("it does not panic")
     });
-    finished.ok_or_else(surprise)
+    heard?;
+    line.ask(&Request::Cancel(number))?;
+    Ok(all)
 }
 
 /// Runs a job to its end. Returns whether every piece went well.

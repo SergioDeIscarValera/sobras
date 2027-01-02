@@ -32,6 +32,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/) and the versi
 - A model for `sobras answer` may be a folder, with what lets it see or hear and its own options. The address takes images in the questions, writes what a sound says at `/v1/audio/transcriptions`, and says a text at `/v1/audio/speech`. Long sounds and long texts are shared out by parts.
 - `sobras answer --images model` also makes images at `/v1/images/generations`, and changes one at `/v1/images/edits`, on the machines that have the server of stable-diffusion.cpp.
 - An input that is a link to a file is sent with the name of the link, as Hugging Face keeps its models, and the links to files in a folder are sent too.
+- `examples/distil` distils a model with the whole pool in one order: labels, several trainings that go on from their checkpoints, their average, and a table of who is better.
 - `sobras run` says if the graphics cards of a job do not calculate in the same precision, because trainings made in them are not to be compared.
 - On Linux, the commands that the pool runs can be told to end by what started them, as `timeout` and `kill` do.
 - `sobras bench` measures the processor, memory, disk and graphics cards of a machine, on Linux and Windows, and writes a report.

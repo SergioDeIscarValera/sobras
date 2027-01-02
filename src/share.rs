@@ -5,7 +5,7 @@
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,8 @@ pub const LARGE: u64 = 4 * PART;
 /// How long two machines with nothing to give each other wait for more.
 const PATIENCE: Duration = Duration::from_secs(10);
 const PAUSE: Duration = Duration::from_millis(50);
+/// How long half a file waits for somebody to want the rest.
+const KEPT: Duration = Duration::from_secs(600);
 
 pub fn parts(size: u64) -> usize {
     size.div_ceil(PART) as usize
@@ -121,6 +123,32 @@ fn write_at(file: &File, bytes: &[u8], at: u64) -> io::Result<usize> {
 #[cfg(windows)]
 fn write_at(file: &File, bytes: &[u8], at: u64) -> io::Result<usize> {
     file.seek_write(bytes, at)
+}
+
+/// The last file that was left half way, because its job ended or the network
+/// failed. The next job often wants the same one, and then it goes on from there.
+#[derive(Default)]
+pub struct Half(Mutex<Option<(Instant, Arc<Share>, PathBuf)>>);
+
+impl Half {
+    fn kept(&self) -> MutexGuard<'_, Option<(Instant, Arc<Share>, PathBuf)>> {
+        self.0.lock().expect("half a file is never left broken")
+    }
+
+    pub fn leave(&self, share: Arc<Share>, path: PathBuf) {
+        *self.kept() = Some((Instant::now(), share, path));
+    }
+
+    /// The half of this file, if it is there. Of another one, it stays.
+    pub fn take(&self, blob: &Blob) -> Option<(Arc<Share>, PathBuf)> {
+        let (_, share, path) = self.kept().take_if(|(_, share, _)| share.blob == *blob)?;
+        Some((share, path))
+    }
+
+    /// Gives back the disk if nobody came for it.
+    pub fn forget(&self) {
+        self.kept().take_if(|(since, ..)| since.elapsed() > KEPT);
+    }
 }
 
 impl Share {
@@ -262,7 +290,6 @@ impl Drop for Share {
 #[cfg(test)]
 mod tests {
     use std::net::TcpListener;
-    use std::sync::Arc;
 
     use super::*;
     use crate::channel::Host;
@@ -319,6 +346,26 @@ mod tests {
             drop(share);
             assert!(!path.exists());
         }
+    }
+
+    #[test]
+    fn who_wants_it_later_finds_the_half_that_came() {
+        let (contents, folder, half) = (contents(), Folder::new(), Half::default());
+        let (one, path) = share(&folder, &contents, &[0, 2]);
+        let blob = one.blob.clone();
+        half.leave(one, path.clone());
+        half.forget();
+        assert!(half.take(&Blob::of(b"another")).is_none());
+        let (share, same) = half.take(&blob).unwrap();
+        assert_eq!((share.lacks(), &same), (vec![1], &path));
+        assert!(half.take(&blob).is_none());
+        // Another one takes its place, and it leaves nothing.
+        half.leave(share, same);
+        half.leave(
+            Arc::new(Share::new(Blob::of(b"other"), folder.0.join("other")).unwrap()),
+            "".into(),
+        );
+        assert!(!path.exists());
     }
 
     #[test]

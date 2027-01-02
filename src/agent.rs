@@ -28,7 +28,7 @@ use crate::pair::{self, Pair, Then};
 use crate::process::{self, Group};
 use crate::programs::{Programs, SOBRAS, VERSION, variable};
 use crate::protocol::{Machine, Outcome, PORT, Piece, PieceId, Printed, Reply, Request};
-use crate::share::{LARGE, Share};
+use crate::share::{Half, LARGE, Share};
 use crate::store::{Blob, Named, Store, blob_of, inside, matches, walk};
 use crate::swarm::Neighbour;
 use crate::warm::{BESIDE, Beside, Give, Other, Told, Warm};
@@ -88,6 +88,7 @@ pub struct Agent {
     listener: TcpListener,
     /// Large files on their way.
     shares: Mutex<HashMap<Hash, Arc<Share>>>,
+    half: Half,
     guests: AtomicUsize,
     /// What joins the programs of the teams in hand with the others, by job.
     links: Mutex<HashMap<u64, Arc<Links>>>,
@@ -322,6 +323,7 @@ impl Agent {
             identity,
             listener,
             shares: Mutex::default(),
+            half: Half::default(),
             guests: AtomicUsize::new(0),
             links: Mutex::default(),
             store: Store::open(home.join("files"), room)?,
@@ -449,6 +451,7 @@ impl Agent {
                 Arc::strong_count(warm) > 1
                     || !warm.is_gone() && (warm.stays || warm.idle() < WARMTH)
             });
+            self.half.forget();
             let waits = self.waits();
             let holding = self.held().keys().copied().collect();
             let trip = self.trip.load(Ordering::Relaxed) as f64 / 1e6;
@@ -1318,13 +1321,21 @@ impl Agent {
 
     /// Brings a large file, from the coordinator and from whoever has some of it.
     fn bring(&self, turn: Turn, blob: &Blob) -> Result<()> {
-        let part = self.store.part();
-        let share = Arc::new(Share::new(blob.clone(), part.clone())?);
+        let (share, part) = match self.half.take(blob) {
+            Some(half) => half,
+            None => {
+                let part = self.store.part();
+                (Arc::new(Share::new(blob.clone(), part.clone())?), part)
+            }
+        };
         let shares = || self.shares.lock().expect("the list is never left broken");
         shares().insert(blob.hash, share.clone());
         let brought = self.gather(turn, &share);
         shares().remove(&blob.hash);
-        brought?;
+        if brought.is_err() {
+            self.half.leave(share, part);
+            return brought;
+        }
         share.close();
         if blob_of(&part)? != *blob {
             // Somebody gave a bad part. The coordinator has it all.

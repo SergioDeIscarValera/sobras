@@ -31,5 +31,10 @@ The programs of a team listen only inside their machine. The machines of that jo
 them, and no other does. So does any program that runs in one of those machines: what
 listens there has to trust them, as it does without Sobras.
 
+A model too large for one card is opened so, with the `ggml-rpc-server` of llama.cpp. Its
+authors say that it is not safe for whoever can reach it. While such a model is open, another
+account of one of those machines could reach it too: do not open one in a machine that you
+share with people that you do not trust.
+
 `sobras listen`, which measures the network, has no key. It moves zeros and
 nothing else. Keep it open only while you measure.

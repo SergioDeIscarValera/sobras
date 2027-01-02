@@ -12,7 +12,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Mutex;
 use std::sync::mpsc::channel;
 use std::thread;
@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 use crate::Result;
 use crate::form;
 use crate::items::Items;
+use crate::layers;
 use crate::need::Memory;
 use crate::process;
 use crate::programs::{SOBRAS, VERSION, variable};
@@ -49,6 +50,8 @@ const MARGIN: [u64; 2] = [256, 1024];
 const OPTIONS: &str = "options";
 /// The path of a question that only opens the model, and measures it with a few words.
 pub const HELLO: &str = "hello";
+/// What the server of llama.cpp is asked for its cards.
+const CARDS: &str = "--list-devices";
 pub const CHAT: &str = "/v1/chat/completions";
 pub const WORDS: &str = "/v1/completions";
 pub const SPEECH: &str = "/v1/audio/speech";
@@ -216,16 +219,31 @@ fn leave(free: u64, size: u64, share: u64, others: &[u64], beside: &Beside) -> O
     Some(room.max(MARGIN[1]).min(spare).max(MARGIN[0]))
 }
 
+/// What the server of llama.cpp says of itself.
+fn says(word: &str) -> Option<String> {
+    let output =
+        Command::new(Engine::Llama.program()).arg(word).stdin(Stdio::null()).output().ok()?;
+    let all = [output.stdout, output.stderr].concat();
+    Some(String::from_utf8_lossy(&all).into_owned())
+}
+
 /// The MiB that are free in the cards that llama.cpp uses, or in the machine if none. The
 /// other server does not say it.
 fn free() -> Option<u64> {
-    let output = Command::new(Engine::Llama.program())
-        .arg("--list-devices")
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    let cards = read_free(&String::from_utf8_lossy(&output.stdout));
+    let cards = read_free(&says(CARDS)?);
     cards.or_else(|| Memory::new().map(|mut memory| memory.read().1 >> 20))
+}
+
+/// Says what this machine can lend to a model that has to be cut.
+pub fn weigh() -> Result<()> {
+    let cards = says(CARDS).unwrap_or_default();
+    let free = read_free(&cards);
+    // Without what changes each time.
+    let names = cards.lines().filter(|line| line.contains(" MiB free)"));
+    let names: String = names.filter_map(|line| line.split(" (").next()).collect();
+    let build = says("--version").unwrap_or_default();
+    let build = build.lines().find_map(|line| line.trim().strip_prefix("version: "));
+    layers::weigh(build.unwrap_or_default().into(), &names, free)
 }
 
 fn read_free(cards: &str) -> Option<u64> {
@@ -325,6 +343,9 @@ struct Answered {
 
 /// Answers the questions that it is told, several at once, as `warm` says.
 pub fn work(model: &Path, engine: Engine, at_once: usize, whole: bool, others: &str) -> Result<()> {
+    if let Some((seat @ 1.., ports)) = layers::seat() {
+        return lend(model, ports[seat]);
+    }
     let others: Vec<u64> = others.split(',').filter_map(|size| size.parse().ok()).collect();
     let (server, took) = match Server::fit(model, engine, at_once, &others) {
         Ok(server) => server,
@@ -361,6 +382,11 @@ pub fn work(model: &Path, engine: Engine, at_once: usize, whole: bool, others: &
                     let (code, size, print) = match answer {
                         Ok((tokens, answer)) => (0, tokens, format!("{answer}\n")),
                         Err(error) => {
+                            if let Some(status) = server.ended() {
+                                // Another one has to be opened, and here nobody does.
+                                eprintln!("the server ended: {status}");
+                                std::process::exit(1);
+                            }
                             if wanted {
                                 eprintln!("{error}");
                             }
@@ -392,16 +418,49 @@ pub fn work(model: &Path, engine: Engine, at_once: usize, whole: bool, others: &
     })
 }
 
+/// Lends the cards of this machine to the first one of its team, for as long as somebody
+/// waits for it.
+fn lend(model: &Path, port: u16) -> Result<()> {
+    let program = layers::lender(&Engine::Llama.program());
+    let mut command = Command::new(&program);
+    command.args(["--host", "127.0.0.1", "--port", &port.to_string(), "--cache"]);
+    command.env("LLAMA_CACHE", layers::kept(model)?);
+    let child = process::tie(&mut command).stdin(Stdio::null()).stdout(Stdio::null()).spawn();
+    let mut child = match child {
+        Ok(child) => child,
+        Err(error) => {
+            println!("@sobras unable it cannot lend its card: {}: {error}", program.display());
+            return Ok(());
+        }
+    };
+    // Who starts this sees that it ended, and the first one is told.
+    thread::spawn(move || {
+        let ended = child.wait();
+        eprintln!("what lends the card ended: {ended:?}");
+        std::process::exit(1);
+    });
+    println!("@sobras ready");
+    for line in std::io::stdin().lock().lines() {
+        if let Told::Ask(Task { id, .. }) = serde_json::from_str(&line?)? {
+            let print = format!("{}\n", json!({ "code": 200, "body": {} }));
+            println!("@sobras {}", json!({ "id": id, "code": 0, "print": print }));
+        }
+    }
+    // It ends with this program.
+    Ok(())
+}
+
 struct Server {
-    child: Child,
+    child: Mutex<Child>,
     engine: Engine,
     port: u16,
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let child = self.child.get_mut().expect("it is never left broken");
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -462,6 +521,10 @@ impl Server {
                 if let Some(leave) = leave {
                     command.args(["--fit-target", &leave.to_string()]);
                 }
+                if let Some((0, ports)) = layers::seat().filter(|(_, ports)| ports.len() > 1) {
+                    let lent = ports[1..].iter().map(|port| format!("127.0.0.1:{port}"));
+                    command.args(["--rpc", &lent.collect::<Vec<_>>().join(",")]);
+                }
                 "/health"
             }
             Engine::Sd => {
@@ -475,14 +538,19 @@ impl Server {
             .stdout(Stdio::null())
             .spawn()
             .map_err(|error| format!("it has no {whose} server: {program}: {error}"))?;
-        let mut server = Self { child, engine, port: port.parse()? };
+        let server = Self { child: Mutex::new(child), engine, port: port.parse()? };
         while !server.get(ready).is_ok_and(|answered| answered.code == 200) {
-            if let Some(status) = server.child.try_wait()? {
+            if let Some(status) = server.ended() {
                 return Err(format!("the {whose} server did not open the model: {status}").into());
             }
             thread::sleep(Duration::from_millis(50));
         }
         Ok(server)
+    }
+
+    /// How it ended, if it did.
+    fn ended(&self) -> Option<ExitStatus> {
+        self.child.lock().expect("it is never left broken").try_wait().ok().flatten()
     }
 
     /// Answers a question. One that the server refuses has an error for an answer,

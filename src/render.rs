@@ -273,6 +273,7 @@ mod tests {
             machine: Some(machine),
             working: Some(0),
             slow: vec![],
+            paused: false,
         }
     }
 

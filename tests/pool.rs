@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+#[cfg(unix)]
+use std::sync::mpsc::channel;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -657,18 +659,23 @@ fn a_command_that_stays_open_may_leave_its_pieces_to_others() {
 /// questions that it had at once, the file with a line for each time it was started, and
 /// how many `endless` questions were left.
 #[cfg(unix)]
-fn join_with_a_model(pool: &mut Pool, machine: &str) -> (Arc<AtomicU32>, PathBuf, Arc<AtomicU32>) {
+fn join_with_a_model(
+    pool: &mut Pool,
+    machines: &[&str],
+) -> (Arc<AtomicU32>, PathBuf, Arc<AtomicU32>) {
     use std::os::unix::fs::PermissionsExt;
-    pool.kill(machine);
+    machines.iter().for_each(|machine| pool.kill(machine));
     let (program, told) = (pool.folder.join("llama"), pool.folder.join("port"));
     let script = format!(
         r#"#!/bin/sh
-        [ $1 = --list-devices ] && exec cat {}/card
+        [ $1 = --list-devices ] && exec cat {0}/card
+        [ $1 = --version ] && exec echo 'version: 1'
         for word; do
-            case $last in --port|--listen-port) port=$word;; --model) model=$word;; esac
+            case $last in --port|--listen-port) port=$word;; --model) model=$word;;
+                --rpc) echo $word >> {0}/rpc;; esac
             last=$word
         done
-        echo $port $model >> {}
+        echo $port $model >> {1}
         exec sleep 60"#,
         pool.folder.display(),
         told.display()
@@ -676,8 +683,10 @@ fn join_with_a_model(pool: &mut Pool, machine: &str) -> (Arc<AtomicU32>, PathBuf
     fs::write(&program, script).unwrap();
     fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
     let [llama, sd] = ["llama", "sd"].map(|name| format!("{name}={}", program.display()));
-    pool.join(machine, &["--program", &llama, "--program", &sd]);
-    pool.wait_for(1, "idle");
+    for machine in machines {
+        pool.join(machine, &["--program", &llama, "--program", &sd]);
+    }
+    pool.wait_for(machines.len(), "idle");
     fs::write(pool.folder.join("here/model.gguf"), "a model").unwrap();
 
     let most = Arc::new(AtomicU32::new(0));
@@ -805,7 +814,7 @@ fn join_with_a_model(pool: &mut Pool, machine: &str) -> (Arc<AtomicU32>, PathBuf
 fn asks_a_model_and_gives_the_answers_in_order() {
     const SLOTS: usize = 4;
     let mut pool = Pool::with(&["a"]);
-    let (most, told, _) = join_with_a_model(&mut pool, "a");
+    let (most, told, _) = join_with_a_model(&mut pool, &["a"]);
     let questions: String = (0..60).map(|number| format!("question {number}\n\n")).collect();
     fs::write(pool.folder.join("here/questions"), questions + "refused\n").unwrap();
     let slots = SLOTS.to_string();
@@ -827,7 +836,7 @@ fn asks_a_model_and_gives_the_answers_in_order() {
 #[test]
 fn answers_as_the_openai_api_at_one_address() {
     let mut pool = Pool::with(&["a"]);
-    let (_, told, left) = join_with_a_model(&mut pool, "a");
+    let (_, told, left) = join_with_a_model(&mut pool, &["a"]);
     let serve = ["answer", "model.gguf", "--listen", "127.0.0.1:0"];
     let mut serve = pool.command("owner", &serve);
     let mut serve = serve.env("SOBRAS_API_KEY", "secret").stdout(Stdio::piped()).spawn().unwrap();
@@ -940,6 +949,88 @@ fn answers_as_the_openai_api_at_one_address() {
     nothing_is_left(&work);
 }
 
+/// Too large for one card, and two are enough. If the one that lends its card goes away the
+/// third takes its place.
+#[cfg(unix)]
+#[test]
+fn several_machines_open_a_model_together() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut pool = Pool::with(&["a", "b", "c"]);
+    fs::write(pool.folder.join("card"), "  Fake0: a card (8000 MiB, 1541 MiB free)\n").unwrap();
+    let lender = pool.folder.join("ggml-rpc-server");
+    fs::write(
+        &lender,
+        format!("#!/bin/sh\necho $PWD >> {}/lent\nexec sleep 60", pool.folder.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&lender, fs::Permissions::from_mode(0o755)).unwrap();
+    for machine in ["a", "b", "c"] {
+        // The ordinary memory is so slow that nobody wants it.
+        let speeds = r#"{"cards":"  Fake0: a card","shared":false,"card":1000,"memory":0.01}"#;
+        fs::write(pool.folder.join(machine).join("speeds.json"), speeds).unwrap();
+    }
+    join_with_a_model(&mut pool, &["a", "b", "c"]);
+    fs::write(pool.folder.join("here/large.gguf"), vec![7; 8 << 20]).unwrap();
+    let mut serve = pool.command("owner", &["answer", "large.gguf", "--listen", "127.0.0.1:0"]);
+    let mut serve = serve.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut said = String::new();
+    BufReader::new(serve.stdout.take().unwrap()).read_line(&mut said).unwrap();
+    let errors = serve.stderr.take().unwrap();
+    pool.programs.push(("answer".into(), serve));
+    let (heard, all) = channel();
+    thread::spawn(move || {
+        BufReader::new(errors).lines().map(Result::unwrap).try_for_each(|line| heard.send(line))
+    });
+    let first = all.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(first.contains("open it together"), "{first}");
+    let address = said.trim().strip_prefix("answering at http://").unwrap();
+    let address = address.strip_suffix("/v1").unwrap();
+    let ask = || {
+        let mut socket = TcpStream::connect(address).unwrap();
+        let body = r#"{"messages":[{"role":"user","content":"question 1"}]}"#;
+        write!(
+            socket,
+            "POST /v1/chat/completions HTTP/1.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut answer = String::new();
+        socket.read_to_string(&mut answer).unwrap();
+        answer
+    };
+    let answer = ask();
+    assert!(answer.contains("to question 1"), "{answer}");
+    let lines = |name: &str| -> Vec<String> {
+        let text = fs::read_to_string(pool.folder.join(name)).unwrap();
+        text.lines().map(Into::into).collect()
+    };
+    let machine = |line: &str| {
+        let inner = line.strip_prefix(pool.folder.to_str().unwrap()).unwrap();
+        inner.split('/').nth(1).unwrap().to_owned()
+    };
+    // One other lent its card, and the model did not go there.
+    assert_eq!((lines("rpc").len(), lines("rpc")[0].split(',').count()), (1, 1));
+    let lent: Vec<_> = lines("lent").iter().map(|line| machine(line)).collect();
+    assert_eq!(lent.len(), 1);
+    let has =
+        |machine: &str| fs::read_dir(pool.folder.join(machine).join("files")).unwrap().count();
+    assert_eq!(has(&lent[0]), 0);
+    assert_eq!(["a", "b", "c"].iter().map(|machine| has(machine)).sum::<usize>(), 1);
+
+    let gone = lent[0].clone();
+    pool.kill(&gone);
+    let start = Instant::now();
+    while !ask().contains("to question 1")
+        || fs::read_to_string(pool.folder.join("lent")).unwrap().lines().count() < 2
+    {
+        assert!(start.elapsed() < Duration::from_secs(40), "nobody took its place");
+        thread::sleep(Duration::from_millis(200));
+    }
+    pool.kill("answer");
+    let errors: Vec<String> = all.iter().collect();
+    assert!(errors.iter().any(|line| line.contains("lost it")), "{errors:?}");
+}
+
 /// A sound of 1000 samples a second.
 #[cfg(unix)]
 fn wav(samples: &[u8]) -> Vec<u8> {
@@ -962,7 +1053,7 @@ fn wav(samples: &[u8]) -> Vec<u8> {
 #[test]
 fn speaks_hears_and_paints_at_one_address() {
     let mut pool = Pool::with(&["a"]);
-    let (_, told, _) = join_with_a_model(&mut pool, "a");
+    let (_, told, _) = join_with_a_model(&mut pool, &["a"]);
     let folder = pool.folder.join("here/voice-1.5");
     fs::create_dir(&folder).unwrap();
     for name in ["voice.gguf", "mmproj-voice.gguf"] {
@@ -1038,7 +1129,7 @@ fn speaks_hears_and_paints_at_one_address() {
 #[test]
 fn answers_for_several_models_with_one_machine() {
     let mut pool = Pool::with(&["a"]);
-    let (_, told, _) = join_with_a_model(&mut pool, "a");
+    let (_, told, _) = join_with_a_model(&mut pool, &["a"]);
     let room = |free: u32| {
         let card = format!("Available devices:\n  Card0: A (B) (8000 MiB, {free} MiB free)\n");
         fs::write(pool.folder.join("card"), card).unwrap();

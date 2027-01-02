@@ -340,6 +340,45 @@ fn a_command_that_stays_open_does_every_piece() {
     assert_eq!(turns.collect::<Vec<_>>(), ["1", "2", "3", "4", "1", "1", "2", "3"]);
 }
 
+#[cfg(unix)]
+#[test]
+fn does_the_steps_that_are_not_done() {
+    let pool = Pool::with(&["a"]);
+    let here = pool.folder.join("here");
+    let write = |name: &str, text: &str| fs::write(here.join(name), text).unwrap();
+    write(
+        "all.steps",
+        "[make]\nsobras run --each 1..3 --input base -- sh -c 'echo $(cat base){}' > made\n\
+         [join] after make\nsobras run --input made --to joined -- sh -c 'tac made > all'\n\
+         [look] after join\nsh -c 'cat joined/all && ! [ -f bad ]' > seen\n\
+         [alone]\nsh -c 'echo alone' > alone\n\
+         [last] after look\ntrue\n",
+    );
+    write("base", "x");
+    let steps = |good: bool| {
+        let output = pool.owner(&["steps", "all.steps"]);
+        let said = text(&output.stderr);
+        assert_eq!(output.status.success(), good, "{said}");
+        let starts = said.lines().filter_map(|line| line.strip_suffix(": starts"));
+        starts.collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(" ")
+    };
+    let read = |name: &str| fs::read_to_string(here.join(name)).unwrap();
+    assert_eq!(steps(true), "alone join last look make");
+    assert_eq!((read("seen"), read("alone")), ("x3\nx2\nx1\n".into(), "alone\n".into()));
+    assert_eq!(steps(true), "");
+    // What was made is not there, and the rest had to do with it, but it is the same again.
+    fs::remove_file(here.join("joined/all")).unwrap();
+    assert_eq!(steps(true), "join");
+    // Another base changes all that comes from it. One that fails is tried again.
+    write("base", "y");
+    write("bad", "");
+    assert_eq!(steps(false), "join look make");
+    assert_eq!(read("seen"), "x3\nx2\nx1\n");
+    fs::remove_file(here.join("bad")).unwrap();
+    assert_eq!(steps(true), "last look");
+    assert_eq!(read("seen"), "y3\ny2\ny1\n");
+}
+
 /// It says that it cannot, and that is not a failure of the pieces.
 #[cfg(unix)]
 #[test]

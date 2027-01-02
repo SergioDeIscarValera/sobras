@@ -26,6 +26,7 @@ pub mod report;
 pub mod share;
 mod sound;
 pub mod span;
+pub mod steps;
 pub mod store;
 pub mod submit;
 pub mod swarm;

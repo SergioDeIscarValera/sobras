@@ -110,6 +110,37 @@ sobras run --program torch --split 1..60000 --warm --input examples/label.py --i
 
 The model has to fit in the card of each machine that takes part: `--on` chooses them.
 
+### Work in several steps
+
+To make the data, train with it and compare the results are commands that need each other.
+Written in one file, one order does all of them:
+
+```
+# distil.steps
+[label]
+sobras run --program torch --split 1..60000 --warm --input label.py --input rows.jsonl
+    -- label.py rows.jsonl --model Qwen/Qwen3-1.7B > labels.jsonl
+
+[train] after label
+sobras run --program torch --each @runs.txt --input train.py --input labels.jsonl --to runs
+    -- train.py {words}
+
+[judge] after train
+python3 judge.py runs > table.txt
+```
+
+```bash
+sobras steps distil.steps
+```
+
+A step begins when those before it are done, and those that do not need each other go at
+once. A command of `sobras` uses the pool, and any other runs in this machine, without a
+shell: only quotes and a last `> file` mean something. Run it again after a failure or a
+change, and it does only what is needed. A step is done if nothing has changed in its
+command, in the files and folders that the command names, in what it left in `--to` and
+`> file`, and in what the steps before it made. So name there all that it reads, and give
+each step a folder of its own. What is known is in `distil.steps.done`.
+
 ### Ask a language model many things
 
 Each machine needs the server of [llama.cpp](https://github.com/ggml-org/llama.cpp/releases),

@@ -27,7 +27,7 @@ done without the machines of the pool, so that their time goes to measure.
 | | Without them | With them |
 |---|---|---|
 | 5. Many requests | Done | The round to spend less, a burst over the network, and every kind at once |
-| 4. Training | Steps, checkpoints, care of the card | A whole distillation through the pool |
+| 4. Training | Checkpoints, care of the card | A whole distillation through the pool |
 | 6. Large models | The encrypted channel, the plan of layers, two agents on one machine | Tokens per second, by cable and by wifi, and a large model of each kind |
 | **v0.1.0** | The first release, with all of the above | Installed from nothing on each system |
 | 7. Agents | Jobs that go on alone, the MCP server | An agent that uses the pool for a real job |
@@ -161,8 +161,9 @@ same one with several seeds. Their weights never cross the network while they le
 - [x] Each machine says where its own Python is, and jobs ask for it by name
 - [x] Each run with its own options, and only the files that are wanted come back
 - [x] See how a long run goes before it ends
-- [ ] Jobs made of steps that depend on each other, written in one file: make the data, label
+- [x] Jobs made of steps that depend on each other, written in one file: make the data, label
       it, train, join, judge. A step that is done is not done again
+- [ ] Of a step that was cut, only the pieces that were missing. Today it starts again whole
 - [ ] A run that is cut goes on from its last checkpoint, on any machine. By hand, a cut lost
       up to 145 minutes. With that, the last runs also move to the machines that end first,
       and none waits for the slowest

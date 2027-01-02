@@ -20,6 +20,7 @@ use sobras::programs::{self, BLENDER, Programs, SOBRAS};
 use sobras::protocol::{PORT, Program, Reply, Request, Role};
 use sobras::render::{self, Shot};
 use sobras::span::Span;
+use sobras::steps;
 use sobras::submit::{self, Order};
 use sobras::{Result, awake, bench, compare};
 
@@ -87,6 +88,8 @@ enum Command {
     },
     /// Run a command on the pool, once for each item
     Run(Run),
+    /// Do the steps of a file that are not done, each one a command
+    Steps { file: PathBuf },
     /// Do a function for every number of a range, on the graphics cards and processors of the pool
     Compute(Compute),
     /// Ask a language model many things, on every machine that has llama.cpp
@@ -412,6 +415,7 @@ fn run(cli: Cli) -> Result<bool> {
             };
             return submit::run(Arc::new(line()?), order);
         }
+        Command::Steps { file } => return steps::run(&file),
         Command::Compute(Compute { kernel, range, join, on, retries, check }) => {
             let search = Search { kernel, range, join, hosts: on, retries, check };
             return kernel::run(Arc::new(line()?), search);

@@ -229,7 +229,8 @@ enum News {
     /// Something it gives before it ends, and how many it gave before.
     Gives(usize, String),
     /// It left these to go on from there.
-    Saved(Vec<Named>),
+    /// How much was done, if they say it.
+    Saved(Vec<Named>, Option<f64>),
     Done(Outcome),
 }
 
@@ -759,7 +760,7 @@ impl Agent {
                     News::Uses(need) => needs.push((turn.id, need)),
                     News::Says(line) => lines.push((turn.id, line)),
                     News::Gives(from, text) => parts.push((turn.id, from, text)),
-                    News::Saved(files) => saved.push((turn.id, files)),
+                    News::Saved(files, at) => saved.push((turn.id, files, at)),
                     News::Done(outcome) => {
                         if let Outcome::Ended { seconds, .. } = outcome {
                             longest = longest.max(seconds);

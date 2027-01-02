@@ -504,6 +504,32 @@ fn a_long_piece_goes_on_from_its_checkpoint() {
     assert_eq!(fs::read_dir(pool.folder.join("here/kept")).unwrap().count(), 0);
 }
 
+/// A slow machine gives the last piece to a fast one that has nothing to do.
+#[cfg(unix)]
+#[test]
+fn the_last_piece_moves_to_the_machine_that_is_faster() {
+    let pool = Pool::with(&["a", "b"]);
+    let log = pool.folder.join("log");
+    // Each quarter takes 8 s in `a`, and in `b` nearly nothing.
+    let script = format!(
+        "n=$(cat state/progress 2>/dev/null || echo 0); who=$(basename $SOBRAS_HOME)
+        echo {{}} $n $who >> {}; [ $who = a ] && each=8 || each=0.2
+        for next in 0.25 0.5 0.75 1; do
+            expr $next \\<= $n > /dev/null && continue
+            sleep $each; mkdir -p state; echo $next > new; mv new state/progress
+        done
+        echo {{}} done",
+        log.display(),
+    );
+    let run = ["run", "--each", "1,2", "--checkpoint", "state/*", "--"];
+    let output = pool.owner(&[&run[..], &shell(&script)].concat());
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), "1 done\n2 done\n");
+    let log = fs::read_to_string(log).unwrap();
+    let last = log.lines().last().unwrap();
+    assert!(log.lines().count() == 3 && last.ends_with(" b") && !last.contains(" 0 "), "{log}");
+}
+
 /// The numbers that are missing are in several places.
 #[cfg(unix)]
 #[test]

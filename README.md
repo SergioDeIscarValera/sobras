@@ -169,6 +169,12 @@ when it starts, and go on from there. With the trainer of Hugging Face, that is
 `resume_from_checkpoint=True` if there is one, and `save_total_limit=1` sends only the last.
 With `--keep`, they are also there if it is the order that is cut.
 
+If the checkpoint says how much is done, the last pieces move so that all the machines end at
+about the same time, and none waits for the slowest: seven trainings in four machines do not
+leave one with nothing to do. The trainer of Hugging Face says it by itself, in
+`trainer_state.json`. Any other command may write a number from 0 to 1 in a file called
+`progress`, which has to be one of those that `--checkpoint` names.
+
 A checkpoint is sent once nothing of it has changed for 3 seconds. To be sure that it is
 whole, write it with another name and rename it at the end. They are not results: what is
 wanted at the end needs another name.

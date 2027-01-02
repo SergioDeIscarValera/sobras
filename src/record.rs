@@ -12,7 +12,7 @@ use crate::Result;
 use crate::id::{Hash, Key};
 use crate::items::Items;
 use crate::line::Line;
-use crate::protocol::{Finished, Job, Outcome, Printed};
+use crate::protocol::{Finished, Job, Left, Outcome, Printed};
 use crate::span::Span;
 use crate::store::{Blob, Named, blob_of, receive};
 
@@ -24,7 +24,7 @@ pub struct Record {
     /// The files of the pieces that ended.
     made: HashSet<Hash>,
     /// The last that each item left to go on from there.
-    saved: HashMap<Hash, Vec<Named>>,
+    saved: HashMap<Hash, Left>,
 }
 
 /// A piece that went well. Its place may be another if the list of items changes.
@@ -38,7 +38,7 @@ struct Entry {
 enum Noted {
     Finished(Hash, Box<Finished>),
     /// An item that has not ended, and what it left to go on from there.
-    Saved(Hash, Vec<Named>),
+    Saved(Hash, Left),
 }
 
 /// All that a piece made, with what it printed if it was long.
@@ -109,8 +109,8 @@ impl Record {
                     saved.remove(&about);
                     known.push(Entry { about, finished: *finished });
                 }
-                Ok(Noted::Saved(about, files)) => {
-                    saved.insert(about, files);
+                Ok(Noted::Saved(about, left)) => {
+                    saved.insert(about, left);
                 }
                 Err(_) => break,
             }
@@ -150,7 +150,7 @@ impl Record {
             })
         };
         known.retain(|entry| blobs(&entry.finished).all(&mut is_same));
-        saved.retain(|_, files| files.iter().all(|file| is_same(&file.blob)));
+        saved.retain(|_, left| left.files.iter().all(|file| is_same(&file.blob)));
         self.saved = saved;
     }
 
@@ -198,22 +198,22 @@ impl Record {
         self.write(&noted.collect::<Vec<_>>())?;
         for finished in well().filter(|finished| finished.span.is_none()) {
             let old = self.saved.remove(&about(finished, items));
-            self.drop_old(old.unwrap_or_default());
+            self.drop_old(old.map_or_else(Vec::new, |left| left.files));
         }
         Ok(())
     }
 
     /// Notes what an item left to go on from there, in the place of what it left before.
-    pub fn save(&mut self, line: &Line, item: &str, files: Vec<Named>) -> Result<()> {
-        let blobs: Vec<&Blob> = files.iter().map(|file| &file.blob).collect();
+    pub fn save(&mut self, line: &Line, item: &str, left: Left) -> Result<()> {
+        let blobs: Vec<&Blob> = left.files.iter().map(|file| &file.blob).collect();
         if let Err(error) = self.bring(line, &blobs) {
             // The piece goes on, and will leave another.
             eprintln!("what a piece left to go on from there was not kept: {error}");
             return Ok(());
         }
-        self.write(&[Noted::Saved(name(item), files.clone())])?;
-        let old = self.saved.insert(name(item), files);
-        self.drop_old(old.unwrap_or_default());
+        self.write(&[Noted::Saved(name(item), left.clone())])?;
+        let old = self.saved.insert(name(item), left);
+        self.drop_old(old.map_or_else(Vec::new, |left| left.files));
         Ok(())
     }
 
@@ -222,7 +222,7 @@ impl Record {
         if files.is_empty() {
             return;
         }
-        let saved = self.saved.values().flatten().map(|file| file.blob.hash);
+        let saved = self.saved.values().flat_map(|left| &left.files).map(|file| file.blob.hash);
         let needed: HashSet<Hash> = saved.chain(self.made.iter().copied()).collect();
         for file in files.iter().filter(|file| !needed.contains(&file.blob.hash)) {
             let _ = fs::remove_file(self.place(&file.blob.hash));
@@ -230,7 +230,7 @@ impl Record {
     }
 
     /// What these items left when they were cut, with the place of each.
-    pub fn saved(&self, items: &Items) -> Vec<(usize, Vec<Named>)> {
+    pub fn saved(&self, items: &Items) -> Vec<(usize, Left)> {
         let saved = |index| Some((index, self.saved.get(&name(items.get(index)))?.clone()));
         (0..items.len()).filter_map(saved).collect()
     }
@@ -279,7 +279,15 @@ mod tests {
 
     fn entry(item: &str, index: usize, span: Option<Span>) -> Entry {
         let result = Err("only to tell them apart".into());
-        let finished = Finished { index, span, host: None, tries: 1, result, checked: None };
+        let finished = Finished {
+            index,
+            span,
+            host: None,
+            tries: 1,
+            result,
+            checked: None,
+            moved: Vec::new(),
+        };
         Entry { about: name(item), finished }
     }
 

@@ -8,8 +8,9 @@ use crate::check::{Answer, agreed, judge, may};
 use crate::id::{Hash, Key};
 use crate::items::{Items, WORDS, words};
 use crate::need::Need;
+use crate::plan::{self, Hand, Move};
 use crate::protocol::{
-    Finished, Job, Machine, Outcome, Part, Piece, PieceId, Printed, Program, Said,
+    Finished, Job, Left, Machine, Outcome, Part, Piece, PieceId, Printed, Program, Said,
 };
 use crate::span::{Slicer, Span};
 use crate::store::Named;
@@ -48,6 +49,9 @@ const SLOWER: f64 = 1.4;
 /// What a byte of a conversation costs to read, where a word to write is 1. A model of 1.7B
 /// read 300 words a second on an integrated card and wrote 11, of some 5 bytes each.
 const READING: f64 = 1.0 / 140.0;
+
+/// Seconds to start a long piece in another machine, until it is seen.
+const START: f64 = 10.0;
 
 /// Seconds to open the command of an open job in a machine, until one is measured.
 const OPENING: f64 = 5.0;
@@ -112,6 +116,11 @@ struct Held {
     shared: bool,
     /// When it was given, if it had to open the command of an open job.
     opens: Option<Instant>,
+    /// When it was given, or when it left the last checkpoint that says something, and the
+    /// part that was done by then.
+    last: (Instant, f64),
+    /// The part that was done when it was given, and when that was.
+    first: (Instant, f64),
 }
 
 impl Seat {
@@ -147,9 +156,8 @@ struct Progress {
     last_host: Option<u32>,
 }
 
-/// What a piece left to go on from there.
 struct Saved {
-    files: Vec<Named>,
+    left: Left,
     /// Whether somebody went on from it already, and whether whoever waits for the job
     /// was told.
     used: bool,
@@ -203,6 +211,14 @@ struct Work {
     shares: HashMap<Key, (u64, u64)>,
     /// The last that each piece left to go on from there, until it is done.
     saved: HashMap<usize, Saved>,
+    /// Seconds that a whole piece takes in each machine, by what its checkpoints say, and
+    /// those that it takes to start.
+    wholes: HashMap<Key, f64>,
+    start: Option<f64>,
+    /// Pieces that moved: the machines that had them, and for how many seconds.
+    moved: HashMap<usize, Vec<(String, f64)>>,
+    /// The machine that each of these is for, and since when.
+    meant: HashMap<usize, (Key, Instant)>,
     /// Machines that cannot do this job, and why.
     unable: HashMap<Key, String>,
     /// What its pieces say, if they are followed and nobody was told yet.
@@ -300,6 +316,11 @@ impl Work {
     /// The pieces it will have, or one more than now if nobody knows.
     fn total(&self) -> usize {
         self.pieces.len() - self.void + usize::from(self.rest() > 0 || self.job.open)
+    }
+
+    /// The part of a piece that is not done.
+    fn left(&self, index: usize) -> f64 {
+        self.saved.get(&index).map_or(1.0, |saved| 1.0 - saved.left.at)
     }
 
     /// Whether it has to be given as it was, and not cut.
@@ -416,7 +437,9 @@ impl Work {
         let host = piece.last_host.map(|place| self.hosts[place as usize].clone());
         let span = self.spans.get(index).copied();
         let tries = piece.tries;
-        self.finished.push_back(Finished { index, span, host, tries, result, checked: None });
+        let moved = self.moved.remove(&index).unwrap_or_default();
+        let checked = None;
+        self.finished.push_back(Finished { index, span, host, tries, result, checked, moved });
         self.failed_on.remove(&index);
         self.added.remove(&index);
         self.saved.remove(&index);
@@ -541,7 +564,7 @@ impl Board {
     pub fn submit(&mut self, mut job: Job, now: Instant) -> u64 {
         self.last_job += 1;
         let saved = std::mem::take(&mut job.saved).into_iter();
-        let saved = saved.map(|(index, files)| (index, Saved { files, used: false, told: true }));
+        let saved = saved.map(|(index, left)| (index, Saved { left, used: false, told: true }));
         // A range has pieces once they are cut.
         let count = if job.split.is_some() { 0 } else { job.items.len() };
         let work = Work {
@@ -570,6 +593,10 @@ impl Board {
             answers: HashMap::new(),
             shares: HashMap::new(),
             saved: saved.collect(),
+            wholes: HashMap::new(),
+            start: None,
+            moved: HashMap::new(),
+            meant: HashMap::new(),
             unable: HashMap::new(),
             lines: BTreeMap::new(),
             parts: Vec::new(),
@@ -695,11 +722,83 @@ impl Board {
     }
 
     /// Notes what a piece left to go on from there, if it has to.
-    pub fn save(&mut self, key: Key, id: PieceId, files: Vec<Named>) {
-        let held = self.seats.get(&key).is_some_and(|seat| seat.holding.contains_key(&id));
-        if let Some(work) = self.jobs.get_mut(&id.job).filter(|_| held) {
-            work.saved.insert(id.index, Saved { files, used: false, told: false });
+    /// Nothing of it is lost if it moves now to another machine, so this is when it may.
+    pub fn save(
+        &mut self,
+        key: Key,
+        id: PieceId,
+        files: Vec<Named>,
+        at: Option<f64>,
+        now: Instant,
+    ) {
+        let held = self.seats.get_mut(&key).and_then(|seat| seat.holding.get_mut(&id));
+        let (Some(held), Some(work)) = (held, self.jobs.get_mut(&id.job)) else { return };
+        let (since, before) = held.last;
+        let every = now.saturating_duration_since(since).as_secs_f64();
+        let at = at.map_or(before, |at| at.clamp(before, 1.0));
+        work.saved.insert(id.index, Saved { left: Left { files, at }, used: false, told: false });
+        // If nobody says it there is nothing to compare. Guessing it by what others took
+        // was no better in 120 simulated pools.
+        if at <= before {
+            return;
         }
+        held.last = (now, at);
+        // The first time has in it what it took to start.
+        let whole = every / (at - before);
+        if since == held.first.0 {
+            work.wholes.entry(key).or_insert(whole);
+        } else {
+            work.wholes.insert(key, whole);
+            let (given, from) = held.first;
+            let all = now.saturating_duration_since(given).as_secs_f64();
+            work.start = Some((all - (at - from) * whole).max(0.0));
+        }
+        self.rearrange(key, id, every, now);
+    }
+
+    /// Takes a piece from a machine, if all of them end before with it in another place.
+    fn rearrange(&mut self, key: Key, id: PieceId, every: f64, now: Instant) {
+        let Some(work) = self.jobs.get(&id.job) else { return };
+        // One of those that two do goes on from nowhere, and would lose it all.
+        if work.pieces[id.index].twice {
+            return;
+        }
+        let pace = |key: &Key| work.wholes.get(key).or_else(|| work.pace.get(key)).copied();
+        let known: Vec<f64> = self.seats.keys().filter_map(pace).collect();
+        let usual = known.iter().sum::<f64>() / known.len() as f64;
+        let (mut keys, mut hands) = (Vec::new(), Vec::new());
+        for (other, seat) in &self.seats {
+            let mut doing = seat.holding.iter();
+            let doing = (doing.next(), doing.next());
+            let left = match doing {
+                (None, _) if seat.paused || !fits(work, other, &seat.machine) => continue,
+                (None, _) => 0.0,
+                (Some((its, held)), None) if its.job == id.job && held.threads > 0 => {
+                    let (since, at) = held.last;
+                    let since = now.saturating_duration_since(since).as_secs_f64();
+                    // It is still at work, so something is left.
+                    (1.0 - at - since / pace(other).unwrap_or(usual)).max(0.01)
+                }
+                // Those that do several at once share the machine as they can.
+                _ => continue,
+            };
+            keys.push(*other);
+            hands.push(Hand { pace: pace(other).unwrap_or(usual), left });
+        }
+        let Some(me) = keys.iter().position(|one| *one == key) else { return };
+        let waiting: Vec<f64> = work.queue.iter().map(|index| work.left(*index)).collect();
+        let start = work.start.unwrap_or(START);
+        let Some(to) = plan::leaves(&hands, me, &waiting, start, every) else { return };
+        let Some(seat) = self.seats.get_mut(&key) else { return };
+        let Some(held) = seat.holding.remove(&id) else { return };
+        let host = seat.machine.host.clone();
+        let Some(work) = self.jobs.get_mut(&id.job) else { return };
+        let seconds = now.saturating_duration_since(held.first.0).as_secs_f64();
+        work.moved.entry(id.index).or_default().push((host, seconds));
+        if let Move::To(place) = to {
+            work.meant.insert(id.index, (keys[place], now));
+        }
+        work.enqueue(id.index, false);
     }
 
     /// Notes something that a piece gives before it ends.
@@ -722,12 +821,12 @@ impl Board {
     }
 
     /// What the pieces of a job have left to go on from there since the last time.
-    pub fn saved(&mut self, job: u64) -> Vec<(usize, Vec<Named>)> {
+    pub fn saved(&mut self, job: u64) -> Vec<(usize, Left)> {
         let Some(work) = self.jobs.get_mut(&job) else { return Vec::new() };
         let new = work.saved.iter_mut().filter(|(_, saved)| !saved.told);
         new.map(|(index, saved)| {
             saved.told = true;
-            (*index, saved.files.clone())
+            (*index, saved.left.clone())
         })
         .collect()
     }
@@ -778,10 +877,10 @@ impl Board {
 
     /// What a machine can start now, and what it will need before an answer
     /// can reach it again.
-    pub fn fill(&mut self, key: Key, trip: f64) -> Vec<Piece> {
-        let mut pieces: Vec<_> = std::iter::from_fn(|| self.next(key, false)).collect();
+    pub fn fill(&mut self, key: Key, trip: f64, now: Instant) -> Vec<Piece> {
+        let mut pieces: Vec<_> = std::iter::from_fn(|| self.next(key, false, now)).collect();
         for _ in 0..self.ahead(key, trip) {
-            pieces.extend(self.next(key, true));
+            pieces.extend(self.next(key, true, now));
         }
         pieces
     }
@@ -924,7 +1023,7 @@ impl Board {
     }
 
     /// The next piece for a machine, if it has room for one or takes it `early`.
-    fn next(&mut self, key: Key, early: bool) -> Option<Piece> {
+    fn next(&mut self, key: Key, early: bool, now: Instant) -> Option<Piece> {
         let seat = self.seats.get(&key)?;
         let free = seat.machine.threads.saturating_sub(seat.load());
         for (&number, work) in &self.jobs {
@@ -966,9 +1065,22 @@ impl Board {
                         !failed.contains(&key) || others().all(|other| failed.contains(other))
                     })
                     && work.may_check(*index, &key, &able)
+                    && work
+                        .meant
+                        .get(index)
+                        .is_none_or(|(to, since)| *to == key || since.elapsed() > RETURN)
             };
             let chosen = chosen.filter(|place| suits(&work.queue[*place]));
-            let position = chosen.or_else(|| work.queue.iter().position(suits));
+            let position = if work.job.checkpoint.is_empty() {
+                chosen.or_else(|| work.queue.iter().position(suits))
+            } else {
+                // The one with the most left, and of those that are the same the first.
+                let places = (0..work.queue.len()).rev();
+                places.filter(|place| suits(&work.queue[*place])).max_by(|one, other| {
+                    let left = |place: &usize| work.left(work.queue[*place]);
+                    left(one).total_cmp(&left(other))
+                })
+            };
             if position.is_none() && (work.rest() == 0 || count.is_none()) {
                 continue;
             }
@@ -1003,8 +1115,10 @@ impl Board {
             let whole = work.pieces[index].twice;
             let saved = work.saved.get_mut(&index).filter(|_| !whole).map(|saved| {
                 saved.used = true;
-                saved.files.clone()
+                saved.left.files.clone()
             });
+            let from = saved.as_ref().map_or(0.0, |_| 1.0 - work.left(index));
+            work.meant.remove(&index);
             let piece = Piece {
                 id,
                 command,
@@ -1036,7 +1150,14 @@ impl Board {
             if opens.is_some() || !piece.stays {
                 seat.opened = piece.stays.then_some(number).into_iter().collect();
             }
-            let held = Held { order: seat.given, threads, shared: piece.shared, opens };
+            let held = Held {
+                order: seat.given,
+                threads,
+                shared: piece.shared,
+                opens,
+                last: (now, from),
+                first: (now, from),
+            };
             seat.holding.insert(id, held);
             seat.given += 1;
             seat.ended.remove(&id);
@@ -1046,10 +1167,11 @@ impl Board {
     }
 
     pub fn done(&mut self, key: Key, id: PieceId, outcome: Outcome) {
-        let (mut held, mut opens) = (false, None);
+        let (mut held, mut opens, mut from) = (false, None, 0.0);
         let host = self.seats.get_mut(&key).map(|seat| {
             let piece = seat.holding.remove(&id);
             held = piece.is_some();
+            from = piece.as_ref().map_or(0.0, |piece| piece.first.1);
             opens = piece.and_then(|piece| piece.opens);
             if held {
                 seat.ended.insert(id);
@@ -1135,7 +1257,8 @@ impl Board {
                     work.opening = Some(work.opening.map_or(took, |least| least.min(took)));
                 }
                 let size = if size > 0.0 { size } else { 1.0 };
-                let each = seconds / size;
+                // Of one that went on from a checkpoint, what it would take whole.
+                let each = seconds / size / (1.0 - from).max(0.01);
                 if work.pace.is_empty() {
                     work.size = size;
                 }
@@ -1318,7 +1441,7 @@ impl Board {
         for work in self.jobs.values() {
             needed.extend(work.job.inputs.iter().map(|input| input.blob.hash));
             needed.extend(&work.made);
-            let saved = work.saved.values().flat_map(|saved| &saved.files);
+            let saved = work.saved.values().flat_map(|saved| &saved.left.files);
             needed.extend(saved.map(|file| file.blob.hash));
             needed.extend(
                 work.finished.iter().flat_map(|finished| finished.result.iter().flat_map(made)),
@@ -1454,7 +1577,7 @@ mod tests {
     }
 
     fn next(board: &mut Board, key: Key) -> Option<Piece> {
-        board.next(key, false)
+        board.next(key, false, Instant::now())
     }
 
     fn results(board: &mut Board, job: u64, now: Instant) -> Vec<Finished> {
@@ -1487,17 +1610,17 @@ mod tests {
             |text: &str| vec![Named { name: "state".into(), blob: Blob::of(text.as_bytes()) }];
         let piece = next(&mut board, A).unwrap();
         assert!(piece.saved.is_empty());
-        board.save(A, piece.id, left("one"));
-        board.save(A, piece.id, left("two"));
+        board.save(A, piece.id, left("one"), None, now);
+        board.save(A, piece.id, left("two"), None, now);
         // Only from who has it.
-        board.save(B, piece.id, left("other"));
-        assert_eq!(board.saved(number), [(0, left("two"))]);
+        board.save(B, piece.id, left("other"), None, now);
+        assert_eq!(board.saved(number), [(0, Left { files: left("two"), at: 0.0 })]);
         assert!(board.saved(number).is_empty());
         assert!(board.needed().contains(&Blob::of(b"two").hash));
         board.leave(A);
         assert_eq!(next(&mut board, B).unwrap().saved, left("two"));
         // It got further and failed: from there. And if it gets no further, from nothing.
-        board.save(B, piece.id, left("three"));
+        board.save(B, piece.id, left("three"), None, now);
         board.done(B, piece.id, ended(1));
         assert_eq!(next(&mut board, B).unwrap().saved, left("three"));
         board.done(B, piece.id, ended(1));
@@ -1505,10 +1628,82 @@ mod tests {
         board.done(B, piece.id, ended(0));
         assert!(board.needed().is_empty());
         // What was left in another order.
-        board.submit(Job { saved: vec![(1, left("old"))], ..job(2, None) }, now);
+        board.submit(
+            Job { saved: vec![(1, Left { files: left("old"), at: 0.5 })], ..job(2, None) },
+            now,
+        );
         assert!(next(&mut board, B).unwrap().saved.is_empty());
         board.join(A, machine("a", "linux"), now);
         assert_eq!(next(&mut board, A).unwrap().saved, left("old"));
+    }
+
+    /// Does pieces that take what each machine says, with a checkpoint every 50. Returns
+    /// the seconds until the last one ends and how many times one moved.
+    fn trainings(pieces: usize, paces: &[f64], says: bool) -> (f64, usize) {
+        let (mut board, start) = (Board::default(), Instant::now());
+        let keys: Vec<Key> = (1..=paces.len() as u8).map(|number| Id([number; 32])).collect();
+        keys.iter().for_each(|key| board.join(*key, machine("one", "linux"), start));
+        let checkpoint = vec!["state".into()];
+        let number = board.submit(Job { checkpoint, ..job(pieces, None) }, start);
+        // What each one does, the seconds until it starts, what is done and since the last.
+        let mut doing: Vec<Option<(PieceId, f64, f64, f64)>> = vec![None; paces.len()];
+        let mut done = vec![0.0; pieces];
+        let (mut moves, mut time) = (0, 0.0);
+        while board.jobs[&number].pieces.iter().any(|piece| !piece.finished) {
+            assert!(time < 1e5);
+            time += 1.0;
+            let now = start + Duration::from_secs_f64(time);
+            for (at, key) in keys.iter().enumerate() {
+                let holding: Vec<PieceId> = doing[at].iter().map(|(id, ..)| *id).collect();
+                board.hear(*key, &holding, now);
+                if !board.unwanted(*key, &holding).is_empty() {
+                    doing[at] = None;
+                    moves += 1;
+                }
+                if let Some(piece) = board.fill(*key, 0.0, now).pop() {
+                    doing[at] = Some((piece.id, 20.0, done[piece.id.index], 0.0));
+                }
+                let Some((id, wait, part, last)) = &mut doing[at] else { continue };
+                if *wait > 0.0 {
+                    *wait -= 1.0;
+                    continue;
+                }
+                *part += 1.0 / paces[at];
+                *last += 1.0;
+                let (id, part, last) = (*id, *part, *last);
+                if part >= 1.0 {
+                    let seconds = (1.0 - done[id.index]) * paces[at] + 20.0;
+                    board.done(*key, id, took(seconds));
+                    doing[at] = None;
+                } else if last >= 50.0 {
+                    done[id.index] = part;
+                    board.save(*key, id, Vec::new(), says.then_some(part), now);
+                    doing[at] = Some((id, 0.0, part, 0.0));
+                }
+            }
+        }
+        (time, moves)
+    }
+
+    #[test]
+    fn long_pieces_move_so_that_all_the_machines_end_at_once() {
+        // The least is what they could do if pieces moved at no cost.
+        for (pieces, paces, least, still) in [
+            (7, &[1500.0; 4][..], 2625.0, 3040.0),
+            (7, &[1000.0, 1100.0, 1500.0, 1600.0], 2187.0, 3040.0),
+            (5, &[1000.0, 1100.0, 1500.0, 1600.0], 1562.0, 2040.0),
+            (3, &[1000.0, 1000.0], 1500.0, 2040.0),
+            (4, &[1000.0, 1100.0, 1500.0, 3000.0], 1375.0, 2040.0),
+            (2, &[1000.0, 2000.0], 1333.0, 2020.0),
+        ] {
+            let (time, moves) = trainings(pieces, paces, true);
+            assert!(least / time > 0.8 && time < still * 0.95, "{pieces} on {paces:?}: {time}");
+            assert!(moves <= pieces, "{moves}");
+        }
+        // Without a word nothing moves.
+        assert_eq!(trainings(7, &[1000.0, 1100.0, 1500.0, 1600.0], false).1, 0);
+        // One for each, all the same: nothing to win.
+        assert_eq!(trainings(4, &[1000.0; 4], true).1, 0);
     }
 
     #[test]
@@ -2423,42 +2618,42 @@ mod tests {
     fn a_far_machine_gets_short_pieces_before_it_needs_them() {
         let (mut board, ..) = paced(10_000, [0.01, 0.01]);
         // In three trips of 20 ms, each of its 8 threads does 6.
-        assert_eq!(board.fill(A, 0.02).len(), 8 + 48);
+        assert_eq!(board.fill(A, 0.02, Instant::now()).len(), 8 + 48);
         // It has enough until half of them are gone.
-        assert_eq!(board.fill(A, 0.02).len(), 0);
+        assert_eq!(board.fill(A, 0.02, Instant::now()).len(), 0);
         // One that is near only needs what hides its trip.
-        assert_eq!(board.fill(B, 0.0001).len(), 8 + 1);
+        assert_eq!(board.fill(B, 0.0001, Instant::now()).len(), 8 + 1);
         let (mut board, ..) = paced(10_000, [10.0, 10.0]);
-        assert_eq!(board.fill(A, 0.02).len(), 8);
+        assert_eq!(board.fill(A, 0.02, Instant::now()).len(), 8);
     }
 
     #[test]
     fn the_last_pieces_wait_for_nobody_slow() {
         // The fast one does the 40 in 5 turns of 0.1 s. The slow one needs 10 s for one.
         let (mut board, ..) = paced(40, [10.0, 0.1]);
-        assert_eq!(board.fill(A, 0.1).len(), 8);
+        assert_eq!(board.fill(A, 0.1, Instant::now()).len(), 8);
         // Nobody takes more than its part of what is left.
         let (mut board, ..) = paced(480, [0.01, 0.01]);
-        assert_eq!(board.fill(A, 1.0).len(), 8 + 236);
-        assert_eq!(board.fill(B, 1.0).len(), 8 + 114);
+        assert_eq!(board.fill(A, 1.0, Instant::now()).len(), 8 + 236);
+        assert_eq!(board.fill(B, 1.0, Instant::now()).len(), 8 + 114);
     }
 
     #[test]
     fn a_slow_machine_leaves_the_end_to_the_fast_ones() {
         // Each of the 8 threads of A does a piece in 1 s, and those of B in 10 s.
         let (mut board, ..) = paced(100, [1.0, 10.0]);
-        assert_eq!(board.fill(A, 0.0).len(), 8);
+        assert_eq!(board.fill(A, 0.0, Instant::now()).len(), 8);
         // A needs 12 s for the 92 left and its own: B can help.
-        assert_eq!(board.fill(B, 0.0).len(), 8);
+        assert_eq!(board.fill(B, 0.0, Instant::now()).len(), 8);
         let (mut board, ..) = paced(60, [1.0, 10.0]);
-        assert_eq!(board.fill(A, 0.0).len(), 8);
-        assert_eq!(board.fill(B, 0.0).len(), 0);
+        assert_eq!(board.fill(A, 0.0, Instant::now()).len(), 8);
+        assert_eq!(board.fill(B, 0.0, Instant::now()).len(), 0);
         // If A goes away, B does them all the same.
         board.leave(A);
-        assert_eq!(board.fill(B, 0.0).len(), 8);
+        assert_eq!(board.fill(B, 0.0, Instant::now()).len(), 8);
         // And it does not wait for one that is not in this job.
         let (mut board, ..) = paced(60, [1.0, 10.0]);
-        assert_eq!(board.fill(B, 0.0).len(), 8);
+        assert_eq!(board.fill(B, 0.0, Instant::now()).len(), 8);
     }
 
     #[test]
@@ -2467,7 +2662,7 @@ mod tests {
         board.leave(B);
         for _ in 0..MOST_LOSSES {
             board.join(A, machine("a", "linux"), now);
-            let pieces = board.fill(A, 0.02);
+            let pieces = board.fill(A, 0.02, Instant::now());
             assert_eq!((pieces.len(), pieces[0].id.index), (8 + 48, 2));
             board.leave(A);
         }

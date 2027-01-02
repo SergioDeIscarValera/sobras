@@ -18,6 +18,7 @@ pub mod line;
 pub mod model;
 pub mod need;
 pub mod pair;
+mod plan;
 pub mod process;
 pub mod programs;
 pub mod protocol;

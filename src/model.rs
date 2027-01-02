@@ -91,6 +91,7 @@ pub struct Questions {
     pub at_once: usize,
     pub hosts: Vec<String>,
     pub retries: u32,
+    pub keep: Option<PathBuf>,
     /// Whether each one says its path, and is answered with all that the server said.
     pub whole: bool,
     /// Whether more may come later.
@@ -130,6 +131,7 @@ pub fn order(questions: Questions) -> Result<Order> {
         warm: true,
         pairs: false,
         retries: questions.retries,
+        keep: questions.keep,
         check: 0.0,
         env: Vec::new(),
         skip: Vec::new(),

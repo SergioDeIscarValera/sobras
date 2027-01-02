@@ -20,7 +20,7 @@ use sobras::programs::{self, BLENDER, Programs, SOBRAS};
 use sobras::protocol::{PORT, Program, Reply, Request, Role};
 use sobras::render::{self, Shot};
 use sobras::span::Span;
-use sobras::steps;
+use sobras::steps::{self, KEEP};
 use sobras::submit::{self, Order};
 use sobras::{Result, awake, bench, compare};
 
@@ -186,6 +186,10 @@ struct Run {
     /// How many more times to try a piece that fails
     #[arg(long, default_value_t = 2)]
     retries: u32,
+    /// Keep in this folder what is done until all of it is: if the work is cut or a part
+    /// fails, the same order does only what is missing
+    #[arg(long, value_name = "FOLDER")]
+    keep: Option<PathBuf>,
     /// Do this part of the work, from 0 to 100, on two machines, and compare what they give
     #[arg(long, value_name = "PERCENT", value_parser = part, default_value = "0", hide_default_value = true)]
     check: f64,
@@ -223,6 +227,10 @@ struct Compute {
     /// How many more times to try a piece that fails
     #[arg(long, default_value_t = 2)]
     retries: u32,
+    /// Keep in this folder what is done until all of it is: if the work is cut or a part
+    /// fails, the same order does only what is missing
+    #[arg(long, value_name = "FOLDER")]
+    keep: Option<PathBuf>,
     /// Do this part of the work, from 0 to 100, on two machines, and compare what they give
     #[arg(long, value_name = "PERCENT", value_parser = part, default_value = "0", hide_default_value = true)]
     check: f64,
@@ -246,6 +254,15 @@ struct Ask {
     /// How many more times to try a piece that fails
     #[arg(long, default_value_t = 2)]
     retries: u32,
+    /// Keep in this folder what is done until all of it is: if the work is cut or a part
+    /// fails, the same order does only what is missing
+    #[arg(long, value_name = "FOLDER")]
+    keep: Option<PathBuf>,
+}
+
+/// Where to keep what is done. Who runs this program in many steps says it once for all.
+fn keep(folder: Option<PathBuf>) -> Option<PathBuf> {
+    folder.or_else(|| std::env::var_os(KEEP).map(PathBuf::from))
 }
 
 /// Reads a percentage.
@@ -292,6 +309,10 @@ struct Render {
     /// How many more times to try a frame that fails
     #[arg(long, default_value_t = 2)]
     retries: u32,
+    /// Keep in this folder what is done until all of it is: if the work is cut or a part
+    /// fails, the same order does only what is missing
+    #[arg(long, value_name = "FOLDER")]
+    keep: Option<PathBuf>,
 }
 
 fn serve(listen: &str, room: u64) -> Result<()> {
@@ -406,6 +427,7 @@ fn run(cli: Cli) -> Result<bool> {
                 warm: run.warm,
                 pairs: false,
                 retries: run.retries,
+                keep: keep(run.keep),
                 check: run.check,
                 env: run.env,
                 skip: run.skip,
@@ -416,11 +438,12 @@ fn run(cli: Cli) -> Result<bool> {
             return submit::run(Arc::new(line()?), order);
         }
         Command::Steps { file } => return steps::run(&file),
-        Command::Compute(Compute { kernel, range, join, on, retries, check }) => {
-            let search = Search { kernel, range, join, hosts: on, retries, check };
+        Command::Compute(Compute { kernel, range, join, on, retries, keep: folder, check }) => {
+            let keep = keep(folder);
+            let search = Search { kernel, range, join, hosts: on, retries, keep, check };
             return kernel::run(Arc::new(line()?), search);
         }
-        Command::Ask(Ask { model, questions, tokens, at_once, on, retries }) => {
+        Command::Ask(Ask { model, questions, tokens, at_once, on, retries, keep: folder }) => {
             let at_once = at_once.max(1);
             let items = model::read(&questions, tokens)?;
             let (whole, open) = (false, false);
@@ -432,6 +455,7 @@ fn run(cli: Cli) -> Result<bool> {
                 at_once,
                 hosts: on,
                 retries,
+                keep: keep(folder),
                 whole,
                 open,
                 others,
@@ -459,6 +483,7 @@ fn run(cli: Cli) -> Result<bool> {
                 version: shot.blender,
                 incomplete: shot.incomplete,
                 retries: shot.retries,
+                keep: keep(shot.keep),
                 hosts: shot.on,
             };
             return render::run(Arc::new(line()?), shot);

@@ -21,6 +21,7 @@ pub mod pair;
 pub mod process;
 pub mod programs;
 pub mod protocol;
+mod record;
 pub mod render;
 pub mod report;
 pub mod share;

@@ -163,7 +163,8 @@ same one with several seeds. Their weights never cross the network while they le
 - [x] See how a long run goes before it ends
 - [x] Jobs made of steps that depend on each other, written in one file: make the data, label
       it, train, join, judge. A step that is done is not done again
-- [ ] Of a step that was cut, only the pieces that were missing. Today it starts again whole
+- [x] Of a work that was cut, or a step of it, only the pieces that were missing. To keep
+      them took from 1 to 5 % more with 8000 pieces that do nothing but a small file
 - [ ] A run that is cut goes on from its last checkpoint, on any machine. By hand, a cut lost
       up to 145 minutes. With that, the last runs also move to the machines that end first,
       and none waits for the slowest

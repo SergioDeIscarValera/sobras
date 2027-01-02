@@ -58,6 +58,9 @@ impl Done {
     }
 }
 
+/// The variable that says where to keep what is done. See `--keep`.
+pub const KEEP: &str = "SOBRAS_KEEP";
+
 type Record = BTreeMap<String, Done>;
 
 /// Does the steps of a file that are not done. Returns whether all of them are.
@@ -73,6 +76,8 @@ pub fn run(file: &Path) -> Result<bool> {
         Err(error) if error.kind() == ErrorKind::NotFound => Record::new(),
         Err(error) => return Err(format!("{}: {error}", record.display()).into()),
     };
+    // Of a step that is cut, what was done of it.
+    let keep = std::path::absolute(file.with_added_extension("cut"))?;
     let (sender, ended) = channel();
     let (mut waiting, mut running): (Vec<&Step>, _) = (steps.iter().collect(), 0);
     // Those that are as they have to be, and those that cannot be.
@@ -99,9 +104,11 @@ pub fn run(file: &Path) -> Result<bool> {
                     eprintln!("{}: starts", step.name);
                     running += 1;
                     let sender: Sender<(&Step, Result<f64>)> = sender.clone();
+                    let keep = &keep;
                     scope.spawn(move || {
                         let start = Instant::now();
-                        let end = step.perform(folder).map(|()| start.elapsed().as_secs_f64());
+                        let end =
+                            step.perform(folder, keep).map(|()| start.elapsed().as_secs_f64());
                         // It is heard for as long as something runs.
                         let _ = sender.send((step, end));
                     });
@@ -113,6 +120,10 @@ pub fn run(file: &Path) -> Result<bool> {
                 continue;
             }
             if running == 0 {
+                // It may have something of a command that was changed before it ended.
+                if failed.is_empty() && keep.exists() {
+                    fs::remove_dir_all(&keep)?;
+                }
                 return Ok(());
             }
             let (step, end) = ended.recv()?;
@@ -157,7 +168,7 @@ impl Step {
         Done { command: self.command.clone(), named, made, after: after.collect() }
     }
 
-    fn perform(&self, folder: &Path) -> Result<()> {
+    fn perform(&self, folder: &Path, keep: &Path) -> Result<()> {
         let program = match &self.command[0][..] {
             SOBRAS => std::env::current_exe()?,
             other => PathBuf::from(other),
@@ -172,7 +183,7 @@ impl Step {
             None => Stdio::inherit(),
         };
         let mut command = Command::new(&program);
-        command.args(&self.command[1..]).current_dir(folder);
+        command.args(&self.command[1..]).current_dir(folder).env(KEEP, keep);
         command.stdin(Stdio::null()).stdout(output).stderr(Stdio::piped());
         let mut child = process::tie(&mut command)
             .spawn()

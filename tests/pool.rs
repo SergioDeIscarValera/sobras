@@ -377,6 +377,99 @@ fn does_the_steps_that_are_not_done() {
     fs::remove_file(here.join("bad")).unwrap();
     assert_eq!(steps(true), "last look");
     assert_eq!(read("seen"), "y3\ny2\ny1\n");
+    // Of a step that fails, what went well is not done again.
+    let (log, good) = (pool.folder.join("log"), pool.folder.join("good"));
+    let script =
+        format!("echo {{}} >> {}; [ {{}} != 2 ] || [ -f {} ]", log.display(), good.display());
+    let step = format!("sobras run --each 1..3 --retries 0 --threads 2 -- sh -c '{script}'");
+    write("all.steps", &format!("[one]\n{step}\n"));
+    steps(false);
+    fs::write(good, "").unwrap();
+    steps(true);
+    assert_eq!(fs::read_to_string(log).unwrap(), "1\n2\n3\n2\n");
+    assert!(!here.join("all.steps.cut").exists());
+}
+
+/// Whoever sent it is ended in the middle, and the same order does the rest.
+#[cfg(unix)]
+#[test]
+fn a_work_that_is_cut_does_only_what_was_missing() {
+    let pool = Pool::with(&["a", "b"]);
+    let (log, go) = (pool.folder.join("log"), pool.folder.join("go"));
+    let log_now = || {
+        let mut lines: Vec<_> =
+            fs::read_to_string(&log).unwrap_or_default().lines().map(String::from).collect();
+        lines.sort();
+        lines
+    };
+    // What it prints is too long for a message, so it is a file too.
+    let script = format!(
+        "echo {{}} >> {}; [ {{}} = 4 ] && while [ ! -f {} ]; do sleep 0.1; done
+        echo {{}} > made-{{}}; echo is {{}}; head -c 40000 /dev/zero | tr '\\0' {{}}",
+        log.display(),
+        go.display(),
+    );
+    let order = |items| {
+        let run = ["run", "--each", items, "--threads", "1", "--keep", "kept", "--to", "out", "--"];
+        pool.command("owner", &[&run[..], &shell(&script)].concat())
+    };
+    let mut cut = order("1,2,3,4,5,6").stdout(Stdio::null()).spawn().unwrap();
+    let kept = || {
+        let entries = fs::read_dir(pool.folder.join("here/kept")).into_iter().flatten().flatten();
+        let lists = entries.filter(|entry| entry.path().is_file());
+        lists.map(|list| fs::read_to_string(list.path()).unwrap().lines().count()).sum::<usize>()
+    };
+    let start = Instant::now();
+    while kept() < 5 {
+        assert!(start.elapsed() < Duration::from_secs(30), "{:?}", log_now());
+        thread::sleep(Duration::from_millis(50));
+    }
+    let twice = order("1,2,3,4,5,6").output().unwrap();
+    assert!(text(&twice.stderr).contains("is being done"), "{}", text(&twice.stderr));
+    cut.kill().unwrap();
+    cut.wait().unwrap();
+    assert_eq!(log_now(), ["1", "2", "3", "4", "5", "6"]);
+    // One that was made is not as it was, and there is a new one at the front.
+    fs::write(pool.folder.join("here/out/made-2"), "other").unwrap();
+    fs::write(&go, "").unwrap();
+    fs::remove_file(&log).unwrap();
+    let output = order("0,1,2,3,4,5,6").output().unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(text(&output.stderr).contains("4 of 7 were done before"), "{}", text(&output.stderr));
+    assert_eq!(log_now(), ["0", "2", "4"]);
+    let expected: String =
+        (0..7).map(|item| format!("is {item}\n{}", item.to_string().repeat(40000))).collect();
+    assert!(text(&output.stdout) == expected);
+    for item in 0..7 {
+        let made = fs::read_to_string(pool.folder.join(format!("here/out/made-{item}"))).unwrap();
+        assert_eq!(made, format!("{item}\n"));
+    }
+    assert_eq!(fs::read_dir(pool.folder.join("here/out")).unwrap().count(), 7);
+    assert_eq!(fs::read_dir(pool.folder.join("here/kept")).unwrap().count(), 0);
+}
+
+/// The numbers that are missing are in several places.
+#[cfg(unix)]
+#[test]
+fn a_range_that_failed_goes_on_with_the_numbers_that_were_missing() {
+    let pool = Pool::with(&["a", "b"]);
+    let (log, go) = (pool.folder.join("log"), pool.folder.join("go"));
+    let script = format!(
+        "[ {{from}} -le 300 ] && [ {{to}} -ge 300 ] && [ ! -f {} ] && sleep 1 && exit 1
+        sleep 0.02; echo {{from}} {{to}} >> {}; seq {{from}} {{to}} | awk '{{ s += $1 }} END {{ print s }}'",
+        go.display(),
+        log.display(),
+    );
+    let run =
+        ["run", "--split", "1..20000", "--join", "sum", "--retries", "0", "--keep", "kept", "--"];
+    let order = || pool.owner(&[&run[..], &shell(&script)].concat());
+    assert!(!order().status.success());
+    fs::write(&go, "").unwrap();
+    let output = order();
+    let said = text(&output.stderr);
+    assert!(output.status.success(), "{said}");
+    assert!(said.contains("of 20000 were done before"), "{said}");
+    assert_eq!(text(&output.stdout).trim(), (20000_u64 * 20001 / 2).to_string());
 }
 
 /// It says that it cannot, and that is not a failure of the pieces.

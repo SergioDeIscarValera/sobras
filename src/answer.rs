@@ -85,6 +85,7 @@ pub fn serve(line: Arc<Line>, address: Address) -> Result<()> {
             at_once: address.at_once,
             hosts: address.hosts.clone(),
             retries: 2,
+            keep: None,
             whole: true,
             open: true,
             others: [&sizes[..place], &sizes[place + 1..]].concat(),

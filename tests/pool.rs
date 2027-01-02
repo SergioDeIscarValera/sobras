@@ -369,7 +369,7 @@ fn join_with_a_model(pool: &mut Pool, machine: &str) -> (Arc<AtomicU32>, PathBuf
     pool.kill(machine);
     let (program, told) = (pool.folder.join("llama"), pool.folder.join("port"));
     let script = format!(
-        "#!/bin/sh\nwhile [ $1 != --port ]; do shift; done\necho $2 >> {}\nexec sleep 60\n",
+        "#!/bin/sh\nmodel=$2\nwhile [ $1 != --port ]; do shift; done\necho $2 $model >> {}\nexec sleep 60\n",
         told.display()
     );
     fs::write(&program, script).unwrap();
@@ -382,17 +382,11 @@ fn join_with_a_model(pool: &mut Pool, machine: &str) -> (Arc<AtomicU32>, PathBuf
     let (seen, at) = (most.clone(), told.clone());
     let left = Arc::new(AtomicU32::new(0));
     let gone = left.clone();
-    thread::spawn(move || {
-        let port = loop {
-            match fs::read_to_string(&at).ok().and_then(|port| port.trim().parse::<u16>().ok()) {
-                Some(port) => break port,
-                None => thread::sleep(Duration::from_millis(10)),
-            }
-        };
-        let now = Arc::new(AtomicU32::new(0));
+    let now = Arc::new(AtomicU32::new(0));
+    let listen = move |port: u16, model: String| {
         for socket in TcpListener::bind(("127.0.0.1", port)).unwrap().incoming() {
             let (mut socket, now, seen) = (socket.unwrap(), now.clone(), seen.clone());
-            let gone = gone.clone();
+            let (gone, model) = (gone.clone(), model.clone());
             thread::spawn(move || {
                 let mut from = BufReader::new(socket.try_clone().unwrap());
                 let (mut line, mut size) = (String::new(), 0);
@@ -443,6 +437,7 @@ fn join_with_a_model(pool: &mut Pool, machine: &str) -> (Arc<AtomicU32>, PathBuf
                     now.fetch_sub(1, Ordering::SeqCst);
                     let message = serde_json::json!({ "content": format!("to {question}") });
                     answer = serde_json::json!({
+                        "model": model,
                         "choices": [{ "index": 0, "message": message, "finish_reason": "stop" }],
                         "usage": { "completion_tokens": 2 },
                     });
@@ -452,6 +447,20 @@ fn join_with_a_model(pool: &mut Pool, machine: &str) -> (Arc<AtomicU32>, PathBuf
                 }
                 write!(socket, "HTTP/1.1 {code} It\r\n\r\n{answer}").unwrap();
             });
+        }
+    };
+    thread::spawn(move || {
+        for known in 0..usize::MAX {
+            let line = loop {
+                let text = fs::read_to_string(&at).unwrap_or_default();
+                match text.split_inclusive('\n').nth(known).filter(|line| line.ends_with('\n')) {
+                    Some(line) => break line.trim().to_owned(),
+                    None => thread::sleep(Duration::from_millis(10)),
+                }
+            };
+            let (port, model) = line.split_once(' ').unwrap();
+            let (listen, port, model) = (listen.clone(), port.parse().unwrap(), model.to_owned());
+            thread::spawn(move || listen(port, model));
         }
     });
     (most, told, left)
@@ -595,6 +604,58 @@ fn answers_as_the_openai_api_at_one_address() {
     assert!(!cfg!(target_os = "linux") || inside(&work) >= 2);
     pool.kill("a");
     nothing_is_left(&work);
+}
+
+#[cfg(unix)]
+#[test]
+fn answers_for_several_models_with_one_machine() {
+    let mut pool = Pool::with(&["a"]);
+    let (_, told, _) = join_with_a_model(&mut pool, "a");
+    fs::write(pool.folder.join("here/other.gguf"), "another model").unwrap();
+    let serve = ["answer", "model.gguf", "other.gguf", "--listen", "127.0.0.1:0"];
+    let mut serve = pool.command("owner", &serve).stdout(Stdio::piped()).spawn().unwrap();
+    let mut said = String::new();
+    BufReader::new(serve.stdout.take().unwrap()).read_line(&mut said).unwrap();
+    pool.programs.push(("answer".into(), serve));
+    let address = said.trim().strip_prefix("answering at http://").unwrap();
+    let address = address.strip_suffix("/v1").unwrap().to_owned();
+    let ask = |model: &str| {
+        let mut socket = TcpStream::connect(&address).unwrap();
+        let body = format!(
+            r#"{{"model":"{model}","messages":[{{"role":"user","content":"question 1"}}]}}"#
+        );
+        write!(
+            socket,
+            "POST /v1/chat/completions HTTP/1.1\r\nConnection: close\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut answer = String::new();
+        socket.read_to_string(&mut answer).unwrap();
+        answer
+    };
+    let opened = || fs::read_to_string(&told).unwrap().lines().count();
+    assert_eq!(opened(), 2);
+    // The one that was opened last is there, and the other is opened once for all of its own.
+    for (model, file, times) in [("other", "other", 2), ("model.gguf", "model", 3)] {
+        for _ in 0..5 {
+            let answer = ask(model);
+            assert!(answer.contains(&format!("{file}.gguf")), "{answer}");
+        }
+        assert_eq!(opened(), times);
+    }
+    assert!(ask("neither").starts_with("HTTP/1.1 404"));
+    // Both are asked without a pause, and both are answered.
+    let (ask, end) = (&ask, Instant::now() + Duration::from_secs(2));
+    let count =
+        |model| (0..).take_while(move |_| Instant::now() < end && ask(model).contains(model));
+    let counts = thread::scope(|scope| {
+        let all = ["model", "other"]
+            .map(|model| [(); 4].map(|()| scope.spawn(move || count(model).count())));
+        all.map(|some| some.map(|one| one.join().unwrap()).iter().sum::<usize>())
+    });
+    assert!(counts.iter().all(|count| *count > 4), "{counts:?}");
 }
 
 /// With a program that says what Blender would, because CI has none.

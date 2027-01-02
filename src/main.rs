@@ -93,8 +93,9 @@ enum Command {
     Ask(Ask),
     /// Answer as the OpenAI API does, at one address, with a model on every machine that has llama.cpp
     Answer {
-        /// The model, in GGUF
-        model: PathBuf,
+        /// The models, in GGUF. A machine has one open at a time
+        #[arg(required = true, value_name = "MODEL")]
+        models: Vec<PathBuf>,
         /// Where to listen. Outside of this machine it needs a key, in SOBRAS_API_KEY
         #[arg(long, default_value = "127.0.0.1:8080")]
         listen: SocketAddr,
@@ -414,14 +415,14 @@ fn run(cli: Cli) -> Result<bool> {
         Command::Ask(Ask { model, questions, tokens, at_once, on, retries }) => {
             let at_once = at_once.max(1);
             let items = model::read(&questions, tokens)?;
-            let whole = false;
-            let questions = Questions { model, items, at_once, hosts: on, retries, whole };
+            let (whole, open) = (false, false);
+            let questions = Questions { model, items, at_once, hosts: on, retries, whole, open };
             return submit::run(Arc::new(line()?), model::order(questions)?);
         }
-        Command::Answer { model, listen, at_once, on } => {
+        Command::Answer { models, listen, at_once, on } => {
             let key = std::env::var("SOBRAS_API_KEY").ok().filter(|key| !key.is_empty());
             let at_once = at_once.max(1);
-            answer::serve(Arc::new(line()?), Address { listen, key, model, at_once, hosts: on })?;
+            answer::serve(Arc::new(line()?), Address { listen, key, models, at_once, hosts: on })?;
         }
         Command::Model { model, at_once, whole } => {
             model::work(&model, at_once, whole == "true")?;

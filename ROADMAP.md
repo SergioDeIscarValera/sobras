@@ -26,7 +26,7 @@ done without the machines of the pool, so that their time goes to measure.
 
 | | Without them | With them |
 |---|---|---|
-| 5. Many requests | Several models at one address, conversations that go back to their machine | The round to spend less, and a burst over the network |
+| 5. Many requests | Conversations that go back to their machine, two models in one card | The round to spend less, and a burst over the network |
 | 4. Training | Steps, checkpoints, care of the card | A whole distillation through the pool |
 | 6. Large models | The encrypted channel, the plan of layers, two agents on one machine | Tokens per second, by cable and by wifi |
 | **v0.1.0** | The first release, with all of the above | Installed from nothing on each system |
@@ -196,7 +196,12 @@ One address, compatible with the OpenAI API, in front of every machine.
 - [x] llama.cpp opened and closed on each machine, with as much context as fits its card
 - [x] One address, which gives each request to the fastest machine that has room
 - [x] Batch jobs over thousands of prompts
-- [ ] Several models at one address, each request to a machine that has it in memory
+- [x] Several models at one address, each request to a machine that has it in memory. With
+      two on a single machine, asked without a pause, both were answered: 72 tokens a second
+      between them, and from 65 to 76 with one alone. The one that waited its turn took up
+      to 49 s
+- [ ] Two small models open in the same card, if they fit, so that none waits. Today one takes
+      all the memory for its context. With less of it, one of 1.7B opened in 5.6 s and not 10.9
 - [ ] A conversation goes back to the machine that has it in memory, unless another one
       would end before
 - [x] Answers that come word by word

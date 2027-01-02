@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::Result;
 use crate::form::{self, Field};
-use crate::layers;
+use crate::layers::{self, Who};
 use crate::line::{Line, surprise};
 use crate::model::{self, Asked, CHAT, Engine, HELLO, IMAGE, Questions, SPEECH, WORDS};
 use crate::protocol::{Outcome, Part, Printed, Reply, Request};
@@ -163,13 +163,21 @@ impl Opens {
     fn attend(&self, asked: &Receiver<Ask>, hello: Sender<Heard>, turn: Sender<()>) -> Result<()> {
         let (mut hello, mut turn) = (Some(hello), Some(turn));
         loop {
-            let team = match self.engine {
+            let who = match self.engine {
                 Engine::Llama => layers::place(&self.line, &self.path, &self.hosts)?,
-                Engine::Sd => Vec::new(),
+                Engine::Sd => Who::Each(self.hosts.clone()),
+            };
+            let (team, hosts) = match who {
+                Who::Team(team) => (team, self.hosts.clone()),
+                Who::Each(hosts) => (Vec::new(), hosts),
             };
             let alone = team.is_empty();
             // One question for each machine, so that they open the model before anybody waits.
-            let count = if alone { self.count } else { team.len() };
+            let count = match hosts.len() {
+                _ if !alone => team.len(),
+                0 => self.count,
+                some => self.count.min(some),
+            };
             let question = Asked { path: HELLO.into(), ..Asked::default() };
             let question = serde_json::to_string(&question)?;
             let mut order = model::order(Questions {
@@ -177,7 +185,7 @@ impl Opens {
                 engine: self.engine,
                 items: (0..count).map(|_| &question).collect(),
                 at_once: self.at_once,
-                hosts: self.hosts.clone(),
+                hosts,
                 retries: 2,
                 keep: None,
                 whole: true,

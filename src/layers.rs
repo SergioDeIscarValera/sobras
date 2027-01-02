@@ -63,13 +63,17 @@ pub struct Weighed {
     pub memory_speed: f64,
     /// Seconds to go to each of the others and back.
     pub trips: Vec<f64>,
+    /// The MiB that are free where it keeps the files of the jobs, and its largest file there.
+    pub disk: u64,
+    pub largest: u64,
 }
 
 /// What a model takes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Load {
-    /// The MiB of its files.
+    /// The MiB of its files, and of the largest one.
     pub size: u64,
+    pub largest: u64,
     /// The part of them that is read for each token. Of one with experts it is small.
     pub active: f64,
 }
@@ -111,6 +115,18 @@ impl Load {
         fits.then_some(seconds)
     }
 
+    /// Whether this one may have the files, and answer.
+    fn leads(&self, one: &Weighed) -> bool {
+        // One of that size is this one, or nearly always.
+        let has = self.largest > 0 && one.largest == self.largest;
+        !one.build.is_empty() && (has || self.size + SPARE <= one.disk)
+    }
+
+    /// Whether this one can open it with nobody else.
+    fn opens(&self, one: &Weighed) -> bool {
+        self.leads(one) && self.here(one, self.size).is_some()
+    }
+
     /// The best team with this one at the head.
     fn team(&self, all: &[Weighed], head: usize) -> Option<Team> {
         let lead = &all[head];
@@ -149,16 +165,14 @@ impl Load {
 
     /// Who opens it.
     pub fn plan(&self, all: &[Weighed]) -> Plan {
-        // One without llama.cpp can do nothing for it.
-        let has = |one: &Weighed| !one.build.is_empty();
-        if all.iter().any(|one| has(one) && one.card.saturating_sub(WORKING) >= self.size) {
+        if all.iter().any(|one| self.opens(one) && one.card.saturating_sub(WORKING) >= self.size) {
             return Plan::Fits;
         }
         let alone =
             all.iter().enumerate().filter_map(|(at, one)| Some((at, self.here(one, self.size)?)));
-        let alone = alone.filter(|(at, _)| has(&all[*at]));
+        let alone = alone.filter(|(at, _)| self.leads(&all[*at]));
         let alone = alone.min_by(|one, other| one.1.total_cmp(&other.1));
-        let heads = (0..all.len()).filter(|head| has(&all[*head]));
+        let heads = (0..all.len()).filter(|head| self.leads(&all[*head]));
         let teams = heads.filter_map(|head| self.team(all, head));
         let team = teams.min_by(|one, other| one.seconds.total_cmp(&other.seconds));
         match (alone, team) {
@@ -307,7 +321,8 @@ fn load(model: &Path) -> Result<Load> {
     let largest = files.iter().zip(&sizes).max_by_key(|(_, size)| **size);
     // Who opens it says better what is wrong with it.
     let active = largest.and_then(|(path, _)| active(path).ok()).unwrap_or(1.0);
-    Ok(Load { size: sizes.iter().sum::<u64>() >> 20, active })
+    let largest = sizes.iter().max().copied().unwrap_or(0) >> 20;
+    Ok(Load { size: sizes.iter().sum::<u64>() >> 20, largest, active })
 }
 
 /// The file of the program that lends a card, next to the server of llama.cpp.
@@ -420,6 +435,22 @@ fn trips(seat: usize, ports: &[u16]) -> Result<Vec<f64>> {
     Ok(trips)
 }
 
+/// The MiB that are free where the files of the jobs are, and those of the largest one.
+fn disk() -> Result<(u64, u64)> {
+    let files = home()?.join("files");
+    // Of two disks one inside the other, the files are in the one of the longest path.
+    let disks = sysinfo::Disks::new_with_refreshed_list()?;
+    let here = files.canonicalize().unwrap_or(files.clone());
+    let here = here.to_string_lossy();
+    let here = Path::new(here.trim_start_matches(r"\\?\"));
+    let mine = disks.iter().filter(|disk| here.starts_with(disk.mount_point()));
+    let mine = mine.max_by_key(|disk| disk.mount_point().as_os_str().len());
+    let sizes = fs::read_dir(&files).into_iter().flatten().flatten();
+    let largest = sizes.filter_map(|file| Some(file.metadata().ok()?.len())).max();
+    // Where nobody knows, it is tried.
+    Ok((mine.map_or(u64::MAX, |disk| disk.available_space()) >> 20, largest.unwrap_or(0) >> 20))
+}
+
 /// Says what this machine can lend, and how far the others are.
 pub fn weigh(build: String, cards: &str, free: Option<u64>) -> Result<()> {
     let (seat, ports) = seat().ok_or("it is not in a team")?;
@@ -427,6 +458,7 @@ pub fn weigh(build: String, cards: &str, free: Option<u64>) -> Result<()> {
     // Not at the same time: it would make the trips longer.
     let speeds = speeds(cards)?;
     let memory = Memory::new().map_or(0, |mut memory| memory.read().1 >> 20);
+    let (disk, largest) = disk()?;
     let weighed = Weighed {
         build,
         card: free.unwrap_or(0),
@@ -435,6 +467,8 @@ pub fn weigh(build: String, cards: &str, free: Option<u64>) -> Result<()> {
         card_speed: speeds.card,
         memory_speed: speeds.memory,
         trips,
+        disk,
+        largest,
     };
     println!("{}", serde_json::to_string(&weighed)?);
     Ok(())
@@ -468,9 +502,16 @@ fn ask_all(line: &Line, hosts: &[String]) -> Result<Vec<(Key, String, Weighed)>>
     Ok(all.map(|((_, weighed), (key, machine))| (key, machine.host, weighed)).collect())
 }
 
-/// Says who has to open a model: nobody in particular, or a team with the one that answers
-/// at its head.
-pub fn place(line: &Line, model: &Path, hosts: &[String]) -> Result<Vec<Key>> {
+/// Who has to open a model.
+pub enum Who {
+    /// Each one on its own: these, or any if it says none.
+    Each(Vec<String>),
+    /// All of these together, with the one that answers at their head.
+    Team(Vec<Key>),
+}
+
+/// Says who has to open a model, of these machines or of any if there are none.
+pub fn place(line: &Line, model: &Path, hosts: &[String]) -> Result<Who> {
     let mut tries = 0;
     let able = loop {
         tries += 1;
@@ -485,15 +526,15 @@ pub fn place(line: &Line, model: &Path, hosts: &[String]) -> Result<Vec<Key>> {
         }
     };
     if able.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Who::Each(hosts.to_vec()));
     }
     let all: Vec<Weighed> = able.iter().map(|(.., weighed)| weighed.clone()).collect();
     let load = load(model)?;
     let name = |at: &usize| able[*at].1.as_str();
     let speed = |seconds: f64| format!("{:.1} tokens a second", 1.0 / seconds);
-    let about = model.file_name().unwrap_or_default().to_string_lossy();
+    let called = model.file_name().unwrap_or_default().to_string_lossy();
     let about =
-        format!("{about} takes {:.1} GiB, and no card has room for it", load.size as f64 / 1024.0);
+        format!("{called} takes {:.1} GiB, and no card has room for it", load.size as f64 / 1024.0);
     let plan = load.plan(&all);
     match &plan {
         Plan::Fits => {}
@@ -522,10 +563,19 @@ pub fn place(line: &Line, model: &Path, hosts: &[String]) -> Result<Vec<Key>> {
             eprintln!("{about}, nor all together: they lend {:.1} GiB", lent as f64 / 1024.0);
         }
     }
-    Ok(match plan {
-        Plan::Together(team, _) => team.seats.iter().map(|at| able[*at].0).collect(),
-        _ => Vec::new(),
-    })
+    if let Plan::Together(team, _) = plan {
+        return Ok(Who::Team(team.seats.iter().map(|at| able[*at].0).collect()));
+    }
+    let (can, cannot): (Vec<_>, Vec<_>) = able.iter().partition(|(.., one)| load.opens(one));
+    if can.is_empty() || cannot.is_empty() {
+        return Ok(Who::Each(hosts.to_vec()));
+    }
+    let names = |all: Vec<&(Key, String, Weighed)>| -> Vec<String> {
+        all.into_iter().map(|(_, host, _)| host.clone()).collect()
+    };
+    let without = names(cannot).join(", ");
+    eprintln!("{called} goes without {without}: not enough memory or disk");
+    Ok(Who::Each(names(can)))
 }
 
 #[cfg(test)]
@@ -542,10 +592,12 @@ mod tests {
             card_speed: 250.0,
             memory_speed: 50.0,
             trips: trips.to_vec(),
+            disk: 100_000,
+            largest: 0,
         }
     }
 
-    const DENSE: Load = Load { size: 19_000, active: 1.0 };
+    const DENSE: Load = Load { size: 19_000, largest: 19_000, active: 1.0 };
 
     #[test]
     fn layers_go_to_as_many_cards_as_it_takes() {
@@ -586,6 +638,20 @@ mod tests {
     }
 
     #[test]
+    fn only_who_has_disk_for_it_gets_it() {
+        let small = |disk, largest| Weighed { disk, largest, ..laptop(7_600, &[0.0005; 2]) };
+        let all = [small(8_000, 1_800), small(8_000, 19_000), small(50_000, 0)];
+        assert_eq!(all.each_ref().map(|one| DENSE.opens(one)), [false, true, true]);
+        // It may lend its card all the same.
+        let Plan::Together(team, _) = (Load { size: 11_000, ..DENSE }).plan(&all[..2]) else {
+            panic!()
+        };
+        assert_eq!(team.seats, [1, 0]);
+        let short = Weighed { memory: 9_000, ..small(50_000, 0) };
+        assert!(!DENSE.opens(&short));
+    }
+
+    #[test]
     fn two_versions_are_not_mixed() {
         let near = |build: &str| Weighed { build: build.into(), ..laptop(7_600, &[0.0005; 3]) };
         let plan = (Load { size: 11_000, ..DENSE }).plan(&[near("1"), near("2"), near("1")]);
@@ -620,6 +686,6 @@ mod tests {
         assert_eq!(active(&path).unwrap(), 2.5 / 4.0);
         fs::write(&path, &file[..60]).unwrap();
         assert!(active(&path).is_err());
-        assert_eq!(load(&path).unwrap(), Load { size: 0, active: 1.0 });
+        assert_eq!(load(&path).unwrap(), Load { size: 0, largest: 0, active: 1.0 });
     }
 }

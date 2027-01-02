@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use crate::Result;
 use crate::form::{self, Field};
 use crate::line::{Line, surprise};
-use crate::model::{self, Asked, CHAT, HELLO, Questions, SPEECH};
+use crate::model::{self, Asked, CHAT, Engine, HELLO, IMAGE, Questions, SPEECH, WORDS};
 use crate::protocol::{Outcome, Part, Printed, Reply, Request};
 use crate::submit::{self, News};
 use crate::trail::Trail;
@@ -33,14 +33,15 @@ const LARGEST_LOAD: usize = 16 << 20;
 const MOST_CALLS: usize = 1024;
 const JSON: &str = "application/json";
 const NO_MODEL: &str = "there is no model with that name: see /v1/models";
-const WORDS: &str = "/v1/completions";
 const HEARD: &str = "/v1/audio/transcriptions";
+/// Changes to an image.
+const EDITS: &str = "/v1/images/edits";
 
 pub struct Address {
     pub listen: SocketAddr,
     /// What whoever asks has to know, if not everybody may.
     pub key: Option<String>,
-    pub models: Vec<PathBuf>,
+    pub models: Vec<(PathBuf, Engine)>,
     pub at_once: usize,
     pub hosts: Vec<String>,
 }
@@ -59,9 +60,10 @@ pub fn serve(line: Arc<Line>, address: Address) -> Result<()> {
     let count = here.count().max(1);
 
     let (broken, breaks) = channel();
-    let sizes = address.models.iter().map(|path| model::share(path)).collect::<Result<Vec<_>>>()?;
+    let sizes =
+        address.models.iter().map(|(path, _)| model::share(path)).collect::<Result<Vec<_>>>()?;
     let (mut models, mut opened) = (Vec::<Model>::new(), Vec::new());
-    for (place, path) in address.models.into_iter().enumerate() {
+    for (place, (path, engine)) in address.models.into_iter().enumerate() {
         // A folder may have a point in its name.
         let name = if path.is_dir() { path.file_name() } else { path.file_stem() };
         let name = name.unwrap_or_default().to_string_lossy().into_owned();
@@ -73,6 +75,7 @@ pub fn serve(line: Arc<Line>, address: Address) -> Result<()> {
         let hello = serde_json::to_string(&hello)?;
         let order = model::order(Questions {
             model: path,
+            engine,
             items: (0..count).map(|_| &hello).collect(),
             at_once: address.at_once,
             hosts: address.hosts.clone(),
@@ -393,7 +396,7 @@ impl Desk {
                 let data: Vec<_> = self.models.iter().map(tell_of).collect();
                 tell(json!({ "object": "list", "data": data }))
             }
-            ("POST", CHAT | WORDS | SPEECH) => {
+            ("POST", CHAT | WORDS | SPEECH | IMAGE) => {
                 // A web page that somebody visits cannot say this without permission.
                 if !kind.to_ascii_lowercase().starts_with(JSON) {
                     return refuse(415, "the body has to be application/json");
@@ -408,12 +411,12 @@ impl Desk {
                 let usage = body["stream_options"]["include_usage"] == true;
                 let asked = Asked { path: path.into(), body, file: None };
                 let heard = model.ask(&asked, trail, caller.try_clone()?)?;
-                if stream && path != SPEECH {
+                if stream && [CHAT, WORDS].contains(&path) {
                     return Ok(Said::Comes { heard, usage });
                 }
                 Ok(Said::All(whole(heard)))
             }
-            ("POST", HEARD) => {
+            ("POST", HEARD | EDITS) => {
                 // A web page can send a form without permission, but then it says whose it is.
                 if call.heads.contains_key("origin") {
                     return refuse(403, "a web page cannot ask this");
@@ -426,7 +429,7 @@ impl Desk {
                     str::from_utf8(field.value).ok()
                 };
                 if field("stream") == Some("true") {
-                    return refuse(400, "what is heard comes all at once: ask it without stream");
+                    return refuse(400, "this comes all at once: ask it without stream");
                 }
                 let Some(model) = self.model(field("model")) else {
                     return refuse(404, NO_MODEL);
@@ -436,7 +439,7 @@ impl Desk {
                 let heard = model.ask(&asked, Trail::default(), caller.try_clone()?)?;
                 Ok(Said::All(whole(heard)))
             }
-            (_, "/health" | "/v1/models" | CHAT | WORDS | SPEECH | HEARD) => {
+            (_, "/health" | "/v1/models" | CHAT | WORDS | SPEECH | HEARD | IMAGE | EDITS) => {
                 refuse(405, "that is asked in another way")
             }
             _ => refuse(404, "there is nothing here: ask /v1/chat/completions"),

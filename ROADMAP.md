@@ -216,7 +216,8 @@ One address, compatible with the OpenAI API, in front of every machine.
   - [ ] Sound into text. Done for what fits in one question. A long one is cut where there is silence, and shared out: an hour of
         sound is small and takes long
   - [ ] Text into speech. Done, and a long one is still to be shared out by sentences
-  - [ ] Text into images, and changes to an image, with stable-diffusion.cpp
+  - [x] Text into images, and changes to an image, with stable-diffusion.cpp. In one machine,
+        94 % of the images a second that its server makes when it is asked by hand
 
 **Closes at** 80 % efficiency on a batch job. Reached: 97 % with three graphics cards, of
 NVIDIA and AMD, on Linux and Windows. They answered 1900 questions in 92.8 s, 20.5 a second,
@@ -243,8 +244,8 @@ its builds for Linux.
 - [ ] The same address as milestone 5
 - [ ] Every kind here too: a large model that reads images and sound, a large one that makes
       images, and one that speaks. What makes images comes in parts that work one after another,
-      so it may be enough to put each part on a machine, and no layer has to be cut. Nobody has
-      tried it here yet. For each kind, it says what was gained, or that it is not worth it
+      so it may be enough to put each part on a machine, and no layer has to be cut. Its engine
+      can also use the card of another machine. Nobody has tried it here yet. For each kind, it says what was gained, or that it is not worth it
 
 **Closes when** a model of about 20 GB, that fits on no single card of the pool, answers
 faster than the best machine does alone with part of it in its ordinary memory. If it

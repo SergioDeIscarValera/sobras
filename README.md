@@ -64,6 +64,10 @@ asks for one at a time.
   firewall closes it in one of the two, the other is enough. A machine that is far gets
   them by several connections at once. What came of a file before its job ended waits ten
   minutes for the next one that wants it.
+- Machines of the same house call each other by its network, though the pool was joined
+  through a VPN. Nobody has to say it: the coordinator sees that their addresses are alike,
+  and if that way fails they use the other. For the way to the coordinator, `sobras serve`
+  has to listen in all its networks, as it does unless told otherwise.
 - Files stay for other jobs in a fourth of the free disk, from 10 to 200 GB. Past that the
   oldest ones go. `sobras join --room` says another limit, in GB.
 - What travels between machines is packed with zstd if that makes it smaller.

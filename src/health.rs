@@ -11,6 +11,8 @@ const FIELDS: &str = "name,enforced.power.limit,power.default_limit,power.max_li
     utilization.gpu,temperature.gpu,clocks_throttle_reasons.active";
 /// It takes under a second, or several if the driver was asleep.
 const PATIENCE: Duration = Duration::from_secs(30);
+/// For what is asked while the machine joins, which can do without it.
+const HURRY: Duration = Duration::from_secs(5);
 /// Under this part of the power that it should have, something is wrong. A laptop may take
 /// some from its card for the processor.
 const WEAK: f64 = 0.6;
@@ -35,15 +37,7 @@ pub enum Trouble {
 
 /// What is wrong with the cards, and how to say it. None if there is no such card.
 pub fn look() -> Option<Vec<(Trouble, String)>> {
-    let mut command = Command::new(PROGRAM);
-    command.args([&format!("--query-gpu={FIELDS}"), "--format=csv,noheader,nounits"]);
-    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-    }
-    let (well, text) = answer(command.spawn().ok()?)?;
+    let (well, text) = answer(ask(FIELDS)?, PATIENCE)?;
     if well {
         return Some(text.lines().flat_map(judge).collect());
     }
@@ -52,14 +46,41 @@ pub fn look() -> Option<Vec<(Trouble, String)>> {
     broken.then(|| vec![(Trouble::Driver, why.into())])
 }
 
+/// Whether the cards calculate by themselves in bf16. PyTorch does it in the others too, with
+/// more steps, and does not round the same. If they differ nothing is said.
+pub fn bf16() -> Option<bool> {
+    let (well, text) = answer(ask("compute_cap")?, HURRY)?;
+    let each: Vec<bool> = text.lines().map(knows_bf16).collect::<Option<_>>()?;
+    let first = *each.first().filter(|_| well)?;
+    each.iter().all(|one| *one == first).then_some(first)
+}
+
+/// By the generation of a card of NVIDIA: those of 2020 were the first.
+fn knows_bf16(generation: &str) -> Option<bool> {
+    let (whole, _) = generation.trim().split_once('.')?;
+    Some(whole.parse::<u32>().ok()? >= 8)
+}
+
+fn ask(fields: &str) -> Option<Child> {
+    let mut command = Command::new(PROGRAM);
+    command.args([&format!("--query-gpu={fields}"), "--format=csv,noheader,nounits"]);
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    command.spawn().ok()
+}
+
 /// What a program prints, and whether it ended well. If it does not end, it said nothing.
-fn answer(mut child: Child) -> Option<(bool, String)> {
+fn answer(mut child: Child, patience: Duration) -> Option<(bool, String)> {
     let start = Instant::now();
     // It is so little that it never fills the pipe.
     let well = loop {
         match child.try_wait().ok()? {
             Some(status) => break status.success(),
-            None if start.elapsed() < PATIENCE => thread::sleep(Duration::from_millis(50)),
+            None if start.elapsed() < patience => thread::sleep(Duration::from_millis(50)),
             None => {
                 let _ = child.kill();
                 return Some((false, String::new()));
@@ -125,10 +146,16 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn the_cards_that_know_bf16_are_told_by_their_generation() {
+        let known = ["8.9", " 12.0\r", "7.5", "[N/A]", ""].map(knows_bf16);
+        assert_eq!(known, [Some(true), Some(true), Some(false), None, None]);
+    }
+
+    #[test]
     fn what_it_says_is_read_also_if_it_fails() {
         let run = |script: &str| {
             let mut command = Command::new("sh");
-            answer(command.args(["-c", script]).stdout(Stdio::piped()).spawn().unwrap())
+            answer(command.args(["-c", script]).stdout(Stdio::piped()).spawn().unwrap(), PATIENCE)
         };
         assert_eq!(run("echo fine"), Some((true, "fine\n".into())));
         assert_eq!(run("echo mismatch; exit 18"), Some((false, "mismatch\n".into())));

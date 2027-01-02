@@ -9,6 +9,7 @@ use crate::id::{Hash, Key};
 use crate::items::{Items, WORDS, words};
 use crate::need::Need;
 use crate::plan::{self, Hand, Move};
+use crate::programs::BLENDER;
 use crate::protocol::{
     Finished, Job, Left, Machine, Outcome, Part, Piece, PieceId, Printed, Program, Said,
 };
@@ -1000,6 +1001,40 @@ impl Board {
         if before != Some(known) {
             work.needs.insert(key, known);
             self.resize(key, number);
+            if known.card && !before.is_some_and(|before| before.card) {
+                self.compare_cards(number);
+            }
+        }
+    }
+
+    /// Tells once if the pieces of a job are in cards that do not round the same: two runs of a
+    /// training that are to be compared could differ for that.
+    fn compare_cards(&mut self, number: u64) {
+        let Some(work) = self.jobs.get_mut(&number) else { return };
+        let blender = work.job.program.as_ref().is_some_and(|program| program.name == BLENDER);
+        // What stays open answers questions, or calculates with whole numbers.
+        if work.job.warm || blender {
+            return;
+        }
+        let of = |own: bool| {
+            let cards = work.needs.iter().filter(|(_, need)| need.card);
+            let hosts = cards.filter_map(|(key, _)| self.seats.get(key)).map(|seat| &seat.machine);
+            let mut hosts: Vec<&str> = hosts
+                .filter(|machine| machine.bf16 == Some(own))
+                .map(|machine| &machine.host[..])
+                .collect();
+            hosts.sort_unstable();
+            hosts.join(" and ")
+        };
+        let (with, without) = (of(true), of(false));
+        if !with.is_empty() && !without.is_empty() {
+            let note = format!(
+                "the cards of {with} calculate in bf16 and those of {without} only imitate it: \
+                 compare the trainings of one kind, or use --on"
+            );
+            if work.noted.insert("bf16".into()) {
+                work.notes.push(note);
+            }
         }
     }
 
@@ -1864,7 +1899,17 @@ mod tests {
 
     fn machine(host: &str, os: &str) -> Machine {
         let (host, os, programs) = (host.into(), os.into(), BTreeMap::new());
-        Machine { host, os, threads: 8, run: 1, programs, port: 0, memory: 16 << 30, near: None }
+        Machine {
+            host,
+            os,
+            threads: 8,
+            run: 1,
+            programs,
+            port: 0,
+            memory: 16 << 30,
+            near: None,
+            bf16: None,
+        }
     }
 
     fn job(items: usize, threads: Option<usize>) -> Job {
@@ -2693,6 +2738,28 @@ mod tests {
         board.done(B, again, ended(0));
         let finished = results(&mut board, number, now);
         assert_eq!((finished.last().unwrap().index, finished.last().unwrap().tries), (8, 1));
+    }
+
+    #[test]
+    fn cards_that_do_not_round_the_same_are_told_once() {
+        let notes = |bf16: [Option<bool>; 2], warm| {
+            let (mut board, now) = pair();
+            for (key, bf16) in [A, B].into_iter().zip(bf16) {
+                board.seats.get_mut(&key).unwrap().machine.bf16 = bf16;
+            }
+            let number = board.submit(Job { warm, ..job(4, None) }, now);
+            for key in [A, B, A] {
+                board.need(key, number, Need { card: true, ..Need::default() });
+            }
+            (board.notes(number), board.notes(number).len())
+        };
+        let (told, again) = notes([Some(true), Some(false)], false);
+        assert!(told.len() == 1 && told[0].starts_with("the cards of a calculate"), "{told:?}");
+        assert_eq!(again, 0);
+        for (bf16, warm) in [([Some(true); 2], false), ([Some(true), None], false)] {
+            assert!(notes(bf16, warm).0.is_empty());
+        }
+        assert!(notes([Some(true), Some(false)], true).0.is_empty());
     }
 
     #[test]

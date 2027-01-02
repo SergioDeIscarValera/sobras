@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/) and the versi
 
 - `sobras serve`, `join`, `machines`, `approve` and `revoke` make a pool of machines that know each other by key.
 - `sobras run` spreads a command over the pool, once for each item, and brings back what it prints and the files it makes. Machines may die in the middle.
-- Each machine sees the threads and the memory that the pieces of a job use, and does as many at once as fit. If memory runs out it stops some, and they are done again later. `--threads` says it by hand, and `--alone` asks for one at a time.
+- Each machine sees the threads and the memory that the pieces of a job use, and does as many at once as fit. If memory runs out it stops some, and they are done again later. A model that does not fit for a moment is opened again in that machine a minute later. `--threads` says it by hand, and `--alone` asks for one at a time.
 - What travels between machines is packed with zstd, chunk by chunk, if that makes it smaller.
 - Machines give each other the parts of a large file, instead of all asking the coordinator for all of it.
 - A large file reaches a machine that is far by several connections at once. If its job ends half way, the next one that wants it goes on from there.

@@ -262,11 +262,13 @@ machines alone and then in all of them, by the same address:
 | Text into speech | 1.7 | 4.5 |
 
 Speech is the one that is wrong, for two reasons. The fastest card gave no answer, because its
-machine ran out of memory, and nobody knows yet what took it. And its engine says one text
-at a time, whatever it is told: the pool took the time of the last of a line for what a lone one
-takes, and gave too few to the fast machines. That is corrected, and only simulated: with 16 texts
-at once in three machines that work so, from 73 to 98 % of the most that they can, and with 6
-from 88 to 96 %.
+machine had no memory left for a moment, its server was stopped, and it was left out of all the
+job. What took it is not known. Now it has to lack for 3 s, only the ordinary memory counts on
+Windows and not that of the card, and the machine tries again after a minute. And its engine
+says one text at a time, whatever it is told: the pool took the time of the last of a line for
+what a lone one takes, and gave too few to the fast machines. That is corrected, and only
+simulated: with 16 texts at once in three machines that work so, from 73 to 98 % of the most
+that they can, and with 6 from 88 to 96 %.
 
 What is left is to know it better. A GTX 1660 Ti gives 1124 tokens a second in the
 benchmark of llama.cpp, and from 590 to 700 in its server. The benchmark does not count the

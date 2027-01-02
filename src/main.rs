@@ -70,7 +70,7 @@ enum Command {
         #[arg(long, value_name = "NAME=PATH", value_parser = programs::named)]
         program: Vec<(String, PathBuf)>,
         /// Disk for the files of the jobs, in GB. If it is not said, a fourth of what is free,
-        /// from 10 to 200
+        /// from 10 to 200, and never more than half
         #[arg(long)]
         room: Option<u64>,
     },

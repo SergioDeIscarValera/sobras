@@ -68,8 +68,8 @@ asks for one at a time.
   through a VPN. Nobody has to say it: the coordinator sees that their addresses are alike,
   and if that way fails they use the other. For the way to the coordinator, `sobras serve`
   has to listen in all its networks, as it does unless told otherwise.
-- Files stay for other jobs in a fourth of the free disk, from 10 to 200 GB. Past that the
-  oldest ones go. `sobras join --room` says another limit, in GB.
+- Files stay for other jobs in a fourth of the free disk, from 10 to 200 GB and never more
+  than half. Past that the oldest ones go. `sobras join --room` says another limit, in GB.
 - What travels between machines is packed with zstd if that makes it smaller.
 - Work runs behind the programs of whoever uses the machine, and none starts on
   battery. `sobras join --when-idle` also waits for the keyboard to rest.

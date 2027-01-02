@@ -178,11 +178,15 @@ pub fn free(folder: &Path) -> Option<u64> {
 }
 
 /// The disk for the files of the jobs if nobody says it: a part of what is free, with those
-/// that are there already. A single model may take 10 GB.
+/// that are there already. A single model may take 10 GB, but a disk is never filled for one.
 pub fn usual_room(folder: &Path) -> u64 {
     let sizes = fs::read_dir(folder).into_iter().flatten().flatten();
     let used: u64 = sizes.filter_map(|file| Some(file.metadata().ok()?.len())).sum();
-    (free(folder).unwrap_or(0).saturating_add(used) / 4).clamp(LEAST_ROOM, MOST_ROOM)
+    part(free(folder).unwrap_or(0).saturating_add(used))
+}
+
+fn part(all: u64) -> u64 {
+    (all / 4).clamp(LEAST_ROOM, MOST_ROOM).min(all / 2)
 }
 
 impl Store {
@@ -363,7 +367,9 @@ mod tests {
         let folder = Folder::new();
         assert!(free(&folder.0).is_some_and(|free| free > 0));
         let room = usual_room(&folder.0.join("nothing/yet"));
-        assert!((LEAST_ROOM..=MOST_ROOM).contains(&room), "{room}");
+        assert!((1..=MOST_ROOM).contains(&room), "{room}");
+        let parts = [6, 30, 100, 4000].map(|all| part(all * 1_000_000_000) / 1_000_000_000);
+        assert_eq!(parts, [3, 10, 25, 200]);
     }
 
     #[test]

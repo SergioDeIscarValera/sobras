@@ -204,6 +204,7 @@ pub fn run(line: Arc<Line>, shot: Shot) -> Result<bool> {
         checkpoint: Vec::new(),
         follow: false,
         lanes: 0,
+        team: Vec::new(),
         open: false,
     };
     let scene = match here.get(&version) {

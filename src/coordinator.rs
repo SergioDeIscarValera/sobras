@@ -18,6 +18,7 @@ use crate::channel::{Channel, Host};
 use crate::id::Key;
 use crate::identity::Identity;
 use crate::line::is_silence;
+use crate::link::Ring;
 use crate::protocol::{Listed, Machine, PieceId, Reply, Request, Role};
 use crate::share::PART;
 use crate::store::{Blob, Store};
@@ -309,6 +310,19 @@ impl Coordinator {
                 let board = self.board();
                 Reply::Inputs(board.inputs(job).ok_or(NO_JOB)?.clone())
             }
+            Request::Team(job) => {
+                let team = self.board().team(job, &[peer]).ok_or(NO_JOB)?;
+                Reply::Team(self.swarm().team(&team).ok_or("one of the team is not here")?)
+            }
+            Request::Ring { key, way, failed } => {
+                self.board().team(way.job, &[peer, key]).ok_or(NO_JOB)?;
+                let mut swarm = self.swarm();
+                let mate = swarm.team(&[peer]).and_then(|mut mates| mates.pop());
+                swarm.ring(key, Ring { mate: mate.ok_or("join first")?, way, failed });
+                drop(swarm);
+                self.news.notify_all();
+                Reply::Ok
+            }
             Request::Slow(why) => {
                 self.board().slow(peer, why);
                 Reply::Ok
@@ -390,12 +404,16 @@ impl Coordinator {
         loop {
             let drop = board.unwanted(peer, holding);
             let pieces = if paused { Vec::new() } else { board.fill(peer, trip, Instant::now()) };
-            let calls = self.swarm().calls(peer);
+            let (calls, rings) = {
+                let mut swarm = self.swarm();
+                (swarm.calls(peer), swarm.rings(peer))
+            };
             let left = PATIENCE.saturating_sub(start.elapsed());
             let over: Vec<u64> = waits.iter().copied().filter(|job| !board.has(*job)).collect();
-            let some = !pieces.is_empty() || !drop.is_empty() || !calls.is_empty();
+            let called = !calls.is_empty() || !rings.is_empty();
+            let some = !pieces.is_empty() || !drop.is_empty() || called;
             if some || !over.is_empty() || left.is_zero() {
-                return Reply::Work { pieces, drop, over, calls };
+                return Reply::Work { pieces, drop, over, calls, rings };
             }
             board = self.news.wait_timeout(board, left).expect("the board is never left broken").0;
         }

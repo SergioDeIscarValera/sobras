@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::{Deserialize, Serialize};
 
 use crate::id::{Hash, Key};
+use crate::link::{Mate, Ring};
 use crate::share::parts;
 use crate::store::Blob;
 
@@ -28,12 +29,15 @@ pub struct Swarm {
     files: HashMap<Hash, Shared>,
     /// Whom each machine has to call, until it asks.
     calls: BTreeMap<Key, Vec<Neighbour>>,
+    /// The same, for the machines of a team.
+    rings: BTreeMap<Key, Vec<Ring>>,
 }
 
 impl Swarm {
     pub fn join(&mut self, key: Key, address: String) {
         self.addresses.insert(key, address);
         self.calls.remove(&key);
+        self.rings.remove(&key);
         // It may be another day, and the files gone.
         self.files.retain(|_, file| {
             file.who.remove(&key);
@@ -63,6 +67,21 @@ impl Swarm {
 
     pub fn calls(&mut self, key: Key) -> Vec<Neighbour> {
         self.calls.remove(&key).unwrap_or_default()
+    }
+
+    /// Where to call each machine of a team, if all of them are known.
+    pub fn team(&self, keys: &[Key]) -> Option<Vec<Mate>> {
+        let mate = |key: &Key| Some(Mate { key: *key, address: self.addresses.get(key)?.clone() });
+        keys.iter().map(mate).collect()
+    }
+
+    /// Notes what to tell a machine about a call that another cannot make.
+    pub fn ring(&mut self, key: Key, ring: Ring) {
+        self.rings.entry(key).or_default().push(ring);
+    }
+
+    pub fn rings(&mut self, key: Key) -> Vec<Ring> {
+        self.rings.remove(&key).unwrap_or_default()
     }
 
     /// Of the parts that a machine lacks, one that the fewest have been given:

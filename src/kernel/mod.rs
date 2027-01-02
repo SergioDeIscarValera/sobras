@@ -82,6 +82,7 @@ pub fn run(line: Arc<Line>, search: Search) -> Result<bool> {
         skip: Vec::new(),
         checkpoint: Vec::new(),
         follow: false,
+        team: Vec::new(),
         lanes: 0,
         open: false,
     };

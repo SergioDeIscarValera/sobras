@@ -127,8 +127,29 @@ impl ClientCertVerifier for Expect {
     signatures!();
 }
 
-trait Stream: Read + Write + Send {}
-impl<T: Read + Write + Send> Stream for T {}
+trait Stream: Read + Write + Send {
+    /// Says that nothing more will be written.
+    fn goodbye(&mut self);
+    /// The connection below.
+    fn socket(&self) -> &TcpStream;
+}
+
+macro_rules! streams {
+    ($($connection:ty),*) => {$(
+        impl Stream for StreamOwned<$connection, TcpStream> {
+            fn goodbye(&mut self) {
+                self.conn.send_close_notify();
+                let _ = self.flush();
+            }
+
+            fn socket(&self) -> &TcpStream {
+                &self.sock
+            }
+        }
+    )*};
+}
+
+streams!(ClientConnection, ServerConnection);
 
 pub struct Channel {
     stream: Box<dyn Stream>,
@@ -161,7 +182,7 @@ impl Host {
         }
         let peer = tls.peer_certificates().and_then(|public| key_of(public.first()?));
         let peer = peer.ok_or("the other side showed no key")?;
-        Channel::ready(&socket.try_clone()?, StreamOwned::new(tls, socket), peer)
+        Channel::ready(StreamOwned::new(tls, socket), peer)
     }
 }
 
@@ -203,13 +224,32 @@ impl Channel {
                 Error::new(error.kind(), text)
             })?;
         }
-        Self::ready(&socket.try_clone()?, StreamOwned::new(tls, socket), peer)
+        Self::ready(StreamOwned::new(tls, socket), peer)
     }
 
-    fn ready(socket: &TcpStream, stream: impl Stream + 'static, peer: Key) -> Result<Self> {
+    fn ready(stream: impl Stream + 'static, peer: Key) -> Result<Self> {
+        let socket = stream.socket();
         socket.set_read_timeout(Some(SILENCE))?;
         let near = socket.peer_addr()?.ip() == socket.local_addr()?.ip();
         Ok(Self { stream: Box::new(stream), peer, near })
+    }
+
+    /// From now on it may be silent for as long as it wants: what goes through it is of
+    /// others. Returns the connection, to cut it.
+    pub fn endless(&self) -> io::Result<TcpStream> {
+        let socket = self.stream.socket();
+        socket.set_read_timeout(None)?;
+        socket.set_write_timeout(None)?;
+        socket.try_clone()
+    }
+
+    /// The bytes as they are, for who speaks something else.
+    pub fn raw(&mut self) -> &mut (impl Read + Write + ?Sized) {
+        &mut self.stream
+    }
+
+    pub fn hang_up(&mut self) {
+        self.stream.goodbye();
     }
 
     pub fn send(&mut self, message: &impl Serialize) -> Result<()> {
@@ -383,6 +423,13 @@ mod tests {
         impl Read for Fake {
             fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
                 self.0.read(bytes)
+            }
+        }
+        impl Stream for Fake {
+            fn goodbye(&mut self) {}
+
+            fn socket(&self) -> &TcpStream {
+                unreachable!("nobody asks for it")
             }
         }
         impl Write for Fake {

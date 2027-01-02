@@ -209,8 +209,9 @@ in this way.
 
 Each machine needs the server of [llama.cpp](https://github.com/ggml-org/llama.cpp/releases),
 in the build for its card. For an NVIDIA one that is CUDA: an RTX 3050 Ti answered 18.1
-questions a second with it, and 13.6 with Vulkan. It says where it is, unless
-`llama-server` is in its PATH:
+questions a second with it, and 13.6 with Vulkan. The GTX ones are the other way round: a
+GTX 1660 Ti wrote 498 tokens a second with CUDA and 1124 with Vulkan. Each machine says where
+it is, unless `llama-server` is in its PATH:
 
 ```bash
 sobras join --program llama=/home/me/llama/llama-server
@@ -323,7 +324,7 @@ another, and each token goes to every machine and back.
 The machines have to be of the same version of llama.cpp, with the `ggml-rpc-server` that
 comes in its builds next to `llama-server`. They do nothing else for as long as the model is
 open. Each one keeps the layers that it was given, those of the last model only, so the next time
-they do not travel. If one goes away, the questions that were waiting end with an error, and the
+they do not travel. A machine without memory or disk for a model is left out of it. If one goes away, the questions that were waiting end with an error, and the
 others open the model again, if they can.
 
 The models stay in memory until you stop it. A machine that gets other work closes its

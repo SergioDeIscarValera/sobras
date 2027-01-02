@@ -138,6 +138,7 @@ pub fn order(questions: Questions) -> Result<Order> {
         checkpoint: Vec::new(),
         follow: false,
         lanes,
+        team: Vec::new(),
     })
 }
 

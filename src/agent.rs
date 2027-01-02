@@ -12,6 +12,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+use serde::{Deserialize, Serialize};
+
 use crate::Result;
 use crate::board::{AWAY, once};
 use crate::channel::{Channel, Host};
@@ -20,12 +22,13 @@ use crate::id::Hash;
 use crate::identity::Identity;
 use crate::limits;
 use crate::line::{Line, Pool, accepted, ask, is_network, surprise};
+use crate::link::{Links, MOST_WAYS, Mate, NEAR, Reached, Ring, Way};
 use crate::need::{Gauge, Memory, Need, Spent, spare};
 use crate::pair::{self, Pair, Then};
 use crate::process::{self, Group};
 use crate::programs::{Programs, SOBRAS, VERSION, variable};
 use crate::protocol::{Machine, Outcome, PORT, Piece, PieceId, Printed, Reply, Request};
-use crate::share::{self, LARGE, Share};
+use crate::share::{LARGE, Share};
 use crate::store::{Blob, Named, Store, blob_of, inside, matches, walk};
 use crate::swarm::Neighbour;
 use crate::warm::{BESIDE, Beside, Give, Other, Told, Warm};
@@ -67,13 +70,11 @@ const SMALL: u64 = 64 << 20;
 const PART_BACK: u64 = 4;
 /// How long a command that stays open may wait for its next piece.
 const WARMTH: Duration = Duration::from_secs(10);
-/// A large file comes by one connection for each of these microseconds that an answer takes,
-/// up to some. Each one may have only 64 KiB on its way where nobody tuned the network, and
-/// slows down alone when something is lost.
-const NEAR: u64 = 1_500;
-const MOST_WAYS: u64 = 12;
 /// Machines that may ask for parts of files at once.
 const MOST_CALLS: usize = 64;
+/// How often to ask a machine of a team that has not started, and for how long.
+const AGAIN: Duration = Duration::from_millis(100);
+const RINGING: Duration = Duration::from_secs(25);
 
 pub struct Limits {
     pub on_battery: bool,
@@ -88,6 +89,8 @@ pub struct Agent {
     /// Large files on their way.
     shares: Mutex<HashMap<Hash, Arc<Share>>>,
     guests: AtomicUsize,
+    /// What joins the programs of the teams in hand with the others, by job.
+    links: Mutex<HashMap<u64, Arc<Links>>>,
     store: Store,
     work: PathBuf,
     machine: Machine,
@@ -125,6 +128,30 @@ pub struct Agent {
     fetching: Mutex<HashMap<u64, Arc<Vec<Named>>>>,
     /// Two programs with one key would take the work from each other.
     _alone: File,
+}
+
+/// What a machine that calls another wants.
+#[derive(Serialize, Deserialize)]
+enum Guest {
+    /// To give each other parts of a file.
+    File(Hash),
+    /// To join two programs of a team.
+    Way(Way),
+}
+
+/// What joins a piece with its team, until it ends.
+struct Team {
+    agent: Arc<Agent>,
+    job: u64,
+    links: Arc<Links>,
+    well: bool,
+}
+
+impl Drop for Team {
+    fn drop(&mut self) {
+        self.agent.links.lock().expect("the list is never left broken").remove(&self.job);
+        self.links.end(self.well);
+    }
 }
 
 /// A piece in hand. The same one may be given back and come again: `turn`
@@ -296,6 +323,7 @@ impl Agent {
             listener,
             shares: Mutex::default(),
             guests: AtomicUsize::new(0),
+            links: Mutex::default(),
             store: Store::open(home.join("files"), room)?,
             work,
             machine: Machine {
@@ -432,13 +460,17 @@ impl Agent {
                 waits: waits.clone(),
             };
             match ask(&mut channel, &request)? {
-                Reply::Work { pieces, drop, over, calls } => {
+                Reply::Work { pieces, drop, over, calls, rings } => {
                     if !over.is_empty() {
                         self.cool(|warm| !over.contains(&warm.job));
                         let mut sizes = self.sizes.lock().expect("the list is never left broken");
                         sizes.retain(|job, _| !over.contains(job));
                     }
                     calls.into_iter().for_each(|call| self.visit(call));
+                    for ring in rings {
+                        let agent = self.clone();
+                        thread::spawn(move || agent.answer_ring(ring));
+                    }
                     drop.iter().for_each(|id| self.drop_piece(id, over.contains(&id.job)));
                     for piece in pieces {
                         let turn = self.turns.fetch_add(1, Ordering::Relaxed);
@@ -868,13 +900,15 @@ impl Agent {
             None => {
                 let inputs = self.furnish(turn, piece, &folder)?;
                 self.restore(turn, piece, &folder)?;
+                let team = piece.team.then(|| busy.agent.team(turn)).transpose()?;
+                let mut env = self.env(piece);
+                env.extend(team.iter().flat_map(|team| team.links.env()));
                 let start = Instant::now();
                 let [output, errors] = files.map(Stdio::from);
                 let pipes = [Stdio::null(), output, errors];
                 let command = self.command(piece)?;
-                let running =
-                    process::start(&command, &folder, &self.env(piece), piece.threads, pipes)
-                        .map_err(|error| format!("cannot run {}: {error}", piece.command[0]))?;
+                let running = process::start(&command, &folder, &env, piece.threads, pipes)
+                    .map_err(|error| format!("cannot run {}: {error}", piece.command[0]))?;
                 self.grip(turn, Some(running.group()), false);
                 self.begin(turn, 0.0, false);
                 let (code, mut spent) = thread::scope(|scope| {
@@ -885,6 +919,12 @@ impl Agent {
                     running.wait()
                 })?;
                 let seconds = start.elapsed().as_secs_f64();
+                if let Some(mut team) = team {
+                    team.well = code == 0;
+                    if let Some(trouble) = team.links.trouble().filter(|_| !team.well) {
+                        return Err(trouble.into());
+                    }
+                }
                 if let Some(run) = self.hands().running.get(&turn.turn) {
                     spent.memory = spent.memory.max(run.need.memory);
                     spent.card |= run.need.card;
@@ -1153,9 +1193,103 @@ impl Agent {
     fn receive_guest(&self, host: &Host, socket: TcpStream) -> Result<()> {
         let mut channel = host.answer(socket)?;
         self.line.ask(&Request::Knows(channel.peer))?;
-        let first: share::Turn = channel.receive()?;
-        let share = self.share(&first.hash).ok_or("that file is not here")?;
-        share.trade(&mut channel, Some(first))
+        match channel.receive()? {
+            Guest::File(hash) => {
+                let share = self.share(&hash).ok_or("that file is not here")?;
+                let first = channel.receive()?;
+                share.trade(&mut channel, Some(first))
+            }
+            Guest::Way(way) => {
+                // It says whether it is in time before anybody uses it.
+                let links = self.links(way.job);
+                channel.send(&links.is_some())?;
+                let Some(links) = links else { return Ok(()) };
+                let trip = Duration::from_micros(channel.receive()?);
+                links.receive(way, (channel, trip))
+            }
+        }
+    }
+
+    fn links(&self, job: u64) -> Option<Arc<Links>> {
+        self.links.lock().expect("the list is never left broken").get(&job).cloned()
+    }
+
+    /// Joins a piece with the others of its team, for as long as what it returns is there.
+    fn team(self: &Arc<Self>, turn: Turn) -> Result<Team> {
+        let job = turn.id.job;
+        let Reply::Team(mates) = self.persist(&[turn], || self.line.ask(&Request::Team(job)))?
+        else {
+            return Err(surprise());
+        };
+        let reach = {
+            let agent = self.clone();
+            move |links: &Links, mate: &Mate, way: Way| agent.reach(links, mate, way)
+        };
+        let links = Links::open(job, self.line.key(), mates, Arc::new(reach))?;
+        self.links.lock().expect("the list is never left broken").insert(job, links.clone());
+        Ok(Team { agent: self.clone(), job, links, well: false })
+    }
+
+    /// Opens a way to a machine of a team, which may have not started yet. If a firewall
+    /// does not let this one call, the other one does.
+    fn reach(&self, links: &Links, mate: &Mate, way: Way) -> Result<Reached> {
+        let mut why = String::new();
+        while !links.is_over() && !links.is_deaf(&mate.key) {
+            match self.offer(mate, way) {
+                Ok(Some(reached)) => return Ok(reached),
+                Ok(None) => thread::sleep(AGAIN),
+                Err(error) => {
+                    why = error.to_string();
+                    break;
+                }
+            }
+        }
+        let ring = || {
+            let ring = Request::Ring { key: mate.key, way, failed: None };
+            self.line.ask(&ring).map(drop)
+        };
+        let explain = |other| format!("neither of two machines can call the other: {why}; {other}");
+        Ok(links.wait(mate, way, ring).map_err(explain)?)
+    }
+
+    /// Calls a machine of a team for a way. Returns None if it is not ready for it.
+    fn offer(&self, mate: &Mate, way: Way) -> Result<Option<Reached>> {
+        let mut channel = Channel::call(&mate.address, &self.identity, mate.key)?;
+        let start = Instant::now();
+        channel.send(&Guest::Way(way))?;
+        if !channel.receive::<bool>()? {
+            return Ok(None);
+        }
+        let trip = start.elapsed();
+        channel.send(&(trip.as_micros() as u64))?;
+        Ok(Some((channel, trip)))
+    }
+
+    /// Calls a machine that cannot call this one, once both have the job. Or hears that one
+    /// that was asked to call cannot either.
+    fn answer_ring(&self, Ring { mate, way, failed }: Ring) -> Result<()> {
+        let start = Instant::now();
+        // If it takes longer, it is asked again.
+        while start.elapsed() < RINGING {
+            let Some(links) = self.links(way.job) else {
+                thread::sleep(AGAIN);
+                continue;
+            };
+            if let Some(why) = failed {
+                links.failed(way, why);
+                return Ok(());
+            }
+            match self.offer(&mate, way) {
+                Ok(Some(reached)) => return links.receive(way, reached),
+                Ok(None) => thread::sleep(AGAIN),
+                Err(error) => {
+                    let failed = Some(error.to_string());
+                    self.line.ask(&Request::Ring { key: mate.key, way, failed })?;
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Calls a machine to give each other parts of a file. A firewall may be in
@@ -1165,7 +1299,10 @@ impl Agent {
         let identity = self.identity.clone();
         thread::spawn(move || {
             let channel = Channel::call(&address, &identity, key);
-            channel.and_then(|mut channel| share.trade(&mut channel, None))
+            channel.and_then(|mut channel| {
+                channel.send(&Guest::File(blob.hash))?;
+                share.trade(&mut channel, None)
+            })
         });
     }
 

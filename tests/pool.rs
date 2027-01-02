@@ -224,6 +224,85 @@ fn loses_no_piece_that_was_waiting_in_a_machine_that_dies() {
     assert_eq!(numbers, (1..=400).map(|item| item.to_string()).collect::<Vec<_>>());
 }
 
+/// Each one calls all the others at once, and sends more than fits on the way.
+#[test]
+#[ignore = "the pieces of the next test run it"]
+fn talks_to_its_team() {
+    let value = |name: &str| std::env::var(name).unwrap();
+    let seat: usize = value("SOBRAS_SEAT").parse().unwrap();
+    let ports: Vec<u16> =
+        value("SOBRAS_PORTS").split(',').map(|port| port.parse().unwrap()).collect();
+    if seat == 1 {
+        // The others call before it listens.
+        thread::sleep(Duration::from_secs(1));
+        if std::env::var_os("FAILS").is_some() {
+            std::process::exit(7);
+        }
+    }
+    let here = TcpListener::bind(("127.0.0.1", ports[seat])).unwrap();
+    assert_eq!(value("SOBRAS_PORT"), ports[seat].to_string());
+    let answers = thread::spawn(move || {
+        for _ in 1..3 {
+            let (mut socket, _) = here.accept().unwrap();
+            thread::spawn(move || {
+                let mut heard = Vec::new();
+                socket.read_to_end(&mut heard).unwrap();
+                heard.push(seat as u8);
+                socket.write_all(&heard).unwrap();
+            });
+        }
+        // What the last one writes has to arrive even if this program ends.
+        thread::sleep(Duration::from_secs(1));
+    });
+    let others = (0..3).filter(|other| *other != seat);
+    let calls: Vec<_> = others
+        .map(|other| {
+            let mut socket = TcpStream::connect(("127.0.0.1", ports[other])).unwrap();
+            thread::spawn(move || {
+                let mut said: Vec<u8> =
+                    (0..3_000_000u32).map(|at| (at ^ (at >> 7)) as u8).collect();
+                socket.write_all(&said).unwrap();
+                socket.shutdown(Shutdown::Write).unwrap();
+                let mut heard = Vec::new();
+                socket.read_to_end(&mut heard).unwrap();
+                said.push(other as u8);
+                assert!(heard == said, "{} bytes", heard.len());
+            })
+        })
+        .collect();
+    calls.into_iter().for_each(|call| call.join().unwrap());
+    answers.join().unwrap();
+    println!("\nseat {seat} talked to all");
+}
+
+#[test]
+fn the_pieces_of_a_team_talk_to_each_other() {
+    let pool = Pool::with(&["a", "b", "c"]);
+    let me = std::env::current_exe().unwrap();
+    let talk =
+        ["--", me.to_str().unwrap(), "talks_to_its_team", "--exact", "--ignored", "--nocapture"];
+    let run = |more: &[&str]| {
+        pool.owner(&[&["run", "--team", "--each", "0..2"], more, &talk[..]].concat())
+    };
+    let output = run(&[]);
+    let (said, errors) = (text(&output.stdout), text(&output.stderr));
+    assert!(output.status.success(), "{said}{errors}");
+    for seat in 0..3 {
+        assert!(said.contains(&format!("seat {seat} talked to all")), "{said}{errors}");
+    }
+    // One that fails ends the others, which would wait for it for ever.
+    let start = Instant::now();
+    let output = run(&["--env", "FAILS=1"]);
+    let errors = text(&output.stderr);
+    assert!(!output.status.success());
+    assert!(errors.contains("ended with 7"), "{errors}");
+    assert!(start.elapsed() < Duration::from_secs(15), "{errors}");
+    pool.wait_for(3, "idle");
+    let output = pool.owner(&[&["run", "--team", "--each", "0..3"], &talk[..]].concat());
+    let errors = text(&output.stderr);
+    assert!(errors.contains("the team is of 4, and 3 machines can do it"), "{errors}");
+}
+
 /// Nobody says that each piece uses one thread, nor how many fit.
 #[cfg(unix)]
 #[test]

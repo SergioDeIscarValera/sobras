@@ -183,6 +183,11 @@ struct Run {
     /// line, {"item": "7", "folder": "/for/its/files"}, and answers `@sobras 0`
     #[arg(long)]
     warm: bool,
+    /// Each piece in another machine, all at once, and they can talk: the command listens in
+    /// 127.0.0.1 at the port SOBRAS_PORT, and finds the others there too, at those of
+    /// SOBRAS_PORTS, where it is the number SOBRAS_SEAT. If one fails, all end
+    #[arg(long, conflicts_with_all = ["split", "warm", "keep", "check", "checkpoint"])]
+    team: bool,
     /// How many more times to try a piece that fails
     #[arg(long, default_value_t = 2)]
     retries: u32,
@@ -416,7 +421,7 @@ fn run(cli: Cli) -> Result<bool> {
             if run.command.iter().any(|word| word == WORDS) {
                 (0..items.len()).try_for_each(|index| words(items.get(index)).map(drop))?;
             }
-            let order = Order {
+            let mut order = Order {
                 command: run.program.iter().cloned().chain(run.command).collect(),
                 items,
                 split: run.split,
@@ -432,16 +437,21 @@ fn run(cli: Cli) -> Result<bool> {
                 warm: run.warm,
                 pairs: false,
                 retries: run.retries,
-                keep: keep(run.keep),
+                keep: if run.team { None } else { keep(run.keep) },
                 check: run.check,
                 env: run.env,
                 skip: run.skip,
                 checkpoint: run.checkpoint,
                 follow: run.follow,
                 lanes: 0,
+                team: Vec::new(),
                 open: false,
             };
-            return submit::run(Arc::new(line()?), order);
+            let line = Arc::new(line()?);
+            if run.team {
+                order.team = submit::team(&line, &order)?;
+            }
+            return submit::run(line, order);
         }
         Command::Steps { file } => return steps::run(&file),
         Command::Compute(Compute { kernel, range, join, on, retries, keep: folder, check }) => {

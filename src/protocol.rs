@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::id::{Hash, Key};
 use crate::items::Items;
+use crate::link::{Mate, Ring, Way};
 use crate::need::Need;
 use crate::span::Span;
 use crate::store::{Blob, Named};
@@ -83,6 +84,9 @@ pub struct Job {
     pub follow: bool,
     /// Pieces that a command that stays open does at once, if it does several.
     pub lanes: usize,
+    /// If it is for a team, the machine of each item: all of them work at once and talk to
+    /// each other, and if one fails all do. See `link`.
+    pub team: Vec<Key>,
     /// Whether more items will come, until somebody cancels it.
     pub open: bool,
 }
@@ -118,6 +122,8 @@ pub struct Piece {
     pub shared: bool,
     /// Whether to keep the command open until the job is over.
     pub stays: bool,
+    /// Whether others of its job have to reach it.
+    pub team: bool,
 }
 
 /// What a command printed. Short text travels inside the message.
@@ -259,6 +265,15 @@ pub enum Request {
         waits: Vec<u64>,
     },
     Leave,
+    /// The machines of the team of a job.
+    Team(u64),
+    /// This machine cannot call that one, which should call it. Or it was asked to, and
+    /// this is why it cannot either.
+    Ring {
+        key: Key,
+        way: Way,
+        failed: Option<String>,
+    },
     /// What slows this machine down now, or nothing any more.
     Slow(Vec<String>),
     /// The files that each piece of a job needs.
@@ -326,8 +341,11 @@ pub enum Reply {
         over: Vec<u64>,
         /// Machines that want a file that this one has, to call them.
         calls: Vec<Neighbour>,
+        /// Machines of a team that cannot call this one.
+        rings: Vec<Ring>,
     },
     Inputs(Vec<Named>),
+    Team(Vec<Mate>),
     Lacking(Vec<Hash>),
     /// The bytes follow.
     Bytes(Blob),

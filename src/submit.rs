@@ -10,10 +10,14 @@ use std::thread;
 use std::time::Instant;
 
 use crate::Result;
+use crate::board::has;
+use crate::id::Key;
 use crate::items::Items;
 use crate::join::{Join, Total};
 use crate::line::{Line, surprise};
-use crate::protocol::{Finished, Job, Left, Outcome, Part, Printed, Program, Reply, Request, Said};
+use crate::protocol::{
+    Finished, Job, Left, Machine, Outcome, Part, Printed, Program, Reply, Request, Said,
+};
 use crate::record::Record;
 use crate::span::Span;
 use crate::store::{Blob, Named, blob_of, inside, put, receive, walk};
@@ -57,6 +61,8 @@ pub struct Order {
     pub follow: bool,
     /// Pieces that the command does at once, if it stays open and does several.
     pub lanes: usize,
+    /// The machine of each item, if all work at once and talk to each other.
+    pub team: Vec<Key>,
     /// Whether there will be more items later.
     pub open: bool,
 }
@@ -355,6 +361,29 @@ impl Desk<'_> {
     }
 }
 
+/// Chooses a machine for each piece of a team: those that were asked for, in that order, or
+/// the ones with the most threads.
+pub fn team(line: &Line, order: &Order) -> Result<Vec<Key>> {
+    let Reply::Machines(listed) = line.ask(&Request::Machines)? else { return Err(surprise()) };
+    let place = |host: &String| order.hosts.iter().position(|one| one == host);
+    let mut able: Vec<(Key, Machine)> = listed
+        .into_iter()
+        .filter(|one| one.working.is_some())
+        .filter_map(|one| Some((one.key, one.machine?)))
+        .filter(|(_, machine)| {
+            (order.hosts.is_empty() || place(&machine.host).is_some())
+                && order.os.as_ref().is_none_or(|os| *os == machine.os)
+                && order.program.as_ref().is_none_or(|program| has(machine, program))
+        })
+        .collect();
+    able.sort_by_key(|(key, one)| (place(&one.host), std::cmp::Reverse(one.threads), *key));
+    let (wanted, found) = (order.items.len(), able.len());
+    if found < wanted {
+        return Err(format!("the team is of {wanted}, and {found} machines can do it").into());
+    }
+    Ok(able.into_iter().take(wanted).map(|(key, _)| key).collect())
+}
+
 /// Sends the files of a job and then the job. Returns its number and its items.
 pub fn send(line: &Line, order: Order) -> Result<(u64, Items)> {
     let (job, files) = prepare(order)?;
@@ -395,6 +424,7 @@ fn prepare(order: Order) -> Result<(Job, Files)> {
         saved: Vec::new(),
         follow: order.follow,
         lanes: order.lanes,
+        team: order.team,
         open: order.open,
     };
     Ok((job, files))

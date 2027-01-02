@@ -248,8 +248,12 @@ them at once: a card that makes an image must not leave without an answer whoeve
 Layers of one model spread over several machines, with the RPC of llama.cpp, which comes in
 its builds for Linux.
 
-- [ ] That RPC inside the encrypted channel: upstream calls it a proof of concept, fragile
-      and insecure, so it listens only inside each machine
+- [x] That RPC inside the encrypted channel: upstream calls it a proof of concept, fragile
+      and insecure, so it listens only inside each machine. `sobras run --team` does it for any
+      program. Between a Linux machine and a Windows one that lets no call in, at 17-47 ms, a round
+      trip takes what the network takes, and 6.1 MB/s go and 7.7 come. By hand, a model of 0.5 GB
+      cut in half between the two opened in 72 s instead of the 134 of a single connection, and
+      wrote 12.7 tokens a second
 - [ ] Layers placed by memory, speed and latency
 - [ ] The weights travel once. At 2 MB/s, 20 GB take almost three hours
 - [ ] Says before it starts how fast it will go, and refuses, with the reason, when one

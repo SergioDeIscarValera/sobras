@@ -26,9 +26,9 @@ done without the machines of the pool, so that their time goes to measure.
 
 | | Without them | With them |
 |---|---|---|
-| 5. Many requests | Two models in one card, and sound into text | The round to spend less, and a burst over the network |
+| 5. Many requests | Two models in one card; images and sound, in and out | The round to spend less, a burst over the network, and every kind at once |
 | 4. Training | Steps, checkpoints, care of the card | A whole distillation through the pool |
-| 6. Large models | The encrypted channel, the plan of layers, two agents on one machine | Tokens per second, by cable and by wifi |
+| 6. Large models | The encrypted channel, the plan of layers, two agents on one machine | Tokens per second, by cable and by wifi, and a large model of each kind |
 | **v0.1.0** | The first release, with all of the above | Installed from nothing on each system |
 | 7. Agents | Jobs that go on alone, the MCP server | An agent that uses the pool for a real job |
 | 8. For other people | Installers, the panel | Somebody else's machines |
@@ -201,14 +201,21 @@ One address, compatible with the OpenAI API, in front of every machine.
       between them, and from 65 to 76 with one alone. The one that waited its turn took up
       to 49 s
 - [ ] Two small models open in the same card, if they fit, so that none waits. Today one takes
-      all the memory for its context. With less of it, one of 1.7B opened in 5.6 s and not 10.9
+      all the memory for its context. With less of it, one of 1.7B opened in 5.6 s and not 10.9.
+      Two servers opened by hand in one card gave 111 tokens a second between them, and the one
+      that was not asked took nothing from the other
 - [x] A conversation goes back to the machine that has it in memory, unless another one
       would end before. With two workers in one machine, six conversations that began with
       some 750 tokens read nothing twice. The longest wait after the first answer went from
       23-30 s to 6, and all of them from 52-66 s to 45-48
 - [x] Answers that come word by word
-- [ ] Sound into text with the same pool, cut where there is silence: an hour of sound is
-      small and takes long
+- [ ] Every kind of model at the same address, each asked as in the OpenAI API and tested with
+      real ones. llama.cpp already does all but the last:
+  - [ ] Questions about an image
+  - [ ] Sound into text. A long one is cut where there is silence, and shared out: an hour of
+        sound is small and takes long
+  - [ ] Text into speech. A long one is shared out by sentences
+  - [ ] Text into images, and changes to an image, with stable-diffusion.cpp
 
 **Closes at** 80 % efficiency on a batch job. Reached: 97 % with three graphics cards, of
 NVIDIA and AMD, on Linux and Windows. They answered 1900 questions in 92.8 s, 20.5 a second,
@@ -218,6 +225,8 @@ Qwen3 1.7B in 8 bits, chosen because it fits a card of 4 GB.
 What is left is its round to spend less. An older card gives 1042 tokens a second in the
 benchmark of llama.cpp and 492 in its server, and nobody knows yet where the rest goes.
 It also has to be measured with a larger model, long questions, and a burst over the network.
+Each other kind is measured on its own, against what each machine does alone, and then all of
+them at once: a card that makes an image must not leave without an answer whoever chats.
 
 ### 6. AI, models too large for one machine
 
@@ -231,6 +240,10 @@ its builds for Linux.
 - [ ] Says before it starts how fast it will go, and refuses, with the reason, when one
       machine alone would do better with what does not fit in its ordinary memory
 - [ ] The same address as milestone 5
+- [ ] Every kind here too: a large model that reads images and sound, a large one that makes
+      images, and one that speaks. What makes images comes in parts that work one after another,
+      so it may be enough to put each part on a machine, and no layer has to be cut. Nobody has
+      tried it here yet. For each kind, it says what was gained, or that it is not worth it
 
 **Closes when** a model of about 20 GB, that fits on no single card of the pool, answers
 faster than the best machine does alone with part of it in its ordinary memory. If it

@@ -27,6 +27,8 @@ pub const AWAY: Duration = Duration::from_secs(300);
 const TOGETHER: Duration = Duration::from_secs(30);
 /// When its connection breaks, it has only this long to call again.
 const RETURN: Duration = Duration::from_secs(3);
+/// How much sooner another has to end a piece to take it from who holds it.
+const SOONER: f64 = 1.2;
 /// A piece that takes down this many machines is not given to one more.
 const MOST_LOSSES: u8 = 5;
 /// While a result travels, others wait for its message, and so does the question
@@ -976,10 +978,58 @@ impl Board {
     /// can reach it again.
     pub fn fill(&mut self, key: Key, trip: f64, now: Instant) -> Vec<Piece> {
         let mut pieces: Vec<_> = std::iter::from_fn(|| self.next(key, false, now)).collect();
+        self.relieve(key, now);
+        pieces.extend(std::iter::from_fn(|| self.next(key, false, now)));
         for _ in 0..self.ahead(key, trip) {
             pieces.extend(self.next(key, true, now));
         }
         pieces
+    }
+
+    /// Takes for a machine that has room, when nothing waits, pieces that others hold and would
+    /// end later: because they are slow, or because they are still getting what they need.
+    fn relieve(&mut self, key: Key, now: Instant) {
+        let Some(seat) = self.seats.get(&key).filter(|seat| !seat.paused) else { return };
+        for (&number, work) in &self.jobs {
+            let job = &work.job;
+            // Those of the other kinds are few and long, or somebody waits for each.
+            let many = job.lanes > 0 && !job.open && job.team.is_empty() && work.slicer.is_none();
+            let Some(pace) = work.pace.get(&key).filter(|_| many && work.queue.is_empty()) else {
+                continue;
+            };
+            let room = work.at_once(number, &key, seat).saturating_sub(seat.active(number));
+            if room == 0 || !fits(work, &key, &seat.machine) || self.late(&key, number, work) {
+                continue;
+            }
+            let mine = pace * work.size * SOONER;
+            let others = self.seats.iter().filter(|(other, _)| **other != key);
+            let held = others.flat_map(|(other, seat)| {
+                let held = seat.holding.iter().filter(|(id, _)| id.job == number);
+                held.map(move |(id, held)| (*other, *id, held.first.0))
+            });
+            let mut held: Vec<_> = held
+                .filter(|(_, id, _)| !work.pieces[id.index].twice)
+                .filter_map(|(other, id, since)| {
+                    let gone = now.saturating_duration_since(since).as_secs_f64();
+                    // Of one that ended none yet, as much as it took until now.
+                    let left = work.pace.get(&other).map_or(gone, |pace| pace * work.size - gone);
+                    (left > mine).then_some((left, other, id, gone))
+                })
+                .collect();
+            if held.is_empty() {
+                continue;
+            }
+            held.sort_by(|one, other| other.0.total_cmp(&one.0).then(other.2.cmp(&one.2)));
+            for (_, other, id, gone) in held.into_iter().take(room) {
+                let Some(seat) = self.seats.get_mut(&other) else { continue };
+                seat.holding.remove(&id);
+                let host = seat.machine.host.clone();
+                let Some(work) = self.jobs.get_mut(&number) else { continue };
+                work.moved.entry(id.index).or_default().push((host, gone));
+                work.enqueue(id.index, false);
+            }
+            return;
+        }
     }
 
     /// How many pieces to send to a machine that has no room for them yet.
@@ -2018,6 +2068,26 @@ mod tests {
         board.done(A, first[2].id, ended(0));
         assert!(load(&mut board, A).is_empty());
         assert_eq!(load(&mut board, B).len(), 1);
+    }
+
+    #[test]
+    fn who_has_nothing_left_takes_what_another_one_keeps_waiting() {
+        let (mut board, now) = pair();
+        board.submit(Job { lanes: 3, warm: true, ..job(8, None) }, now);
+        let (mine, kept) = (board.fill(A, 0.0, now), board.fill(B, 0.0, now));
+        assert_eq!((mine.len(), kept.len()), (3, 3));
+        let held = |piece: &Piece| kept.iter().any(|one| one.id == piece.id);
+        mine.iter().for_each(|piece| board.done(A, piece.id, ended(0)));
+        // First what waits. Then there is one place left, and the other ended nothing in 5 s.
+        let later = now + Duration::from_secs(5);
+        let last = board.fill(A, 0.0, later);
+        assert_eq!(last.iter().map(held).collect::<Vec<_>>(), [false, false, true]);
+        let ids: Vec<_> = kept.iter().map(|piece| piece.id).collect();
+        assert_eq!(board.unwanted(B, &ids), [last[2].id]);
+        // Once it ends one, it is known to be as fast, and it goes on with the other.
+        last.iter().for_each(|piece| board.done(A, piece.id, ended(0)));
+        board.done(B, ids[0], ended(0));
+        assert!(board.fill(A, 0.0, later).is_empty());
     }
 
     #[test]

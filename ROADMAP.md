@@ -114,6 +114,8 @@ under 30 MB of memory for an idle agent.
 - [x] Machines send each other the scene, instead of all asking the coordinator.
       48 MB to two machines, 2 MB/s from the coordinator and 11 between them, went
       from 40 to 23 s, and from 22-28 to 5.5 s if one of the two had it
+- [x] A machine that is far gets them by up to 12 connections. 30 MB to a Windows one at
+      17-30 ms, with the tuning of its network turned off, went from 1.8 MB/s to 3.7-5.8
 - [x] The next piece is sent before the last one ends, to hide a slow network
 
 **Closes at** 85 % efficiency on a real animation. Measured with 100 frames in

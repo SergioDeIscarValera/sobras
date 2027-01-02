@@ -37,6 +37,9 @@ const WORKING: u64 = 1024 + 512;
 const SPARE: u64 = 2048;
 /// Times that a token goes to each other machine and back, by what was seen.
 const TRIPS: f64 = 2.0;
+/// What it took to read and work, against only reading: 1.3 with 10 GB over two cards and a
+/// memory, and the same with one.
+const WORKS: f64 = 1.3;
 /// How much faster several have to be to leave alone the best one.
 const WORTH: f64 = 1.2;
 const PINGS: usize = 7;
@@ -101,7 +104,7 @@ pub enum Plan {
 
 impl Load {
     fn seconds(&self, size: u64, speed: f64) -> f64 {
-        size as f64 * self.active * (1 << 20) as f64 / (speed.max(0.1) * 1e9)
+        WORKS * size as f64 * self.active * (1 << 20) as f64 / (speed.max(0.1) * 1e9)
     }
 
     /// What a token takes in one machine with some of it in its card and the rest, if it

@@ -237,8 +237,11 @@ NVIDIA and AMD, on Linux and Windows. They answered 1900 questions in 92.8 s, 20
 and 21.1 adding what each one does alone, with the time to open the model included. That was
 Qwen3 1.7B in 8 bits, chosen because it fits a card of 4 GB.
 
-What is left is its round to spend less. An older card gives 1042 tokens a second in the
-benchmark of llama.cpp and 492 in its server, and nobody knows yet where the rest goes.
+What is left is its round to spend less. A GTX 1660 Ti gives 1124 tokens a second in the
+benchmark of llama.cpp, and from 590 to 700 in its server. The benchmark does not count the
+questions that come in, which cost as much as what is written. And this card works by blocks of
+64: to write 16 words at once takes 58 ms, and 64 take 57. The options of the server that were
+tried changed nothing: the ways to choose a word, the size of the batch and the cache.
 It also has to be measured with a larger model, long questions, and a burst over the network.
 Each other kind is measured on its own, against what each machine does alone, and then all of
 them at once: a card that makes an image must not leave without an answer whoever chats.
@@ -258,18 +261,24 @@ its builds for Linux.
       each token would take in them and on the way
 - [ ] The weights travel once. At 2 MB/s, 20 GB take almost three hours. Each machine keeps what
       it was given, but llama.cpp only keeps the tensors of more than 10 MB, and the model
-      goes whole to the one that answers. To measure with a large one
+      goes whole to the one that answers. Those 10.5 GB went to it at 21 MB/s, twice what a
+      plain copy took, and once each one had its part it opened in 46 s instead of 150
 - [x] Says before it starts how fast it will go, and refuses, with the reason, when one
       machine alone would do better with what does not fit in its ordinary memory. In a trial with
       0.5 GB over two machines at 20-30 ms, it said 11.8 tokens a second and gave 11.9-12.5. The
-      model fits in any card: the two were told that theirs was smaller and their memory slower,
-      so the choice itself is still to measure with one that does not fit
+      model fits in any card: the two were told that theirs was smaller and their memory slower.
+      With one of 10.5 GB that fits in none, over cards of 8 and 4 GB at 3 ms, the two wrote
+      10.3 tokens a second and the best alone 8.3: 24 % more, when it expected 22 %. With eight
+      questions at once they were even, 18.6 and 20.1. It pays more when the cards hold all of
+      it, which is not measured yet. A small model that guesses ahead made it slower, 5.5: it
+      was right one time of five
 - [x] The same address as milestone 5. When what lent a card was killed it was seen in 3 s,
       and the model opened again by itself
 - [ ] Every kind here too: a large model that reads images and sound, a large one that makes
       images, and one that speaks. What makes images comes in parts that work one after another,
-      so it may be enough to put each part on a machine, and no layer has to be cut. Its engine
-      can also use the card of another machine. Nobody has tried it here yet. For each kind, it says what was gained, or that it is not worth it
+      so it may be enough to put each part on a machine, and no layer has to be cut. The
+      builds of its engine do not bring what uses the card of another machine, so it cannot be
+      cut with them. For each kind, it says what was gained, or that it is not worth it
 
 **Closes when** a model of about 20 GB, that fits on no single card of the pool, answers
 faster than the best machine does alone with part of it in its ordinary memory. If it

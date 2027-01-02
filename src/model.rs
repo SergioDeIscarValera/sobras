@@ -521,9 +521,21 @@ impl Server {
                 if let Some(leave) = leave {
                     command.args(["--fit-target", &leave.to_string()]);
                 }
-                if let Some((0, ports)) = layers::seat().filter(|(_, ports)| ports.len() > 1) {
+                let team = layers::seat().filter(|(_, ports)| ports.len() > 1);
+                if cfg!(windows) || team.is_some() {
+                    // It reads the file by parts: Windows counts as taken all that is mapped of
+                    // it, and most of it goes to the cards. An older one ignores what it does
+                    // not know here, and not among its arguments.
+                    command.envs([("LLAMA_ARG_LOAD_MODE", "none"), ("LLAMA_ARG_MMAP", "0")]);
+                }
+                if let Some((0, ports)) = team {
                     let lent = ports[1..].iter().map(|port| format!("127.0.0.1:{port}"));
                     command.args(["--rpc", &lent.collect::<Vec<_>>().join(",")]);
+                    // Between two questions it would put away what it read of the first one. It
+                    // reads it in thousands of trips to the other machines: 34 s at 3 ms.
+                    command.env("LLAMA_ARG_CACHE_RAM", "0");
+                    // It gives up on this one if a layer stays out of the cards.
+                    command.env("LLAMA_ARG_FLASH_ATTN", "on");
                 }
                 "/health"
             }

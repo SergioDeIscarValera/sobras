@@ -127,7 +127,17 @@ impl Paces {
         let place = self.place(at_once);
         let known = self.known.iter().enumerate().filter_map(|(at, pace)| Some((at, (*pace)?)));
         let nearest = known.min_by_key(|(at, _)| at.abs_diff(place));
-        nearest.map_or(f64::INFINITY, |(at, pace)| pace * SLOWER.powi(place as i32 - at as i32))
+        let each = self.slower().unwrap_or(SLOWER);
+        nearest.map_or(f64::INFINITY, |(at, pace)| pace * each.powi(place as i32 - at as i32))
+    }
+
+    /// How much longer a piece takes here each time that they are twice as many, once it was
+    /// measured with few and with more: the same if they fit, and twice if they go in a line.
+    fn slower(&self) -> Option<f64> {
+        let known = || self.known.iter().enumerate().filter_map(|(at, pace)| Some((at, (*pace)?)));
+        let ((few, least), (many, most)) = (known().next()?, known().next_back()?);
+        let each = (most / least).powf(1.0 / (many.checked_sub(few).filter(|it| *it > 0)? as f64));
+        Some(each.clamp(1.0, 2.0))
     }
 }
 
@@ -168,6 +178,8 @@ struct Held {
     last: (Instant, f64),
     /// The part that was done when it was given, and when that was.
     first: (Instant, f64),
+    /// How many of its job the machine had then, with this one.
+    among: usize,
 }
 
 impl Seat {
@@ -1167,7 +1179,7 @@ impl Board {
     /// The first place in the queue of what a machine should do, giving each piece to the
     /// one that would take the least with what it has by then. One that did nothing yet
     /// starts with one, and only if the others are full: it has to open its command.
-    fn chosen(&self, key: &Key, number: u64, work: &Work) -> Option<usize> {
+    fn chosen(&self, key: &Key, number: u64, work: &Work, now: Instant) -> Option<usize> {
         let mut rivals: Vec<_> = self
             .seats
             .iter()
@@ -1189,7 +1201,6 @@ impl Board {
                 (other, paces, seat.active(number), most, (price, known))
             })
             .collect();
-        let now = Instant::now();
         let all = rivals.iter().filter_map(|(_, paces, ..)| *paces);
         let least = all.map(|paces| paces.with(1)).fold(f64::INFINITY, f64::min);
         for (place, index) in work.queue.iter().enumerate() {
@@ -1262,7 +1273,7 @@ impl Board {
             let first = new && work.queue.iter().any(|index| work.is_first(*index));
             let mut chosen = None;
             if work.job.open {
-                chosen = self.chosen(&key, number, work).filter(|_| !first);
+                chosen = self.chosen(&key, number, work, now).filter(|_| !first);
                 if chosen.is_none() && !first || self.yields(&key, number) {
                     continue;
                 }
@@ -1397,6 +1408,7 @@ impl Board {
                 opens,
                 last: (now, from),
                 first: (now, from),
+                among: seat.active(number) + 1,
             };
             seat.holding.insert(id, held);
             seat.given += 1;
@@ -1407,11 +1419,16 @@ impl Board {
     }
 
     pub fn done(&mut self, key: Key, id: PieceId, outcome: Outcome) {
-        let (mut held, mut opens, mut from) = (false, None, 0.0);
+        self.done_at(key, id, outcome, Instant::now());
+    }
+
+    fn done_at(&mut self, key: Key, id: PieceId, outcome: Outcome, now: Instant) {
+        let (mut held, mut opens, mut from, mut among) = (false, None, 0.0, 0);
         let host = self.seats.get_mut(&key).map(|seat| {
             let piece = seat.holding.remove(&id);
             held = piece.is_some();
             from = piece.as_ref().map_or(0.0, |piece| piece.first.1);
+            among = piece.as_ref().map_or(0, |piece| piece.among);
             opens = piece.and_then(|piece| piece.opens);
             if held {
                 seat.ended.insert(id);
@@ -1532,16 +1549,14 @@ impl Board {
                 if work.job.lanes > 0 && code == 0 {
                     let (first, paces) = (work.is_first(id.index), &mut work.paces);
                     let paces = paces.entry(key).or_default();
+                    // Some programs do them in a line: the last one waits for all, and ends
+                    // alone. So it counts the most that it had beside, before or after.
+                    let among = among.max(beside + 1);
                     // The first question only asks whether it is open.
                     if first {
-                        paces.note(beside + 1, each);
+                        paces.note(among, each);
                     } else {
-                        paces.end(
-                            beside + 1,
-                            each,
-                            Duration::from_secs_f64(seconds),
-                            Instant::now(),
-                        );
+                        paces.end(among, each, Duration::from_secs_f64(seconds), now);
                     }
                 }
                 let answers = work.answers.get(&id.index);
@@ -2256,6 +2271,110 @@ mod tests {
         assert_eq!(board.sweep(now + Duration::from_secs(50)).len(), 1);
     }
 
+    /// What machines that answer so much alone, and so much more for each one beside, do of
+    /// what so many ask without a pause, against the most that they can together. The longest
+    /// wait too, and what each one did.
+    fn asked(
+        machines: &[(f64, f64)],
+        lanes: usize,
+        askers: usize,
+        first: f64,
+    ) -> (f64, f64, Vec<usize>) {
+        let (mut board, start) = (Board::default(), Instant::now());
+        let keys: Vec<Key> = (1..=machines.len() as u8).map(|number| Id([number; 32])).collect();
+        keys.iter().for_each(|key| board.join(*key, machine("one", "linux"), start));
+        let items = (0..keys.len()).map(|item| item.to_string()).collect();
+        let open = Job { lanes, warm: true, open: true, items, ..job(0, None) };
+        let number = board.submit(open, start);
+        let (mut asked, mut time, mut waits) = (keys.len(), 0.0, Vec::new());
+        let mut since = vec![0.0; asked];
+        // What each one has: the piece, when it was given, and the part that is left of it.
+        let mut doing: Vec<Vec<(PieceId, f64, f64)>> = vec![Vec::new(); keys.len()];
+        let (mut did, mut warm) = (vec![0; keys.len()], vec![false; keys.len()]);
+        let step = 0.02;
+        while time < 42.0 {
+            let now = start + Duration::from_secs_f64(time);
+            while time > 2.0 && asked - waits.len() - keys.len() < askers {
+                board.add(number, asked, &std::iter::once("question").collect(), Vec::new());
+                since.push(time);
+                asked += 1;
+            }
+            for (at, key) in keys.iter().enumerate() {
+                let holding: Vec<PieceId> = doing[at].iter().map(|(id, ..)| *id).collect();
+                board.hear(*key, &holding, now);
+                for piece in board.fill(*key, 0.0, now) {
+                    // The first real one waits for what the program does only once.
+                    let hello = piece.id.index < keys.len();
+                    let cold = if !hello && !std::mem::replace(&mut warm[at], true) {
+                        first / machines[at].0
+                    } else {
+                        0.0
+                    };
+                    doing[at].push((piece.id, time, if hello { 0.01 } else { 1.0 + cold }));
+                }
+                let (alone, more) = machines[at];
+                let each = step / (alone + more * doing[at].len().saturating_sub(1) as f64);
+                // One that does them in a line has only the first in hand, and the time is the
+                // same for the last.
+                let line = more >= alone * 0.99;
+                let mut left = if line { step / alone } else { 0.0 };
+                for (_, _, rest) in &mut doing[at] {
+                    let takes = if line { left.min(*rest) } else { each };
+                    left -= takes.min(left);
+                    *rest -= takes;
+                }
+                let over: Vec<_> = doing[at].extract_if(.., |(_, _, rest)| *rest <= 1e-9).collect();
+                for (id, given, _) in over {
+                    let Outcome::Ended { code, output, errors, files, size, need, .. } = ended(0)
+                    else {
+                        unreachable!()
+                    };
+                    let seconds = time + step - given;
+                    let outcome =
+                        Outcome::Ended { code, output, errors, files, size, need, seconds };
+                    board.done_at(*key, id, outcome, now);
+                    if id.index >= keys.len() {
+                        did[at] += 1;
+                        waits.push(time - since[id.index]);
+                    }
+                }
+            }
+            time += step;
+        }
+        // The best that so many can have: each one goes where it adds the most.
+        let rate = |(alone, more): (f64, f64), count: usize| match count {
+            0 => 0.0,
+            count => count as f64 / (alone + more * (count - 1) as f64),
+        };
+        let mut best = vec![0; keys.len()];
+        for _ in 0..askers.min(lanes * keys.len()) {
+            let adds = |at: usize| rate(machines[at], best[at] + 1) - rate(machines[at], best[at]);
+            let free = (0..keys.len()).filter(|at| best[*at] < lanes);
+            let at = free.max_by(|one, other| adds(*one).total_cmp(&adds(*other))).unwrap();
+            best[at] += 1;
+        }
+        let most: f64 = (0..keys.len()).map(|at| rate(machines[at], best[at])).sum();
+        let longest = waits.iter().copied().fold(0.0, f64::max);
+        (waits.len() as f64 / 40.0 / most, longest, did)
+    }
+
+    #[test]
+    fn machines_that_answer_in_their_own_way_do_almost_all_that_they_can() {
+        // One at a time, as many voices do, and all at once, as the chats.
+        let line = [(0.44, 0.44), (0.65, 0.65), (0.65, 0.65)];
+        let slow = [(0.44, 0.44), (0.65, 0.65), (1.5, 1.5)];
+        let wide = [(0.6, 0.03), (0.7, 0.035), (1.0, 0.07)];
+        for (name, machines) in [("line", line), ("slow", slow), ("wide", wide)] {
+            for askers in [3, 16, 48] {
+                let (part, longest, did) = asked(&machines, 64, askers, 0.0);
+                assert!(part > 0.8, "{name}, {askers}: {part:.2}, {longest:.1} s, {did:?}");
+            }
+        }
+        // And what each one does only once, in its first question, is not held against it.
+        let (part, longest, did) = asked(&line, 64, 16, 5.0);
+        assert!(part > 0.8, "{part:.2}, {longest:.1} s, {did:?}");
+    }
+
     #[test]
     fn a_conversation_goes_back_to_the_machine_that_read_it() {
         let (mut board, now) = pair();
@@ -2429,7 +2548,11 @@ mod tests {
         assert_eq!((paces.with(1), paces.with(4)), (1.0, SLOWER * SLOWER));
         paces.note(5, 9.0);
         assert_eq!((paces.with(1), paces.with(7)), (1.0, 9.0));
-        assert!((paces.with(2) - SLOWER).abs() < 1e-9);
+        // It goes more than twice as slow each time: they wait for each other.
+        assert!((paces.with(2) - 2.0).abs() < 1e-9);
+        paces.known[2] = Some(1.0);
+        assert_eq!((paces.with(2), paces.with(16)), (1.0, 1.0));
+        paces.known[2] = Some(9.0);
         assert!(paces.with(1 << 20) > 9.0);
     }
 

@@ -185,6 +185,26 @@ A checkpoint is sent once nothing of it has changed for 3 seconds. To be sure th
 whole, write it with another name and rename it at the end. They are not results: what is
 wanted at the end needs another name.
 
+### Programs that talk to each other
+
+With `--team` each piece goes to another machine, all of them run at once, and each can call
+the others:
+
+```console
+sobras run --team --each 0..3 --input solve.py -- python3 solve.py
+```
+
+The command listens in `127.0.0.1`, at the port `SOBRAS_PORT`. `SOBRAS_PORTS` has the ports
+where it finds the others, `41873,35121,40077,38655`, also in `127.0.0.1`, and `SOBRAS_SEAT` is
+its own place in that list, from 0. What goes between the machines is encrypted, and no port
+has to be open for it: if a firewall does not let one call the other, the other one calls. Two
+that are far use several connections at once.
+
+With `--on` the pieces go to those machines in that order, and without it to the ones with
+the most threads. If a piece fails or a machine goes away, all of them end, and none is tried
+again. A program that finds the others by itself, at ports that nobody was told, cannot work
+in this way.
+
 ### Ask a language model many things
 
 Each machine needs the server of [llama.cpp](https://github.com/ggml-org/llama.cpp/releases),

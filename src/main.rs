@@ -13,6 +13,7 @@ use sobras::identity::{Identity, home};
 use sobras::items::{Items, WORDS, words};
 use sobras::join::Join;
 use sobras::kernel::{self, Search};
+use sobras::layers;
 use sobras::line::{Line, Pool, surprise};
 use sobras::model::{self, Engine, Questions};
 use sobras::pair;
@@ -135,6 +136,9 @@ enum Command {
     /// Say how much memory the graphics cards have, and how much is free
     #[command(name = pair::CARDS, hide = true)]
     Cards,
+    /// Say what this machine can lend to a model that fits in no card
+    #[command(name = layers::WEIGH, hide = true)]
+    Weigh,
     /// Do the pieces of a kernel, told one by one
     #[command(name = kernel::WORK, hide = true)]
     Kernel { kernel: PathBuf, join: Join },
@@ -382,6 +386,7 @@ fn run(cli: Cli) -> Result<bool> {
         Command::Compare { .. }
             | Command::Machines
             | Command::Cards
+            | Command::Weigh
             | Command::Kernel { .. }
             | Command::Model { .. }
     ) && !awake::stay()
@@ -518,6 +523,7 @@ fn run(cli: Cli) -> Result<bool> {
                 println!("{total} {free}");
             }
         }
+        Command::Weigh => model::weigh()?,
         Command::Listen { address } => bench::net::listen(&address)?,
     }
     Ok(true)

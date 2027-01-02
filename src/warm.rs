@@ -26,8 +26,9 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, ChildStdout, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -103,6 +104,10 @@ pub struct Warm {
     state: Mutex<State>,
     /// Rings when there is an answer, or nobody reads.
     bell: Condvar,
+    /// Whether it ended, with nobody to see it.
+    gone: Arc<AtomicBool>,
+    /// What it needs until it ends: what joins it with its team.
+    needs: Option<Box<dyn Send + Sync>>,
     _scratch: Scratch,
 }
 
@@ -179,6 +184,8 @@ impl Warm {
         let errors = scratch.0.join("errors");
         let file = File::create(&errors)?;
         let ((sender, started), (last, ended)) = (channel(), channel());
+        let gone = Arc::new(AtomicBool::new(false));
+        let went = gone.clone();
         // Linux ends a command when the thread that started it ends, so this
         // one stays for as long as the command does.
         thread::spawn(move || {
@@ -189,6 +196,7 @@ impl Warm {
                     let (group, ended) = (running.group(), running.wait());
                     // Another one may be about to take its place.
                     group.clear();
+                    went.store(true, Ordering::Relaxed);
                     let _ = last.send(ended);
                 }
                 Err(error) => drop(sender.send(Err(error))),
@@ -218,8 +226,15 @@ impl Warm {
             ended: Mutex::new(ended),
             state: Mutex::new(state),
             bell: Condvar::new(),
+            gone,
+            needs: None,
             _scratch: scratch,
         })
+    }
+
+    /// Keeps something for as long as the command is open.
+    pub fn keep(&mut self, needs: impl Send + Sync + 'static) {
+        self.needs = Some(Box::new(needs));
     }
 
     pub fn group(&self) -> Group {
@@ -228,6 +243,10 @@ impl Warm {
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().expect("what is known of it is never left broken")
+    }
+
+    pub fn is_gone(&self) -> bool {
+        self.gone.load(Ordering::Relaxed)
     }
 
     /// How long since its last piece.

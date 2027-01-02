@@ -456,10 +456,10 @@ impl Coordinator {
             .map(|(&key, member)| (key, Some(member.role), member.machine.clone()))
             .chain(members.waiting.iter().map(|(&key, machine)| (key, None, Some(machine.clone()))))
             .map(|(key, role, machine)| {
-                (key, Listed { key, role, machine, working: None, slow: Vec::new() })
+                (key, Listed { key, role, machine, working: None, slow: Vec::new(), paused: false })
             })
             .collect();
-        for (key, machine, working, slow) in board.machines() {
+        for (key, machine, working, slow, paused) in board.machines() {
             let role = self.owner.eq(&key).then_some(Role::Owner);
             let row = listed.entry(key).or_insert(Listed {
                 key,
@@ -467,10 +467,12 @@ impl Coordinator {
                 machine: None,
                 working: None,
                 slow: Vec::new(),
+                paused: false,
             });
             row.machine = Some(machine.clone());
             row.working = Some(working);
             row.slow = slow.to_vec();
+            row.paused = paused;
         }
         listed.into_values().collect()
     }

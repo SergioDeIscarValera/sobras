@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -14,6 +15,7 @@ use serde_json::{Value, json};
 
 use crate::Result;
 use crate::form::{self, Field};
+use crate::layers;
 use crate::line::{Line, surprise};
 use crate::model::{self, Asked, CHAT, Engine, HELLO, IMAGE, Questions, SPEECH, WORDS};
 use crate::protocol::{Outcome, Part, Printed, Reply, Request};
@@ -25,6 +27,8 @@ use crate::trail::Trail;
 const QUIET: Duration = Duration::from_secs(60);
 /// How long an answer may be silent before looking whether its caller is still there.
 const LOOK: Duration = Duration::from_millis(250);
+/// How long to wait before looking for other machines, when one of a team went away.
+const AGAIN: Duration = Duration::from_secs(2);
 const LARGEST_HEAD: u64 = 64 * 1024;
 const LARGEST_BODY: usize = 16 << 20;
 /// The same for a sound, which is cut before it goes to a machine.
@@ -68,6 +72,8 @@ pub fn serve(line: Arc<Line>, address: Address) -> Result<()> {
     let sizes =
         address.models.iter().map(|(path, _)| model::share(path)).collect::<Result<Vec<_>>>()?;
     let (mut models, mut opened) = (Vec::<Model>::new(), Vec::new());
+    // They are placed in the order given: each one waits until the one before has its job.
+    let mut turn = None;
     for (place, (path, engine)) in address.models.into_iter().enumerate() {
         // A folder may have a point in its name.
         let name = if path.is_dir() { path.file_name() } else { path.file_stem() };
@@ -75,29 +81,25 @@ pub fn serve(line: Arc<Line>, address: Address) -> Result<()> {
         if models.iter().any(|model| model.name == name) {
             return Err(format!("there are two models with the name {name}").into());
         }
-        // One question for each machine, so that they open the model before anybody waits.
-        let hello = Asked { path: HELLO.into(), ..Asked::default() };
-        let hello = serde_json::to_string(&hello)?;
-        let order = model::order(Questions {
-            model: path,
-            engine,
-            items: (0..count).map(|_| &hello).collect(),
-            at_once: address.at_once,
-            hosts: address.hosts.clone(),
-            retries: 2,
-            keep: None,
-            whole: true,
-            open: true,
-            others: [&sizes[..place], &sizes[place + 1..]].concat(),
-        })?;
-        let (job, _) = submit::send(&line, order)?;
         let (asks, asked) = channel();
         let (to, hellos) = channel();
-        let waiting = Arc::new(Waiting::new((0..count).map(|at| (at, to.clone())).collect()));
-        let (adder, fails) = ((line.clone(), waiting.clone()), broken.clone());
-        thread::spawn(move || fails.send(add(&adder.0, job, count, asked, &adder.1)));
-        let (giver, fails) = (line.clone(), broken.clone());
-        thread::spawn(move || fails.send(give(&giver, job, &waiting)));
+        let fails = broken.clone();
+        let opens = Opens {
+            line: line.clone(),
+            path,
+            engine,
+            at_once: address.at_once,
+            hosts: address.hosts.clone(),
+            count,
+            others: [&sizes[..place], &sizes[place + 1..]].concat(),
+        };
+        let (done, next) = channel();
+        let before: Option<Receiver<()>> = turn.replace(next);
+        thread::spawn(move || {
+            // The one before never says anything: it lets go, also if it failed.
+            let _ = before.map(|before| before.recv());
+            fails.send(opens.attend(&asked, to, done))
+        });
         models.push(Model { name: name.clone(), asks });
         opened.push((name, hellos));
     }
@@ -140,6 +142,78 @@ pub fn serve(line: Arc<Line>, address: Address) -> Result<()> {
         }
     });
     breaks.recv()?
+}
+
+/// A model, and where to open it.
+struct Opens {
+    line: Arc<Line>,
+    path: PathBuf,
+    engine: Engine,
+    at_once: usize,
+    hosts: Vec<String>,
+    /// The machines that there are.
+    count: usize,
+    /// The MiB of the other models that may be beside.
+    others: Vec<u64>,
+}
+
+impl Opens {
+    /// Answers what is asked of it for as long as the pool is there. If several machines had
+    /// it together and one goes away, looks for others.
+    fn attend(&self, asked: &Receiver<Ask>, hello: Sender<Heard>, turn: Sender<()>) -> Result<()> {
+        let (mut hello, mut turn) = (Some(hello), Some(turn));
+        loop {
+            let team = match self.engine {
+                Engine::Llama => layers::place(&self.line, &self.path, &self.hosts)?,
+                Engine::Sd => Vec::new(),
+            };
+            let alone = team.is_empty();
+            // One question for each machine, so that they open the model before anybody waits.
+            let count = if alone { self.count } else { team.len() };
+            let question = Asked { path: HELLO.into(), ..Asked::default() };
+            let question = serde_json::to_string(&question)?;
+            let mut order = model::order(Questions {
+                model: self.path.clone(),
+                engine: self.engine,
+                items: (0..count).map(|_| &question).collect(),
+                at_once: self.at_once,
+                hosts: self.hosts.clone(),
+                retries: 2,
+                keep: None,
+                whole: true,
+                open: true,
+                others: self.others.clone(),
+            })?;
+            order.team = team;
+            let (job, _) = submit::send(&self.line, order)?;
+            drop(turn.take());
+            // Of a team, only the first one has something to say.
+            let heard = if alone { count } else { 1 };
+            let hello = hello.take();
+            let first = (0..heard).filter_map(|at| Some((at, hello.clone()?)));
+            let waiting = Waiting::new(first.collect());
+            drop(hello);
+            let over = AtomicBool::new(false);
+            let ended = thread::scope(|scope| {
+                let giver = scope.spawn(|| {
+                    let given = give(&self.line, job, &waiting);
+                    over.store(true, Ordering::Relaxed);
+                    given
+                });
+                let added = add(&self.line, job, count, asked, &waiting, &over);
+                added.and(giver.join().expect("it does not panic"))
+            });
+            if alone {
+                return ended;
+            }
+            let why = ended.err().map(|why| format!(": {why}")).unwrap_or_default();
+            eprintln!(
+                "those that had {} together lost it{why}. Opening it again",
+                self.path.display()
+            );
+            thread::sleep(AGAIN);
+        }
+    }
 }
 
 /// Those that wait for the answer to a piece, in the order of the pieces.
@@ -185,15 +259,22 @@ enum Ask {
     Leave(Place),
 }
 
-/// Adds to the job what is asked, after its first pieces, with all that gathers while a message travels.
+/// Adds to the job what is asked, after its first pieces, with all that gathers while a
+/// message travels, until the job is over.
 fn add(
     line: &Line,
     job: u64,
     mut from: usize,
-    asked: Receiver<Ask>,
+    asked: &Receiver<Ask>,
     waiting: &Waiting,
+    over: &AtomicBool,
 ) -> Result<()> {
-    while let Ok(first) = asked.recv() {
+    while !over.load(Ordering::Relaxed) {
+        let first = match asked.recv_timeout(LOOK) {
+            Ok(first) => first,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
         let (mut items, mut trails, mut left) = (Vec::new(), Vec::new(), Vec::new());
         let mut all = waiting.lock().expect("a list is never left broken");
         let (mut next, mut load) = (Some(first), 0);
@@ -215,7 +296,14 @@ fn add(
         if !items.is_empty() {
             let count = items.len();
             let request = Request::Add { job, from, items: items.iter().collect(), trails };
-            line.patiently(|| line.ask(&request))?;
+            if let Err(error) = line.patiently(|| line.ask(&request)) {
+                let mut all = waiting.lock().expect("a list is never left broken");
+                let why = error.to_string();
+                for to in (from..from + count).filter_map(|index| all.remove(&index)) {
+                    let _ = to.send(Heard::Whole(Reached::failed(503, &why)));
+                }
+                return Err(error);
+            }
             from += count;
         }
         if !left.is_empty() {

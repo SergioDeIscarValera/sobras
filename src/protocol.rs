@@ -219,6 +219,8 @@ pub struct Listed {
     pub working: Option<usize>,
     /// What slows it down.
     pub slow: Vec<String>,
+    /// Whether it takes no more work, because of who uses it, its battery or its team.
+    pub paused: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

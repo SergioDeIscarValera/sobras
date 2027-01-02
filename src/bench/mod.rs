@@ -54,6 +54,21 @@ pub fn run(folder: &Path, peer: Option<&str>) -> Result<Report> {
     })
 }
 
+/// GB/s that the best card reads, whether its memory is that of the machine, and GB/s that
+/// this reads.
+pub fn speeds() -> Result<(f64, bool, f64)> {
+    let mut system = System::new()?;
+    system.refresh_memory();
+    let threads = thread::available_parallelism().map_or(1, |n| n.get());
+    let memory = memory::measure(&system, threads).read_gb_s;
+    let cards = gpu::measure(&mut Vec::new());
+    let best = cards.iter().max_by(|one, other| {
+        let speed = |card: &crate::report::Gpu| (card.is_discrete(), card.read_gb_s);
+        speed(one).partial_cmp(&speed(other)).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    Ok(best.map_or((memory, true, memory), |best| (best.read_gb_s, !best.is_discrete(), memory)))
+}
+
 /// A part that fails is a line in the report, not the end of it.
 fn keep<T>(part: &str, measured: Result<T>, missing: &mut Vec<String>) -> Option<T> {
     measured.map_err(|error| missing.push(format!("{part}: {error}"))).ok()

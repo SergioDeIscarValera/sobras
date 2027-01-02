@@ -251,7 +251,7 @@ impl Group {
         Spent {
             // In tenths of a microsecond.
             cpu: (times.TotalUserTime + times.TotalKernelTime) as f64 / 1e7,
-            memory: limits.PeakJobMemoryUsed as u64,
+            memory: self.held().unwrap_or(limits.PeakJobMemoryUsed as u64),
             card: self.uses_card(),
         }
     }
@@ -281,6 +281,34 @@ impl Group {
         };
         let count = if known == 0 { 0 } else { (list[0] >> 32).min(64) };
         list[1..=count].iter().map(|process| *process as u32).collect()
+    }
+
+    /// The ordinary memory that its processes have now, or none if they ended. What they have
+    /// reserved would not do: it counts the memory of the card too.
+    fn held(&self) -> Option<u64> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::ProcessStatus::{
+            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+        };
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        let each = self.processes().into_iter().filter_map(|process| {
+            let mut counters = PROCESS_MEMORY_COUNTERS::default();
+            let size = size_of_val(&counters) as u32;
+            // SAFETY: the handle is new and has no other owner, and the size is the one of
+            // what is written.
+            let known = unsafe {
+                let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process);
+                if process.is_null() {
+                    return None;
+                }
+                let process = OwnedHandle::from_raw_handle(process);
+                K32GetProcessMemoryInfo(process.as_raw_handle(), &raw mut counters, size)
+            };
+            (known != 0).then_some(counters.WorkingSetSize as u64)
+        });
+        each.reduce(|all, one| all + one).filter(|all| *all > 0)
     }
 
     /// Asks for the full speed of the machine. Windows puts on its slow cores what runs

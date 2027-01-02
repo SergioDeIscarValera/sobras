@@ -69,6 +69,9 @@ const SMALL: u64 = 64 << 20;
 /// Without memory, this part of it is got back at once: what runs goes on growing.
 /// A piece alone that takes less is not stopped, because it is not its fault.
 const PART_BACK: u64 = 4;
+/// How long memory has to lack before the only piece is stopped: a program that closes, or
+/// one that opens, may take it for a moment.
+const PATIENCE: Duration = Duration::from_secs(3);
 /// How long a command that stays open may wait for its next piece.
 const WARMTH: Duration = Duration::from_secs(10);
 /// Machines that may ask for parts of files at once.
@@ -560,10 +563,12 @@ impl Agent {
     /// While something runs, sees what it uses and that the memory does not end.
     fn watch(self: Arc<Self>) {
         let Some(mut memory) = Memory::new() else { return };
-        let mut looked = Instant::now();
+        let (mut looked, mut short) = (Instant::now(), None);
         loop {
             let (total, available) = memory.read();
             let left = available.saturating_sub(spare(total));
+            let since = (left == 0).then(|| *short.get_or_insert_with(Instant::now));
+            short = since;
             let idle = self.hands().running.is_empty();
             if idle {
                 // What stays open is closed by then, and gives back its memory.
@@ -574,7 +579,9 @@ impl Agent {
                 }
                 continue;
             }
-            if left == 0 && self.relieve(total) {
+            // Below half of what stays free, the system could stop anything.
+            let sure = |since: Instant| since.elapsed() > PATIENCE || available < spare(total) / 2;
+            if since.is_some_and(|since| self.relieve(total, sure(since))) {
                 continue;
             }
             self.look();
@@ -669,8 +676,9 @@ impl Agent {
         }
     }
 
-    /// Stops what it takes to get memory back. Returns whether there was what to stop.
-    fn relieve(&self, total: u64) -> bool {
+    /// Stops what it takes to get memory back, and a piece that is alone only if it is sure
+    /// that it lacks. Returns whether there was what to stop.
+    fn relieve(&self, total: u64, sure: bool) -> bool {
         let mut open = self.opened();
         let count = open.len();
         // Those that others have too are at work.
@@ -684,7 +692,7 @@ impl Agent {
         let used: Vec<u64> = Group::spent_by(&groups).iter().map(|spent| spent.memory).collect();
         let (count, largest) = (used.len(), used.iter().copied().max().unwrap_or(0));
         let enough = total / PART_BACK;
-        if largest < if count == 1 { enough } else { SMALL } {
+        if count == 1 && !sure || largest < if count == 1 { enough } else { SMALL } {
             return false;
         }
         let (mut stopped, mut back) = (Vec::new(), 0);

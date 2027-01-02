@@ -29,6 +29,9 @@ pub const AWAY: Duration = Duration::from_secs(300);
 /// What one in a team has besides: if it goes, all of them begin again, and a model that takes a
 /// minute to open is worth more than these seconds.
 const TOGETHER: Duration = Duration::from_secs(30);
+/// How long a machine that ran out of memory waits to open a program again. The next time it
+/// waits twice as long.
+const REST: Duration = Duration::from_secs(60);
 /// When its connection breaks, it has only this long to call again.
 const RETURN: Duration = Duration::from_secs(3);
 /// How much sooner another has to end a piece to take it from who holds it.
@@ -285,6 +288,8 @@ struct Work {
     meant: HashMap<usize, (Key, Instant)>,
     /// Machines that cannot do this job, and why.
     unable: HashMap<Key, String>,
+    /// Those of them that may try again, when, and how long they wait each time.
+    resting: HashMap<Key, (Option<Instant>, Duration)>,
     /// What its pieces say, if they are followed and nobody was told yet.
     lines: BTreeMap<usize, Said>,
     /// What they have given before they end, that nobody was told yet.
@@ -672,6 +677,7 @@ impl Board {
             moved: HashMap::new(),
             meant: HashMap::new(),
             unable: HashMap::new(),
+            resting: HashMap::new(),
             lines: BTreeMap::new(),
             parts: Vec::new(),
             until: now + AWAY,
@@ -1483,7 +1489,16 @@ impl Board {
                 work.memory = work.memory.max(memory);
                 if alone {
                     let reason = "it runs out of memory with what it has open";
-                    work.unable.insert(key, format!("{reason}: a piece took {}", gib(memory)));
+                    let reason = format!("{reason}: a piece took {}", gib(memory));
+                    // Those that it did at once all stop.
+                    if work.job.warm && !work.unable.contains_key(&key) {
+                        // Whoever uses the machine may close what they had open.
+                        let rest = work.resting.get(&key).map_or(REST, |(_, rest)| *rest * 2);
+                        work.resting.insert(key, (Some(now + rest), rest));
+                        let host = host.unwrap_or_default();
+                        work.notes.push(format!("{host} rests for a while: {reason}"));
+                    }
+                    work.unable.insert(key, reason);
                 }
                 // With others at its side, knowing how much it takes is enough.
                 if !elsewhere {
@@ -1681,6 +1696,13 @@ impl Board {
             // It may be only the network.
             if let Some((machine, held)) = self.take_off(*key) {
                 self.absent.insert(*key, Absent { machine, since: now, held });
+            }
+        }
+        for work in self.jobs.values_mut() {
+            for (key, (until, _)) in &mut work.resting {
+                if until.take_if(|until| now > *until).is_some() {
+                    work.unable.remove(key);
+                }
             }
         }
         self.lately.clear();
@@ -2671,6 +2693,43 @@ mod tests {
         board.done(B, again, ended(0));
         let finished = results(&mut board, number, now);
         assert_eq!((finished.last().unwrap().index, finished.last().unwrap().tries), (8, 1));
+    }
+
+    #[test]
+    fn a_machine_without_memory_for_a_moment_comes_back() {
+        let (mut board, mut now) = pair();
+        let items = (0..2).map(|item| item.to_string()).collect();
+        let open = Job { lanes: 4, warm: true, open: true, items, ..job(0, None) };
+        let number = board.submit(open, now);
+        for key in [A, B] {
+            let first = load(&mut board, key);
+            board.done(key, first[0].id, ended(0));
+        }
+        board.pause(B, true);
+        let mut asked = 2;
+        for (rest, notes) in [(60, 1), (120, 1)] {
+            let items = (0..3).map(|item| item.to_string()).collect();
+            assert!(board.add(number, asked, &items, Vec::new()));
+            asked += 3;
+            let held = load(&mut board, A);
+            assert!(held.len() > 1);
+            for piece in &held {
+                let outcome = Outcome::Squeezed { memory: GIB, alone: true };
+                board.done_at(A, piece.id, outcome, now);
+            }
+            assert_eq!(board.notes(number).len(), notes);
+            let stay = |board: &mut Board, now| {
+                for key in [A, B] {
+                    board.hear(key, &[], now);
+                }
+                board.sweep(now);
+            };
+            stay(&mut board, now + Duration::from_secs(rest - 1));
+            assert!(load(&mut board, A).is_empty());
+            now += Duration::from_secs(rest + 1);
+            stay(&mut board, now);
+        }
+        assert!(!load(&mut board, A).is_empty());
     }
 
     #[test]

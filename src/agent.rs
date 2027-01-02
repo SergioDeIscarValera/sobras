@@ -795,7 +795,7 @@ impl Agent {
             return Err("it was no longer wanted".into());
         }
         let given: HashSet<&str> = inputs.iter().map(|input| input.name.as_str()).collect();
-        let mut made = walk(&folder)?;
+        let mut made = walk(&folder, false)?;
         let skip = |name: &str| piece.skip.iter().any(|pattern| matches(pattern, name));
         made.retain(|(name, _)| !given.contains(name.as_str()) && !skip(name));
         let mut long = false;

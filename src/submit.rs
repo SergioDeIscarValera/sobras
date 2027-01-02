@@ -107,10 +107,12 @@ fn names(inputs: &[PathBuf]) -> Result<Vec<(String, PathBuf)>> {
     for input in inputs {
         let explain = |error| format!("{}: {error}", input.display());
         let whole = fs::canonicalize(input).map_err(explain)?;
-        let name = whole.file_name().and_then(|name| name.to_str());
+        // By the name it was called: a model that was downloaded may be a link to a file
+        // that has a hash for a name. `.` has none of its own.
+        let name = input.file_name().or_else(|| whole.file_name()).and_then(|name| name.to_str());
         let name = name.ok_or_else(|| format!("{} has no usable name", input.display()))?;
         if whole.is_dir() {
-            for (inner, path) in walk(&whole)? {
+            for (inner, path) in walk(&whole, true)? {
                 files.push((format!("{name}/{inner}"), path));
             }
         } else {
@@ -523,5 +525,23 @@ mod tests {
         let names: Vec<_> = files.iter().map(|(file, _)| file.name.as_str()).collect();
         assert_eq!(names, ["scene/main.blend", "scene/textures/wood.png"]);
         assert!(gather(&[scene.clone(), scene]).is_err());
+    }
+
+    /// As Hugging Face keeps what it downloads.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_file_is_sent_with_its_own_name() {
+        let folder = Folder::new();
+        fs::create_dir_all(folder.0.join("snapshot")).unwrap();
+        fs::write(folder.0.join("5f70bf18a0"), "a model").unwrap();
+        let link = folder.0.join("snapshot/model.gguf");
+        std::os::unix::fs::symlink("../5f70bf18a0", &link).unwrap();
+        for (input, name) in
+            [(link, "model.gguf"), (folder.0.join("snapshot"), "snapshot/model.gguf")]
+        {
+            let files = gather(&[input]).unwrap();
+            assert_eq!(files.len(), 1);
+            assert_eq!((&files[0].0.name[..], files[0].0.blob.size), (name, 7));
+        }
     }
 }

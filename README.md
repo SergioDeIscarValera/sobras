@@ -61,7 +61,8 @@ asks for one at a time.
 - A piece that fails is tried twice more, on another machine if there is one.
 - A file travels once to each machine, however many pieces need it. One of 8 MB or
   more goes in parts, and the machines give them to each other on port 7629. If a
-  firewall closes it in one of the two, the other is enough.
+  firewall closes it in one of the two, the other is enough. A machine that is far gets
+  them by several connections at once.
 - What travels between machines is packed with zstd if that makes it smaller.
 - Work runs behind the programs of whoever uses the machine, and none starts on
   battery. `sobras join --when-idle` also waits for the keyboard to rest.

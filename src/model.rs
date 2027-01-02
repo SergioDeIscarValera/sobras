@@ -186,6 +186,11 @@ fn size(model: &Path) -> Result<u64> {
     Ok(sizes.sum::<Result<u64>>()? >> 20)
 }
 
+/// The MiB of ordinary memory for what was said in other conversations: part of what is free.
+fn remembers() -> u64 {
+    (memory().unwrap_or(0) / 4).min(8192)
+}
+
 /// The MiB of a card that a model takes beside others, until it is opened once and seen.
 /// Besides its file it was from 0.2 to 1.8 GiB, and nothing in the file says how much.
 pub fn share(model: &Path) -> Result<u64> {
@@ -227,11 +232,14 @@ fn says(word: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&all).into_owned())
 }
 
-/// The MiB that are free in the cards that llama.cpp uses, or in the machine if none. The
-/// other server does not say it.
-fn free() -> Option<u64> {
-    let cards = read_free(&says(CARDS)?);
-    cards.or_else(|| Memory::new().map(|mut memory| memory.read().1 >> 20))
+/// The MiB that are free in the cards that llama.cpp uses. The other server does not say it.
+fn cards() -> Option<u64> {
+    read_free(&says(CARDS)?)
+}
+
+/// The MiB that are free in the machine.
+fn memory() -> Option<u64> {
+    Memory::new().map(|mut memory| memory.read().1 >> 20)
 }
 
 /// Says what this machine can lend to a model that has to be cut.
@@ -347,7 +355,7 @@ pub fn work(model: &Path, engine: Engine, at_once: usize, whole: bool, others: &
         return lend(model, ports[seat]);
     }
     let others: Vec<u64> = others.split(',').filter_map(|size| size.parse().ok()).collect();
-    let (server, took) = match Server::fit(model, engine, at_once, &others) {
+    let (server, took) = match Server::fit(model, engine, at_once, whole, &others) {
         Ok(server) => server,
         Err(reason) => {
             println!("@sobras unable {reason}");
@@ -471,16 +479,19 @@ impl Server {
         model: &Path,
         engine: Engine,
         at_once: usize,
+        talks: bool,
         others: &[u64],
     ) -> Result<(Self, Option<(u64, u64)>)> {
         if others.is_empty() {
-            return Ok((Self::open(model, engine, at_once, None)?, None));
+            let card = (engine == Engine::Llama).then(cards).flatten();
+            return Ok((Self::open(model, engine, at_once, talks, card, None)?, None));
         }
         let (size, share) = (size(model)?, share(model)?);
         let beside = std::env::var(BESIDE).unwrap_or_default();
         let mut beside: Beside = serde_json::from_str(&beside).unwrap_or_default();
         loop {
-            let before = free();
+            let card = cards();
+            let before = card.or_else(memory);
             let leave = before.and_then(|free| leave(free, size, share, others, &beside));
             if leave.is_none()
                 && before.is_some()
@@ -489,9 +500,11 @@ impl Server {
                 beside = left;
                 continue;
             }
-            match Self::open(model, engine, at_once, leave) {
+            match Self::open(model, engine, at_once, talks, card, leave) {
                 Ok(server) => {
-                    let took = before.zip(free()).map(|(had, has)| had.saturating_sub(has));
+                    let took = before
+                        .zip(cards().or_else(memory))
+                        .map(|(had, has)| had.saturating_sub(has));
                     // To make an image takes more than to wait for one.
                     let least = if engine == Engine::Sd { share } else { 0 };
                     let took = took.map(|took| took.max(least));
@@ -503,8 +516,16 @@ impl Server {
         }
     }
 
-    /// Opens a model in all the memory, or leaves these MiB.
-    fn open(model: &Path, engine: Engine, at_once: usize, leave: Option<u64>) -> Result<Self> {
+    /// Opens a model in all the memory of a card with these MiB free, or leaves some. Of who talks it remembers what was
+    /// said before, to read it once.
+    fn open(
+        model: &Path,
+        engine: Engine,
+        at_once: usize,
+        talks: bool,
+        card: Option<u64>,
+        leave: Option<u64>,
+    ) -> Result<Self> {
         let (program, [_, _, whose]) = (engine.program(), engine.names());
         // Nobody else takes it in the instant until the server does.
         let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port();
@@ -521,7 +542,16 @@ impl Server {
                 if let Some(leave) = leave {
                     command.args(["--fit-target", &leave.to_string()]);
                 }
+                // With all of it in the card its threads only wait, and each one burns a core. Those
+                // of a team are for the layers that stay out.
+                if layers::seat().is_none() && card >= Some(size(model)? + layers::WORKING) {
+                    command.args(["--threads", "2"]);
+                }
                 let team = layers::seat().filter(|(_, ports)| ports.len() > 1);
+                // By itself it puts away up to 8 GiB of what it read, in any machine. Between two
+                // questions, a team would do so in thousands of trips: 34 s at 3 ms.
+                let most = if talks && team.is_none() { remembers() } else { 0 };
+                command.env("LLAMA_ARG_CACHE_RAM", most.to_string());
                 if cfg!(windows) || team.is_some() {
                     // It reads the file by parts: Windows counts as taken all that is mapped of
                     // it, and most of it goes to the cards. An older one ignores what it does
@@ -531,9 +561,6 @@ impl Server {
                 if let Some((0, ports)) = team {
                     let lent = ports[1..].iter().map(|port| format!("127.0.0.1:{port}"));
                     command.args(["--rpc", &lent.collect::<Vec<_>>().join(",")]);
-                    // Between two questions it would put away what it read of the first one. It
-                    // reads it in thousands of trips to the other machines: 34 s at 3 ms.
-                    command.env("LLAMA_ARG_CACHE_RAM", "0");
                     // It gives up on this one if a layer stays out of the cards.
                     command.env("LLAMA_ARG_FLASH_ATTN", "on");
                 }

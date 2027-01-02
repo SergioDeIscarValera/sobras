@@ -237,7 +237,12 @@ NVIDIA and AMD, on Linux and Windows. They answered 1900 questions in 92.8 s, 20
 and 21.1 adding what each one does alone, with the time to open the model included. That was
 Qwen3 1.7B in 8 bits, chosen because it fits a card of 4 GB.
 
-What is left is its round to spend less. A GTX 1660 Ti gives 1124 tokens a second in the
+In its round to spend less, three cards, an RTX 4060, an RTX 3050 Ti and a GTX 1660 Ti, answered
+2400 of those questions in 40.7 s, 59.0 a second, and 58.5 adding what each one does alone. The
+server burnt 10 cores to wait for the card, and now 1.5; and it filled the memory of a machine
+with what it had read, until it was stopped, and now it does not grow.
+
+What is left is to know it better. A GTX 1660 Ti gives 1124 tokens a second in the
 benchmark of llama.cpp, and from 590 to 700 in its server. The benchmark does not count the
 questions that come in, which cost as much as what is written. And this card works by blocks of
 64: to write 16 words at once takes 58 ms, and 64 take 57. The options of the server that were

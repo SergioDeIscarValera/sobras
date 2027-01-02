@@ -32,7 +32,7 @@ use crate::submit::{self, Order};
 pub const WEIGH: &str = "weigh";
 /// The MiB of each card that are not for layers: what llama.cpp leaves free, and the least
 /// that it works with.
-const WORKING: u64 = 1024 + 512;
+pub const WORKING: u64 = 1024 + 512;
 /// The MiB of ordinary memory that stay free for the rest of the machine.
 const SPARE: u64 = 2048;
 /// Times that a token goes to each other machine and back, by what was seen.

@@ -351,6 +351,7 @@ impl Agent {
                 port,
                 memory: total - spare(total).min(total),
                 near: None,
+                bf16: health::bf16(),
             },
             programs,
             limits,

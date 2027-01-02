@@ -182,7 +182,8 @@ same one with several seeds. Their weights never cross the network while they le
       asks the driver, not yet with a card in trouble
 - [ ] On a laptop with Windows that is locked, the work stays on the fast cores. It is asked
       for, and nobody has measured if that is enough
-- [ ] Warn when runs to be compared go to cards that calculate in a different precision
+- [x] Warn when runs to be compared go to cards that calculate in a different precision. By the
+      generation that the driver says, and not tried yet with the cards
 - [x] The rows of a dataset labelled by a large model on every machine. Two cards of
       different age and precision labelled 77.0 rows a second together, and 76.0 adding
       what each one does alone. Of the 20 likeliest tokens of a row they agree on 19

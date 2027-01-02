@@ -267,6 +267,7 @@ mod tests {
             port: 0,
             memory: 0,
             near: None,
+            bf16: None,
         };
         Listed {
             key: Id([1; 32]),

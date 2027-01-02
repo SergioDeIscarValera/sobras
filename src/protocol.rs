@@ -36,6 +36,10 @@ pub struct Machine {
     /// Its address in the network of its house.
     #[serde(default)]
     pub near: Option<Ipv4Addr>,
+    /// Whether its card calculates by itself in bf16, the numbers of 16 bits in which models
+    /// learn. None if it does not say.
+    #[serde(default)]
+    pub bf16: Option<bool>,
 }
 
 /// A program that has to be the same in every machine, or the parts of a

@@ -14,9 +14,9 @@ use crate::items::Items;
 use crate::join::{Join, Total};
 use crate::line::{Line, surprise};
 use crate::protocol::{Finished, Job, Outcome, Part, Printed, Program, Reply, Request, Said};
-use crate::record::{self, Record};
+use crate::record::Record;
 use crate::span::Span;
-use crate::store::{Blob, Named, blob_of, inside, receive, walk};
+use crate::store::{Blob, Named, blob_of, inside, put, receive, walk};
 
 /// How many pieces have their files brought together.
 const BATCH: usize = 100;
@@ -51,6 +51,8 @@ pub struct Order {
     pub env: Vec<(String, String)>,
     /// Files that are not brought back.
     pub skip: Vec<String>,
+    /// Those from which a piece that is cut can go on.
+    pub checkpoint: Vec<String>,
     /// Whether to show what the pieces print before they end.
     pub follow: bool,
     /// Pieces that the command does at once, if it stays open and does several.
@@ -132,6 +134,7 @@ fn names(inputs: &[PathBuf]) -> Result<Vec<(String, PathBuf)>> {
 pub enum News {
     Lines(Vec<Said>),
     Parts(Vec<Part>),
+    Saved(Vec<(usize, Vec<Named>)>),
     Finished(Vec<Finished>),
     Status { running: usize, machines: usize },
     Broken(crate::Error),
@@ -142,7 +145,8 @@ pub fn follow(line: &Line, job: u64, news: &Sender<News>) -> Result<()> {
     let (mut seen, mut total) = (0, usize::MAX);
     while seen < total {
         let reply = line.patiently(|| line.ask(&Request::Watch { job, seen }))?;
-        let Reply::Progress { finished, lines, parts, running, machines, total: known } = reply
+        let Reply::Progress { finished, lines, parts, saved, running, machines, total: known } =
+            reply
         else {
             return Err(surprise());
         };
@@ -151,6 +155,9 @@ pub fn follow(line: &Line, job: u64, news: &Sender<News>) -> Result<()> {
         news.send(News::Lines(lines))?;
         // Before the pieces that end: some of these are theirs.
         news.send(News::Parts(parts))?;
+        if !saved.is_empty() {
+            news.send(News::Saved(saved))?;
+        }
         news.send(News::Finished(finished))?;
         news.send(News::Status { running, machines })?;
     }
@@ -239,7 +246,7 @@ impl Desk<'_> {
             match self.record.as_ref().and_then(|record| record.has(blob)) {
                 Some(here) => {
                     let _ = fs::remove_file(&part);
-                    record::put(&here, &part)?;
+                    put(&here, &part)?;
                     fs::rename(&part, target)?;
                     // If it was there already, both names were the same file, and stay.
                     let _ = fs::remove_file(part);
@@ -369,6 +376,8 @@ fn prepare(order: Order) -> Result<(Job, Files)> {
         check: order.check,
         env: order.env,
         skip: order.skip,
+        checkpoint: order.checkpoint,
+        saved: Vec::new(),
         follow: order.follow,
         lanes: order.lanes,
         open: order.open,
@@ -427,6 +436,16 @@ pub fn run(line: Arc<Line>, order: Order) -> Result<bool> {
     let places: Vec<usize> = places.filter(|index| !before.contains(&(*index as u64))).collect();
     let missing = places.iter().map(|index| job.items.get(*index)).collect();
     let items = std::mem::replace(&mut job.items, missing);
+    if let Some(record) = &record {
+        job.saved = record.saved(&job.items);
+        let files = job.saved.iter().flat_map(|(_, files)| files);
+        let here = files.filter_map(|file| Some((&file.blob, record.has(&file.blob)?)));
+        let here: Vec<_> = here.collect();
+        line.put_missing(here.iter().map(|(blob, path)| (*blob, path.as_path())))?;
+        if !job.saved.is_empty() {
+            eprintln!("{} go on from where they were", job.saved.len());
+        }
+    }
 
     let (sender, news) = channel();
     sender.send(News::Finished(done))?;
@@ -505,6 +524,14 @@ pub fn run(line: Arc<Line>, order: Order) -> Result<bool> {
                 }
             }
             News::Parts(_) => {}
+            News::Saved(saved) => {
+                for (index, files) in saved {
+                    let index = places.get(index).copied().unwrap_or(index);
+                    if let Some(record) = &mut desk.record {
+                        record.save(&line, desk.items.get(index), files)?;
+                    }
+                }
+            }
             News::Lines(lines) => {
                 for Said { index, host, line } in lines {
                     let clean = if terminal { "\r\x1b[K" } else { "" };

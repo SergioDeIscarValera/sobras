@@ -14,20 +14,31 @@ use crate::items::Items;
 use crate::line::Line;
 use crate::protocol::{Finished, Job, Outcome, Printed};
 use crate::span::Span;
-use crate::store::{Blob, blob_of, receive};
+use crate::store::{Blob, Named, blob_of, receive};
 
 pub struct Record {
     list: File,
     path: PathBuf,
     /// What the pieces made, by its hash.
     files: PathBuf,
+    /// The files of the pieces that ended.
+    made: HashSet<Hash>,
+    /// The last that each item left to go on from there.
+    saved: HashMap<Hash, Vec<Named>>,
 }
 
 /// A piece that went well. Its place may be another if the list of items changes.
-#[derive(Serialize, Deserialize)]
 struct Entry {
     about: Hash,
     finished: Finished,
+}
+
+/// A line of the list.
+#[derive(Serialize, Deserialize)]
+enum Noted {
+    Finished(Hash, Box<Finished>),
+    /// An item that has not ended, and what it left to go on from there.
+    Saved(Hash, Vec<Named>),
 }
 
 /// All that a piece made, with what it printed if it was long.
@@ -43,6 +54,10 @@ fn blobs(finished: &Finished) -> impl Iterator<Item = &Blob> {
     files.iter().map(|file| &file.blob).chain(printed)
 }
 
+fn hash(blob: &Blob) -> Hash {
+    blob.hash
+}
+
 fn went_well(finished: &Finished) -> bool {
     matches!(finished.result, Ok(Outcome::Ended { code: 0, .. }))
 }
@@ -50,13 +65,17 @@ fn went_well(finished: &Finished) -> bool {
 /// What a piece does, which is known by its item. The numbers of a range say it themselves.
 fn about(finished: &Finished, items: &Items) -> Hash {
     let item = if finished.span.is_some() { "" } else { items.get(finished.index) };
+    name(item)
+}
+
+fn name(item: &str) -> Hash {
     Blob::of(item.as_bytes()).hash
 }
 
 /// The same for two jobs if a piece of one is good for the other: where they run, how many
 /// times each piece is tried and which others there are change nothing of it.
 fn key(job: &Job) -> Result<Key> {
-    let same = (&job.command, &job.program, &job.env, &job.skip, &job.inputs);
+    let same = (&job.command, &job.program, &job.env, &job.skip, &job.checkpoint, &job.inputs);
     let text = serde_json::to_string(&(same, job.warm, job.split.is_some()))?;
     Ok(Blob::of(text.as_bytes()).hash)
 }
@@ -80,20 +99,29 @@ impl Record {
             // Where the disk cannot, nobody is told.
             Ok(()) | Err(TryLockError::Error(_)) => {}
         }
-        let (mut known, mut end) = (Vec::new(), 0);
+        let (mut known, mut saved, mut end) = (Vec::new(), HashMap::new(), 0);
         let mut lines = BufReader::new(&list);
         let mut line = Vec::new();
         // The last one may be a half, if it was being written.
         while lines.read_until(b'\n', &mut line)? > 0 && line.ends_with(b"\n") {
-            let Ok(entry) = serde_json::from_slice::<Entry>(&line) else { break };
-            known.push(entry);
+            match serde_json::from_slice(&line) {
+                Ok(Noted::Finished(about, finished)) => {
+                    saved.remove(&about);
+                    known.push(Entry { about, finished: *finished });
+                }
+                Ok(Noted::Saved(about, files)) => {
+                    saved.insert(about, files);
+                }
+                Err(_) => break,
+            }
             end += line.len() as u64;
             line.clear();
         }
         list.set_len(end)?;
         list.seek(SeekFrom::Start(end))?;
-        let record = Self { list, path, files };
+        let mut record = Self { list, path, files, made: HashSet::new(), saved };
         record.forget_changed(&mut known);
+        record.made = known.iter().flat_map(|entry| blobs(&entry.finished)).map(hash).collect();
         let done = match job.split {
             Some(split) => {
                 let done = of_range(split, known);
@@ -107,8 +135,9 @@ impl Record {
 
     /// Leaves out what made a file that is not there or is not the same. It may be also
     /// where it was asked for, and somebody wrote on it.
-    fn forget_changed(&self, known: &mut Vec<Entry>) {
+    fn forget_changed(&mut self, known: &mut Vec<Entry>) {
         let mut seen: HashMap<Hash, bool> = HashMap::new();
+        let mut saved = std::mem::take(&mut self.saved);
         let mut is_same = |blob: &Blob| {
             *seen.entry(blob.hash).or_insert_with(|| {
                 let place = self.place(&blob.hash);
@@ -121,6 +150,8 @@ impl Record {
             })
         };
         known.retain(|entry| blobs(&entry.finished).all(&mut is_same));
+        saved.retain(|_, files| files.iter().all(|file| is_same(&file.blob)));
+        self.saved = saved;
     }
 
     fn place(&self, hash: &Hash) -> PathBuf {
@@ -132,45 +163,86 @@ impl Record {
         Some(self.place(&blob.hash)).filter(|path| path.exists())
     }
 
-    /// Notes those that went well, once their files are here.
-    pub fn note(&mut self, line: &Line, items: &Items, finished: &[Finished]) -> Result<()> {
-        let well = || finished.iter().filter(|finished| went_well(finished));
+    /// Brings files that are not here.
+    fn bring(&self, line: &Line, blobs: &[&Blob]) -> Result<()> {
         line.patiently(|| {
             let mut asked = HashSet::new();
-            let lacks = |blob: &&Blob| asked.insert(blob.hash) && self.has(blob).is_none();
-            let blobs: Vec<&Blob> = well().flat_map(blobs).filter(lacks).collect();
+            let lacks = |blob: &&&Blob| asked.insert(blob.hash) && self.has(blob).is_none();
+            let blobs: Vec<&Blob> = blobs.iter().filter(lacks).copied().collect();
             line.get(&blobs, |position, bytes| {
                 let place = self.place(&blobs[position].hash);
                 let part = place.with_added_extension("part");
                 receive(&part, blobs[position], |to| bytes(to))?;
                 Ok(fs::rename(part, place)?)
             })
-        })?;
+        })
+    }
+
+    fn write(&mut self, noted: &[Noted]) -> Result<()> {
         let mut text = Vec::new();
-        for finished in well() {
-            let about = about(finished, items);
-            serde_json::to_writer(&mut text, &Entry { about, finished: finished.clone() })?;
+        for noted in noted {
+            serde_json::to_writer(&mut text, noted)?;
             text.push(b'\n');
         }
         Ok(self.list.write_all(&text)?)
     }
 
+    /// Notes those that went well, once their files are here.
+    pub fn note(&mut self, line: &Line, items: &Items, finished: &[Finished]) -> Result<()> {
+        let well = || finished.iter().filter(|finished| went_well(finished));
+        let blobs: Vec<&Blob> = well().flat_map(blobs).collect();
+        self.bring(line, &blobs)?;
+        self.made.extend(blobs.into_iter().map(hash));
+        let noted =
+            well().map(|finished| Noted::Finished(about(finished, items), finished.clone().into()));
+        self.write(&noted.collect::<Vec<_>>())?;
+        for finished in well().filter(|finished| finished.span.is_none()) {
+            let old = self.saved.remove(&about(finished, items));
+            self.drop_old(old.unwrap_or_default());
+        }
+        Ok(())
+    }
+
+    /// Notes what an item left to go on from there, in the place of what it left before.
+    pub fn save(&mut self, line: &Line, item: &str, files: Vec<Named>) -> Result<()> {
+        let blobs: Vec<&Blob> = files.iter().map(|file| &file.blob).collect();
+        if let Err(error) = self.bring(line, &blobs) {
+            // The piece goes on, and will leave another.
+            eprintln!("what a piece left to go on from there was not kept: {error}");
+            return Ok(());
+        }
+        self.write(&[Noted::Saved(name(item), files.clone())])?;
+        let old = self.saved.insert(name(item), files);
+        self.drop_old(old.unwrap_or_default());
+        Ok(())
+    }
+
+    /// Removes what nobody would go on from any more: they may be large.
+    fn drop_old(&self, files: Vec<Named>) {
+        if files.is_empty() {
+            return;
+        }
+        let saved = self.saved.values().flatten().map(|file| file.blob.hash);
+        let needed: HashSet<Hash> = saved.chain(self.made.iter().copied()).collect();
+        for file in files.iter().filter(|file| !needed.contains(&file.blob.hash)) {
+            let _ = fs::remove_file(self.place(&file.blob.hash));
+        }
+    }
+
+    /// What these items left when they were cut, with the place of each.
+    pub fn saved(&self, items: &Items) -> Vec<(usize, Vec<Named>)> {
+        let saved = |index| Some((index, self.saved.get(&name(items.get(index)))?.clone()));
+        (0..items.len()).filter_map(saved).collect()
+    }
+
     /// Forgets all of it, once it is where it was asked for.
     pub fn end(self) -> Result<()> {
-        let Self { list, path, files } = self;
+        let Self { list, path, files, .. } = self;
         // Windows removes nothing that is open.
         drop(list);
         fs::remove_dir_all(files)?;
         Ok(fs::remove_file(path)?)
     }
-}
-
-/// Puts a file where it was asked for, without copying it if the disk allows.
-pub fn put(from: &Path, to: &Path) -> Result<()> {
-    if fs::hard_link(from, to).is_err() {
-        fs::copy(from, to)?;
-    }
-    Ok(())
 }
 
 /// The pieces of a range that are in it and do not repeat each other.
@@ -195,7 +267,7 @@ fn of_items(items: &Items, known: Vec<Entry>) -> Vec<Finished> {
     }
     let done = (0..items.len()).filter_map(|index| {
         // Two that are the same were two pieces.
-        let finished = by_item.get_mut(&Blob::of(items.get(index).as_bytes()).hash)?.pop()?;
+        let finished = by_item.get_mut(&name(items.get(index)))?.pop()?;
         Some(Finished { index, ..finished })
     });
     done.collect()
@@ -208,7 +280,7 @@ mod tests {
     fn entry(item: &str, index: usize, span: Option<Span>) -> Entry {
         let result = Err("only to tell them apart".into());
         let finished = Finished { index, span, host: None, tries: 1, result, checked: None };
-        Entry { about: Blob::of(item.as_bytes()).hash, finished }
+        Entry { about: name(item), finished }
     }
 
     #[test]

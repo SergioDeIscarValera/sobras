@@ -201,6 +201,7 @@ pub fn run(line: Arc<Line>, shot: Shot) -> Result<bool> {
         check: 0.0,
         env: Vec::new(),
         skip: Vec::new(),
+        checkpoint: Vec::new(),
         follow: false,
         lanes: 0,
         open: false,

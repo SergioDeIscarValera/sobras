@@ -114,6 +114,14 @@ pub fn inside(folder: &Path, name: &str) -> Result<PathBuf> {
     Ok(name.split('/').fold(folder.to_path_buf(), |path, part| path.join(part)))
 }
 
+/// Puts a file where it was asked for, without copying it if the disk allows.
+pub fn put(from: &Path, to: &Path) -> Result<()> {
+    if fs::hard_link(from, to).is_err() {
+        fs::copy(from, to)?;
+    }
+    Ok(())
+}
+
 /// Every file under a folder, with its name relative to it. Links are left out, or those
 /// to a file count as it.
 pub fn walk(folder: &Path, links: bool) -> Result<Vec<(String, PathBuf)>> {
@@ -214,10 +222,7 @@ impl Store {
         }
         let source = self.path(hash);
         let _ = touch(&source, SystemTime::now());
-        if fs::hard_link(&source, target).is_err() {
-            fs::copy(&source, target)?;
-        }
-        Ok(())
+        put(&source, target)
     }
 
     /// Removes the files used longest ago, but none that `needed` names. It

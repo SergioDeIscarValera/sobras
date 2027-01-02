@@ -135,6 +135,7 @@ pub fn order(questions: Questions) -> Result<Order> {
         check: 0.0,
         env: Vec::new(),
         skip: Vec::new(),
+        checkpoint: Vec::new(),
         follow: false,
         lanes,
     })

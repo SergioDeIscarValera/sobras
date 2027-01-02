@@ -325,7 +325,9 @@ The machines have to be of the same version of llama.cpp, with the `ggml-rpc-ser
 comes in its builds next to `llama-server`. They do nothing else for as long as the model is
 open. Each one keeps the layers that it was given, those of the last model only, so the next time
 they do not travel. A machine without memory or disk for a model is left out of it. If one goes away, the questions that were waiting end with an error, and the
-others open the model again, if they can.
+others open the model again, if they can. Its context is short, some 4000 tokens between all the
+questions, because the layers take the room: a folder with `--ctx-size` in its `options` asks
+for more.
 
 The models stay in memory until you stop it. A machine that gets other work closes its
 model, and opens it again for the next question that it has to answer.

@@ -22,6 +22,9 @@ pub const GONE: Duration = Duration::from_secs(10);
 /// A job is kept for this long if whoever waits for it is not heard: it may be hours of
 /// work, and the network may come back.
 pub const AWAY: Duration = Duration::from_secs(300);
+/// What one in a team has besides: if it goes, all of them begin again, and a model that takes a
+/// minute to open is worth more than these seconds.
+const TOGETHER: Duration = Duration::from_secs(30);
 /// When its connection breaks, it has only this long to call again.
 const RETURN: Duration = Duration::from_secs(3);
 /// A piece that takes down this many machines is not given to one more.
@@ -653,6 +656,13 @@ impl Board {
     fn binds(&self, key: &Key) -> Option<u64> {
         let mut jobs = self.jobs.iter();
         jobs.find(|(_, work)| work.job.open && work.job.team.contains(key)).map(|(job, _)| *job)
+    }
+
+    /// Whether others of a team wait for this machine.
+    fn teams(&self, key: &Key) -> bool {
+        let held = self.seats.get(key).into_iter().flat_map(|seat| seat.holding.keys());
+        let mut jobs = held.filter_map(|id| self.jobs.get(&id.job));
+        jobs.any(|work| !work.job.team.is_empty()) || self.binds(key).is_some()
     }
 
     pub fn inputs(&self, job: u64) -> Option<&Vec<Named>> {
@@ -1510,7 +1520,9 @@ impl Board {
         let gone: Vec<(Key, Machine)> = self
             .seats
             .iter()
-            .filter(|(_, seat)| now > seat.until)
+            .filter(|(key, seat)| {
+                now > seat.until && (now > seat.until + TOGETHER || !self.teams(key))
+            })
             .map(|(key, seat)| (*key, seat.machine.clone()))
             .collect();
         for (key, _) in &gone {
@@ -1932,6 +1944,22 @@ mod tests {
         assert_eq!(why.count(), 1);
         assert!(!board.add(model, 4, &["z"].into_iter().collect(), Vec::new()));
         assert!(next(&mut board, A).is_some() && next(&mut board, B).is_some());
+    }
+
+    #[test]
+    fn one_in_a_team_may_be_silent_for_longer() {
+        let (mut board, now) = pair();
+        let team = Job { team: vec![A, B], open: true, lanes: 4, ..job(2, None) };
+        let model = board.submit(team, now);
+        let (head, lends) = (next(&mut board, A).unwrap(), next(&mut board, B).unwrap());
+        for (key, piece) in [(A, head), (B, lends)] {
+            board.done(key, piece.id, ended(0));
+            board.keeps(key, &[model]);
+        }
+        let mut later = now + GONE + Duration::from_secs(5);
+        assert!(board.sweep(later).is_empty());
+        later += TOGETHER;
+        assert_eq!(board.sweep(later).len(), 2);
     }
 
     #[test]

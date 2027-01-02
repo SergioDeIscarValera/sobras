@@ -1688,20 +1688,21 @@ mod tests {
     #[test]
     fn long_pieces_move_so_that_all_the_machines_end_at_once() {
         // The least is what they could do if pieces moved at no cost.
-        for (pieces, paces, least, still) in [
-            (7, &[1500.0; 4][..], 2625.0, 3040.0),
-            (7, &[1000.0, 1100.0, 1500.0, 1600.0], 2187.0, 3040.0),
-            (5, &[1000.0, 1100.0, 1500.0, 1600.0], 1562.0, 2040.0),
-            (3, &[1000.0, 1000.0], 1500.0, 2040.0),
-            (4, &[1000.0, 1100.0, 1500.0, 3000.0], 1375.0, 2040.0),
-            (2, &[1000.0, 2000.0], 1333.0, 2020.0),
+        for (pieces, paces, least) in [
+            (7, &[1500.0; 4][..], 2625.0),
+            (7, &[1000.0, 1100.0, 1500.0, 1600.0], 2187.0),
+            (5, &[1000.0, 1100.0, 1500.0, 1600.0], 1562.0),
+            (3, &[1000.0, 1000.0], 1500.0),
+            (4, &[1000.0, 1100.0, 1500.0, 3000.0], 1375.0),
+            (2, &[1000.0, 2000.0], 1333.0),
         ] {
+            // Without a word nothing moves.
+            let (still, none) = trainings(pieces, paces, false);
             let (time, moves) = trainings(pieces, paces, true);
+            assert_eq!(none, 0);
             assert!(least / time > 0.8 && time < still * 0.95, "{pieces} on {paces:?}: {time}");
             assert!(moves <= pieces, "{moves}");
         }
-        // Without a word nothing moves.
-        assert_eq!(trainings(7, &[1000.0, 1100.0, 1500.0, 1600.0], false).1, 0);
         // One for each, all the same: nothing to win.
         assert_eq!(trainings(4, &[1000.0; 4], true).1, 0);
     }

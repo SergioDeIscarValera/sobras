@@ -23,6 +23,7 @@ use crate::identity::Identity;
 use crate::limits;
 use crate::line::{Line, Pool, accepted, ask, is_network, surprise};
 use crate::link::{Links, MOST_WAYS, Mate, NEAR, Reached, Ring, Way};
+use crate::near;
 use crate::need::{Gauge, Memory, Need, Spent, spare};
 use crate::pair::{self, Pair, Then};
 use crate::process::{self, Group};
@@ -339,6 +340,7 @@ impl Agent {
                     .collect(),
                 port,
                 memory: total - spare(total).min(total),
+                near: None,
             },
             programs,
             limits,
@@ -423,13 +425,18 @@ impl Agent {
 
     fn attend(self: &Arc<Self>) -> Result<()> {
         let mut channel = self.line.call()?;
-        match self.timed(|| ask(&mut channel, &Request::Join(self.machine.clone())))? {
+        // It may be in another house than the last time.
+        let machine = Machine { near: near::own(), ..self.machine.clone() };
+        match self.timed(|| ask(&mut channel, &Request::Join(machine)))? {
             Reply::Unapproved => {
                 self.drop_all();
                 let key = self.line.key().short();
                 return Err(format!("waiting for approval, with `sobras approve {key}`").into());
             }
-            reply => accepted(reply)?,
+            reply => match accepted(reply)? {
+                Reply::Here(nearer) => self.line.nearer(nearer),
+                _ => return Err(surprise()),
+            },
         };
         eprintln!("in the pool, with {} threads", self.machine.threads);
         let (mut paused, mut looked) = (None, None::<Instant>);

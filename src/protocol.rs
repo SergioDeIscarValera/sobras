@@ -2,6 +2,7 @@
 //! message each, and the bytes of a file follow the message that names it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv4Addr;
 
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +33,9 @@ pub struct Machine {
     /// The most that it may lend.
     #[serde(default)]
     pub memory: u64,
+    /// Its address in the network of its house.
+    #[serde(default)]
+    pub near: Option<Ipv4Addr>,
 }
 
 /// A program that has to be the same in every machine, or the parts of a
@@ -331,6 +335,8 @@ pub enum Request {
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Reply {
     Ok,
+    /// It is in the pool. With a nearer way to the coordinator than the one it came by, if any.
+    Here(Option<String>),
     /// Known, but nobody has approved it yet.
     Unapproved,
     Refused(String),

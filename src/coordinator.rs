@@ -3,10 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Seek, SeekFrom};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -19,6 +19,7 @@ use crate::id::Key;
 use crate::identity::Identity;
 use crate::line::is_silence;
 use crate::link::Ring;
+use crate::near;
 use crate::protocol::{Listed, Machine, PieceId, Reply, Request, Role};
 use crate::share::PART;
 use crate::store::{Blob, Store};
@@ -105,6 +106,8 @@ pub struct Coordinator {
     members: Mutex<Members>,
     board: Mutex<Board>,
     swarm: Mutex<Swarm>,
+    /// Its port, if it listens in all its networks.
+    door: OnceLock<u16>,
     /// Rings when there may be work, or results.
     news: Condvar,
     calls: AtomicUsize,
@@ -120,12 +123,24 @@ impl Coordinator {
             members: Mutex::new(Members::open(home.join("members.json"))?),
             board: Mutex::new(Board::starting_at(started)),
             swarm: Mutex::default(),
+            door: OnceLock::new(),
             news: Condvar::new(),
             calls: AtomicUsize::new(0),
         }))
     }
 
+    /// How a machine of the same house gets here without what joins it to others.
+    fn nearer(&self, from: Option<Ipv4Addr>) -> Option<String> {
+        let (from, own) = (from?, near::own()?);
+        let seen = SocketAddr::from((Ipv4Addr::UNSPECIFIED, *self.door.get()?));
+        let ways = near::ways(Some(from), Some(own), seen);
+        ways.split_once(',').map(|(nearer, _)| nearer.to_owned())
+    }
+
     pub fn serve(self: Arc<Self>, listener: TcpListener) {
+        if let Some(door) = listener.local_addr().ok().filter(|at| at.ip().is_unspecified()) {
+            let _ = self.door.set(door.port());
+        }
         let sweeper = self.clone();
         thread::spawn(move || {
             loop {
@@ -225,8 +240,8 @@ impl Coordinator {
                 continue;
             }
             if let Request::Join(machine) = &request {
-                let address = SocketAddr::new(from, machine.port).to_string();
-                self.swarm().join(channel.peer, address);
+                let seen = SocketAddr::new(from, machine.port);
+                self.swarm().join(channel.peer, seen, machine.near);
             }
             match request {
                 Request::Part { hash, lacks } if self.store.has(&hash) => {
@@ -280,9 +295,10 @@ impl Coordinator {
                 if let Some(member) = self.members().approved.get_mut(&peer) {
                     member.machine = Some(machine.clone());
                 }
+                let nearer = self.nearer(machine.near);
                 self.board().join(peer, machine, Instant::now());
                 self.news.notify_all();
-                Reply::Ok
+                Reply::Here(nearer)
             }
             Request::Next { holding, paused, paired, room, trip, waits } => {
                 let mut board = self.board();
@@ -312,12 +328,12 @@ impl Coordinator {
             }
             Request::Team(job) => {
                 let team = self.board().team(job, &[peer]).ok_or(NO_JOB)?;
-                Reply::Team(self.swarm().team(&team).ok_or("one of the team is not here")?)
+                Reply::Team(self.swarm().team(peer, &team).ok_or("one of the team is not here")?)
             }
             Request::Ring { key, way, failed } => {
                 self.board().team(way.job, &[peer, key]).ok_or(NO_JOB)?;
                 let mut swarm = self.swarm();
-                let mate = swarm.team(&[peer]).and_then(|mut mates| mates.pop());
+                let mate = swarm.team(key, &[peer]).and_then(|mut mates| mates.pop());
                 swarm.ring(key, Ring { mate: mate.ok_or("join first")?, way, failed });
                 drop(swarm);
                 self.news.notify_all();

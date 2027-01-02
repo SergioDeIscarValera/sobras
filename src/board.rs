@@ -1740,7 +1740,7 @@ mod tests {
 
     fn machine(host: &str, os: &str) -> Machine {
         let (host, os, programs) = (host.into(), os.into(), BTreeMap::new());
-        Machine { host, os, threads: 8, run: 1, programs, port: 0, memory: 16 << 30 }
+        Machine { host, os, threads: 8, run: 1, programs, port: 0, memory: 16 << 30, near: None }
     }
 
     fn job(items: usize, threads: Option<usize>) -> Job {

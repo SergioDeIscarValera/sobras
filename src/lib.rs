@@ -20,6 +20,7 @@ pub mod limits;
 pub mod line;
 pub mod link;
 pub mod model;
+mod near;
 pub mod need;
 pub mod pair;
 mod plan;

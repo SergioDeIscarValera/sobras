@@ -956,7 +956,7 @@ fn answers_as_the_openai_api_at_one_address() {
 fn several_machines_open_a_model_together() {
     use std::os::unix::fs::PermissionsExt;
     let mut pool = Pool::with(&["a", "b", "c"]);
-    fs::write(pool.folder.join("card"), "  Fake0: a card (8000 MiB, 1541 MiB free)\n").unwrap();
+    fs::write(pool.folder.join("card"), "  Fake0: a card (8000 MiB, 1029 MiB free)\n").unwrap();
     let lender = pool.folder.join("ggml-rpc-server");
     fs::write(
         &lender,

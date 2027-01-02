@@ -22,6 +22,7 @@ use sobras::protocol::{PORT, Program, Reply, Request, Role};
 use sobras::render::{self, Shot};
 use sobras::span::Span;
 use sobras::steps::{self, KEEP};
+use sobras::store::usual_room;
 use sobras::submit::{self, Order};
 use sobras::{Result, awake, bench, compare};
 
@@ -68,9 +69,10 @@ enum Command {
         /// A program that jobs may ask for by this name, any number of times
         #[arg(long, value_name = "NAME=PATH", value_parser = programs::named)]
         program: Vec<(String, PathBuf)>,
-        /// Disk for the files of the jobs, in GB
-        #[arg(long, default_value_t = 10)]
-        room: u64,
+        /// Disk for the files of the jobs, in GB. If it is not said, a fourth of what is free,
+        /// from 10 to 200
+        #[arg(long)]
+        room: Option<u64>,
     },
     /// List the machines of the pool, and those that ask to come in
     Machines,
@@ -408,7 +410,8 @@ fn run(cli: Cli) -> Result<bool> {
             let named = program.into_iter().map(|(name, path)| (name, [("".into(), path)].into()));
             let mut programs: Programs = named.collect();
             programs.insert(BLENDER.into(), programs::blenders(&blender));
-            Agent::open(&home, pool, identity, threads, limits, room * GB, programs)?.run()
+            let room = room.map_or_else(|| usual_room(&home.join("files")), |room| room * GB);
+            Agent::open(&home, pool, identity, threads, limits, room, programs)?.run()
         }
         Command::Machines => machines()?,
         Command::Approve { key, sender } => {

@@ -161,6 +161,30 @@ pub fn matches(pattern: &str, name: &str) -> bool {
     name.ends_with(end)
 }
 
+const LEAST_ROOM: u64 = 10_000_000_000;
+const MOST_ROOM: u64 = 200_000_000_000;
+
+/// The bytes that are free in the disk of a folder, if it is known.
+pub fn free(folder: &Path) -> Option<u64> {
+    let disks = sysinfo::Disks::new_with_refreshed_list().ok()?;
+    let here = folder.canonicalize().unwrap_or(folder.to_owned());
+    let here = here.to_string_lossy();
+    // As Windows writes it when it is whole.
+    let here = Path::new(here.trim_start_matches(r"\\?\"));
+    // Of two disks one inside the other, it is in the one with the longest path.
+    let mine = disks.iter().filter(|disk| here.starts_with(disk.mount_point()));
+    let mine = mine.max_by_key(|disk| disk.mount_point().as_os_str().len());
+    mine.map(|disk| disk.available_space())
+}
+
+/// The disk for the files of the jobs if nobody says it: a part of what is free, with those
+/// that are there already. A single model may take 10 GB.
+pub fn usual_room(folder: &Path) -> u64 {
+    let sizes = fs::read_dir(folder).into_iter().flatten().flatten();
+    let used: u64 = sizes.filter_map(|file| Some(file.metadata().ok()?.len())).sum();
+    (free(folder).unwrap_or(0).saturating_add(used) / 4).clamp(LEAST_ROOM, MOST_ROOM)
+}
+
 impl Store {
     pub fn open(folder: PathBuf, limit: u64) -> Result<Self> {
         fs::create_dir_all(&folder)?;
@@ -332,6 +356,14 @@ mod tests {
         put(&store, b"good");
         store.place(&good.hash, &folder.0.join("work/scene.blend")).unwrap();
         assert_eq!(blob_of(&folder.0.join("work/scene.blend")).unwrap(), good);
+    }
+
+    #[test]
+    fn the_disk_for_the_files_is_known_before_there_are_any() {
+        let folder = Folder::new();
+        assert!(free(&folder.0).is_some_and(|free| free > 0));
+        let room = usual_room(&folder.0.join("nothing/yet"));
+        assert!((LEAST_ROOM..=MOST_ROOM).contains(&room), "{room}");
     }
 
     #[test]

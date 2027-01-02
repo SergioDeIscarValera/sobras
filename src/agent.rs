@@ -18,7 +18,7 @@ use crate::Result;
 use crate::board::{AWAY, once};
 use crate::channel::{Channel, Host};
 use crate::health;
-use crate::id::Hash;
+use crate::id::{Hash, Key};
 use crate::identity::Identity;
 use crate::limits;
 use crate::line::{Line, Pool, accepted, ask, is_network, surprise};
@@ -76,6 +76,9 @@ const MOST_CALLS: usize = 64;
 /// How often to ask a machine of a team that has not started, and for how long.
 const AGAIN: Duration = Duration::from_millis(100);
 const RINGING: Duration = Duration::from_secs(25);
+/// How long it is remembered that a machine has to be asked to call, and that it cannot.
+const DEAF: Duration = Duration::from_secs(600);
+const UNREACHED: Duration = Duration::from_secs(120);
 
 pub struct Limits {
     pub on_battery: bool,
@@ -93,6 +96,9 @@ pub struct Agent {
     guests: AtomicUsize,
     /// What joins the programs of the teams in hand with the others, by job.
     links: Mutex<HashMap<u64, Arc<Links>>>,
+    /// Machines that did not answer when this one called, since when, and why if they could not
+    /// call it either. To find it out takes seconds each time.
+    walls: Mutex<HashMap<Key, (Instant, Option<String>)>>,
     store: Store,
     work: PathBuf,
     machine: Machine,
@@ -327,6 +333,7 @@ impl Agent {
             half: Half::default(),
             guests: AtomicUsize::new(0),
             links: Mutex::default(),
+            walls: Mutex::default(),
             store: Store::open(home.join("files"), room)?,
             work,
             machine: Machine {
@@ -434,7 +441,10 @@ impl Agent {
                 return Err(format!("waiting for approval, with `sobras approve {key}`").into());
             }
             reply => match accepted(reply)? {
-                Reply::Here(nearer) => self.line.nearer(nearer),
+                Reply::Here(nearer) => {
+                    self.line.nearer(nearer);
+                    self.walls.lock().expect("a list is never left broken").clear();
+                }
                 _ => return Err(surprise()),
             },
         };
@@ -762,6 +772,7 @@ impl Agent {
         Beside {
             closed: false,
             took: sizes.get(&job).map(|(took, _)| *took),
+            busy: opened.iter().any(|open| *open != job),
             others: others.collect(),
         }
     }
@@ -1253,13 +1264,21 @@ impl Agent {
     /// Opens a way to a machine of a team, which may have not started yet. If a firewall
     /// does not let this one call, the other one does.
     fn reach(&self, links: &Links, mate: &Mate, way: Way) -> Result<Reached> {
-        let mut why = String::new();
-        while !links.is_over() && !links.is_deaf(&mate.key) {
+        let walls = || self.walls.lock().expect("a list is never left broken");
+        let wall = walls().get(&mate.key).cloned();
+        let wall = wall
+            .filter(|(since, why)| since.elapsed() < if why.is_some() { UNREACHED } else { DEAF });
+        if let Some((_, Some(why))) = wall {
+            return Err(why.into());
+        }
+        let mut why = String::from("it did not answer before");
+        while wall.is_none() && !links.is_over() && !links.is_deaf(&mate.key) {
             match self.offer(mate, way) {
                 Ok(Some(reached)) => return Ok(reached),
                 Ok(None) => thread::sleep(AGAIN),
                 Err(error) => {
                     why = error.to_string();
+                    walls().insert(mate.key, (Instant::now(), None));
                     break;
                 }
             }
@@ -1268,8 +1287,13 @@ impl Agent {
             let ring = Request::Ring { key: mate.key, way, failed: None };
             self.line.ask(&ring).map(drop)
         };
-        let explain = |other| format!("neither of two machines can call the other: {why}; {other}");
-        Ok(links.wait(mate, way, ring).map_err(explain)?)
+        links.wait(mate, way, ring).map_err(|other| {
+            let why = format!("neither of two machines can call the other: {why}; {other}");
+            if !links.is_over() {
+                walls().insert(mate.key, (Instant::now(), Some(why.clone())));
+            }
+            why.into()
+        })
     }
 
     /// Calls a machine of a team for a way. Returns None if it is not ready for it.

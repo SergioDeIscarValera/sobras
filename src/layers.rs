@@ -25,6 +25,7 @@ use crate::link::{PORTS, SEAT};
 use crate::need::Memory;
 use crate::programs::{SOBRAS, VERSION};
 use crate::protocol::{Outcome, Printed, Program};
+use crate::share::LARGE;
 use crate::store::{free, walk};
 use crate::submit::{self, Order};
 
@@ -48,6 +49,8 @@ const PINGS: usize = 7;
 const PATIENCE: Duration = Duration::from_secs(20);
 /// How long the machines may take to say what they lend.
 const WEIGHING: Duration = Duration::from_secs(60);
+/// The seconds to go to one that cannot be reached.
+const FAR: f64 = 1e9;
 const TRIES: usize = 4;
 const AGAIN: Duration = Duration::from_secs(2);
 /// Where the speeds of this machine are kept: to measure them takes seconds.
@@ -68,9 +71,9 @@ pub struct Weighed {
     pub memory_speed: f64,
     /// Seconds to go to each of the others and back.
     pub trips: Vec<f64>,
-    /// The MiB that are free where it keeps the files of the jobs, and its largest file there.
+    /// The MiB that are free where it keeps the files of the jobs, and its large files there.
     pub disk: u64,
-    pub largest: u64,
+    pub files: Vec<u64>,
 }
 
 /// What a model takes.
@@ -123,7 +126,7 @@ impl Load {
     /// Whether this one may have the files, and answer.
     fn leads(&self, one: &Weighed) -> bool {
         // One of that size is this one, or nearly always.
-        let has = self.largest > 0 && one.largest == self.largest;
+        let has = self.largest > 0 && one.files.contains(&self.largest);
         !one.build.is_empty() && (has || self.size + SPARE <= one.disk)
     }
 
@@ -423,7 +426,7 @@ fn trips(seat: usize, ports: &[u16]) -> Result<Vec<f64>> {
         times.sort_by(f64::total_cmp);
         Ok(times[times.len() / 2])
     };
-    let trips = thread::scope(|scope| {
+    let trips: Vec<f64> = thread::scope(|scope| {
         let ask = &ask;
         let all: Vec<_> = ports
             .iter()
@@ -433,20 +436,22 @@ fn trips(seat: usize, ports: &[u16]) -> Result<Vec<f64>> {
         let each = all.into_iter().map(|one| one.join().expect("it does not panic"));
         // One that cannot be reached is as good as one that is infinitely far, but JSON has
         // no such number.
-        each.map(|trip| trip.unwrap_or(1e9)).collect()
+        each.map(|trip| trip.unwrap_or(FAR)).collect()
     });
-    // The others may not have ended.
-    (1..ports.len()).for_each(|_| drop(ends.recv_timeout(PATIENCE)));
+    // The others may not have ended. One that is out of reach does not come here either.
+    let near = trips.iter().filter(|trip| **trip < FAR).count();
+    (1..near).for_each(|_| drop(ends.recv_timeout(PATIENCE)));
     Ok(trips)
 }
 
-/// The MiB that are free where the files of the jobs are, and those of the largest one.
-fn disk() -> Result<(u64, u64)> {
+/// The MiB that are free where the files of the jobs are, and those of each large one.
+fn disk() -> Result<(u64, Vec<u64>)> {
     let files = home()?.join("files");
     let sizes = fs::read_dir(&files).into_iter().flatten().flatten();
-    let largest = sizes.filter_map(|file| Some(file.metadata().ok()?.len())).max();
+    let sizes = sizes.filter_map(|file| Some(file.metadata().ok()?.len()));
+    let large = sizes.filter(|size| *size >= LARGE).map(|size| size >> 20).collect();
     // Where nobody knows, it is tried.
-    Ok((free(&files).unwrap_or(u64::MAX) >> 20, largest.unwrap_or(0) >> 20))
+    Ok((free(&files).unwrap_or(u64::MAX) >> 20, large))
 }
 
 /// Says what this machine can lend, and how far the others are.
@@ -456,7 +461,7 @@ pub fn weigh(build: String, cards: &str, free: Option<u64>) -> Result<()> {
     // Not at the same time: it would make the trips longer.
     let speeds = speeds(cards)?;
     let memory = Memory::new().map_or(0, |mut memory| memory.read().1 >> 20);
-    let (disk, largest) = disk()?;
+    let (disk, files) = disk()?;
     let weighed = Weighed {
         build,
         card: free.unwrap_or(0),
@@ -466,7 +471,7 @@ pub fn weigh(build: String, cards: &str, free: Option<u64>) -> Result<()> {
         memory_speed: speeds.memory,
         trips,
         disk,
-        largest,
+        files,
     };
     println!("{}", serde_json::to_string(&weighed)?);
     Ok(())
@@ -598,7 +603,7 @@ mod tests {
             memory_speed: 50.0,
             trips: trips.to_vec(),
             disk: 100_000,
-            largest: 0,
+            files: Vec::new(),
         }
     }
 
@@ -644,7 +649,8 @@ mod tests {
 
     #[test]
     fn only_who_has_disk_for_it_gets_it() {
-        let small = |disk, largest| Weighed { disk, largest, ..laptop(7_600, &[0.0005; 2]) };
+        let small =
+            |disk, file| Weighed { disk, files: vec![1_700, file], ..laptop(7_600, &[0.0005; 2]) };
         let all = [small(8_000, 1_800), small(8_000, 19_000), small(50_000, 0)];
         assert_eq!(all.each_ref().map(|one| DENSE.opens(one)), [false, true, true]);
         // It may lend its card all the same.

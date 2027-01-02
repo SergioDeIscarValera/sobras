@@ -251,6 +251,23 @@ fastest card answered nothing in two jobs. Now the next job goes on from where i
 Two laptops in the same house, in a pool joined through a VPN, now call the coordinator and each
 other without it. By wifi, a file of 400 MB to both took 62 s by the VPN, and 48 and 58 s so.
 
+Each other kind was asked without a pause for some tens of seconds, in each of those three
+machines alone and then in all of them, by the same address:
+
+| Answers a second | Together | Adding each one alone |
+|---|---|---|
+| Questions about an image | 16.9 | 16.3 |
+| Small images made | 13.7 | 12.1 |
+| Sound into text | 24.5 | 26.9 |
+| Text into speech | 1.7 | 4.5 |
+
+Speech is the one that is wrong, for two reasons. The fastest card gave no answer, because its
+machine ran out of memory, and nobody knows yet what took it. And its engine says one text
+at a time, whatever it is told: the pool took the time of the last of a line for what a lone one
+takes, and gave too few to the fast machines. That is corrected, and only simulated: with 16 texts
+at once in three machines that work so, from 73 to 98 % of the most that they can, and with 6
+from 88 to 96 %.
+
 What is left is to know it better. A GTX 1660 Ti gives 1124 tokens a second in the
 benchmark of llama.cpp, and from 590 to 700 in its server. The benchmark does not count the
 questions that come in, which cost as much as what is written. And this card works by blocks of

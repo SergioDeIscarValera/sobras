@@ -713,10 +713,11 @@ fn answers_for_several_models_with_one_machine() {
     let counts = [0, 0].map(AtomicU32::new);
     let end = Instant::now() + Duration::from_secs(30);
     let both = || counts.iter().all(|count| count.load(Ordering::SeqCst) > 4);
+    let (ask, both) = (&ask, &both);
     thread::scope(|scope| {
-        for (model, count) in ["model", "other"].iter().zip(&counts) {
+        for (model, count) in ["model", "other"].into_iter().zip(&counts) {
             for _ in 0..4 {
-                scope.spawn(|| {
+                scope.spawn(move || {
                     while !both() && Instant::now() < end && ask(model).contains(model) {
                         count.fetch_add(1, Ordering::SeqCst);
                     }

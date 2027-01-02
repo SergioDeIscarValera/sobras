@@ -156,9 +156,12 @@ says which one it wants in `model`:
 sobras answer Qwen3-1.7B-Q8_0.gguf Qwen3-4B-Q4_K_M.gguf
 ```
 
-Each machine has one of them open at a time. A question goes where its model is open, or to
-a machine that changes, if that is sooner. With more models than machines they take turns,
-and each change takes what the model takes to open: 8 to 12 seconds on an integrated card.
+Each machine keeps open those that fit in its card together. The largest has the memory that
+the others leave, so its context is shorter than alone. If they do not fit, the one that
+nobody has asked for longer is closed, and with more models than room they take turns: each
+change takes what the model takes to open, 3 to 12 seconds on an integrated card. How much a
+model takes is only known once it was open, so the first questions may see some change.
+A question goes where its model is open, or to a machine that changes, if that is sooner.
 
 A model may also be a folder, if it needs more than one file. What lets it see or hear is
 the file `mmproj-*.gguf` that comes next to it, and a file `options` may have more words for

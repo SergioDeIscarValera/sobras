@@ -26,7 +26,7 @@ done without the machines of the pool, so that their time goes to measure.
 
 | | Without them | With them |
 |---|---|---|
-| 5. Many requests | Two models in one card; images and sound, in and out | The round to spend less, a burst over the network, and every kind at once |
+| 5. Many requests | Images and sound, in and out | The round to spend less, a burst over the network, and every kind at once |
 | 4. Training | Steps, checkpoints, care of the card | A whole distillation through the pool |
 | 6. Large models | The encrypted channel, the plan of layers, two agents on one machine | Tokens per second, by cable and by wifi, and a large model of each kind |
 | **v0.1.0** | The first release, with all of the above | Installed from nothing on each system |
@@ -200,11 +200,11 @@ One address, compatible with the OpenAI API, in front of every machine.
       two on a single machine, asked without a pause, both were answered: 72 tokens a second
       between them, and from 65 to 76 with one alone. The one that waited its turn took up
       to 49 s
-- [ ] Two small models open in the same card, if they fit, so that none waits. Today one takes
-      all the memory for its context. With less of it, one of 1.7B opened in 5.6 s and not 10.9.
-      Two servers opened by hand in one card gave 111 tokens a second between them, and the one
-      that was not asked took nothing from the other. Who talks with a voice needs three: in one
-      machine that heard, wrote and spoke, each change of model took from 4 to 9 s
+- [x] Several models open in the same card, if they fit, so that none waits. With two in one
+      machine, asked without a pause, they went from 68 to 111 tokens a second between them,
+      and the longest wait from 40 to 8 s. With three, to write something, say it and hear it
+      went from 22 s each time to 7, because none is opened again. What a model takes cannot
+      be told from its file: a voice of 258 MB took 2 GB. So the first time it is measured
 - [x] A conversation goes back to the machine that has it in memory, unless another one
       would end before. With two workers in one machine, six conversations that began with
       some 750 tokens read nothing twice. The longest wait after the first answer went from

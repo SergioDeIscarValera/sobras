@@ -369,7 +369,8 @@ fn join_with_a_model(pool: &mut Pool, machine: &str) -> (Arc<AtomicU32>, PathBuf
     pool.kill(machine);
     let (program, told) = (pool.folder.join("llama"), pool.folder.join("port"));
     let script = format!(
-        "#!/bin/sh\nmodel=$2\nwhile [ $1 != --port ]; do shift; done\necho $2 $model >> {}\nexec sleep 60\n",
+        "#!/bin/sh\n[ $1 = --list-devices ] && exec cat {}/card\nwhile [ $1 != --model ]; do shift; done\nmodel=$2\nwhile [ $1 != --port ]; do shift; done\necho $2 $model >> {}\nexec sleep 60\n",
+        pool.folder.display(),
         told.display()
     );
     fs::write(&program, script).unwrap();
@@ -674,6 +675,11 @@ fn speaks_and_hears_with_a_model_in_a_folder() {
 fn answers_for_several_models_with_one_machine() {
     let mut pool = Pool::with(&["a"]);
     let (_, told, _) = join_with_a_model(&mut pool, "a");
+    let room = |free: u32| {
+        let card = format!("Available devices:\n  Card0: A (B) (8000 MiB, {free} MiB free)\n");
+        fs::write(pool.folder.join("card"), card).unwrap();
+    };
+    room(1000);
     fs::write(pool.folder.join("here/other.gguf"), "another model").unwrap();
     let serve = ["answer", "model.gguf", "other.gguf", "--listen", "127.0.0.1:0"];
     let mut serve = pool.command("owner", &serve).stdout(Stdio::piped()).spawn().unwrap();
@@ -726,6 +732,14 @@ fn answers_for_several_models_with_one_machine() {
         }
     });
     assert!(both(), "{counts:?}");
+    // With room for both, the one that is not there is opened beside the other.
+    room(4000);
+    let before = opened();
+    for model in ["model", "other", "model", "other"] {
+        let answer = ask(model);
+        assert!(answer.contains(model), "{model}: {answer}");
+    }
+    assert!(opened() <= before + 1, "{before} and then {}", opened());
 }
 
 /// With a program that says what Blender would, because CI has none.

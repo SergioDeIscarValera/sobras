@@ -287,16 +287,18 @@ impl Coordinator {
                 let mut board = self.board();
                 board.tune(peer, paired, room);
                 board.pause(peer, paused);
+                board.keeps(peer, &waits);
                 drop(board);
                 self.next(peer, &holding, paused, trip, waits)
             }
-            Request::Report { exited, needs, lines, parts, done } => {
+            Request::Report { exited, needs, lines, parts, done, waits } => {
                 let mut board = self.board();
                 needs.into_iter().for_each(|(id, need)| board.need(peer, id.job, need));
                 lines.into_iter().for_each(|(id, line)| board.say(peer, id, line));
                 parts.into_iter().for_each(|(id, from, text)| board.give(peer, id, from, text));
                 exited.into_iter().for_each(|id| board.exited(peer, id));
                 done.into_iter().for_each(|(id, outcome)| board.done(peer, id, outcome));
+                board.keeps(peer, &waits);
                 drop(board);
                 self.news.notify_all();
                 Reply::Ok
@@ -372,7 +374,7 @@ impl Coordinator {
         holding: &[PieceId],
         paused: bool,
         trip: f64,
-        waits: Option<u64>,
+        waits: Vec<u64>,
     ) -> Reply {
         let start = Instant::now();
         let mut board = self.board();
@@ -384,9 +386,9 @@ impl Coordinator {
             let pieces = if paused { Vec::new() } else { board.fill(peer, trip) };
             let calls = self.swarm().calls(peer);
             let left = PATIENCE.saturating_sub(start.elapsed());
-            let over = waits.is_some_and(|job| !board.has(job));
+            let over: Vec<u64> = waits.iter().copied().filter(|job| !board.has(*job)).collect();
             let some = !pieces.is_empty() || !drop.is_empty() || !calls.is_empty();
-            if some || over || left.is_zero() {
+            if some || !over.is_empty() || left.is_zero() {
                 return Reply::Work { pieces, drop, over, calls };
             }
             board = self.news.wait_timeout(board, left).expect("the board is never left broken").0;

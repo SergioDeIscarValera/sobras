@@ -8,6 +8,11 @@
 //! goes wrong. In place of being ready, `@sobras unable why` leaves the pieces for
 //! other machines.
 //!
+//! One that is kept for a job that is open may have others like it beside. It says what
+//! it took and what it thought that it would, as `@sobras ready 3000 2800`. The next ones
+//! are told in `SOBRAS_BESIDE`, as a `Beside`. If it does not fit, `@sobras crowded` before
+//! being ready closes the one that is idle since longer, and it reads a `Beside` again.
+//!
 //! A program that does several pieces at once is told each as soon as there is one,
 //! with a number: `{"id": 3, "item": "7", "folder": "/where/to/leave/files"}`. It
 //! answers in any order, with `@sobras {"id": 3, "code": 0, "print": "42\n"}`. If some
@@ -35,6 +40,27 @@ use crate::process::{self, Group};
 const MARK: &str = "@sobras ";
 const PRINT: &str = "print ";
 const UNABLE: &str = "unable ";
+const CROWDED: &str = "crowded";
+/// The variable with what is known of those beside.
+pub const BESIDE: &str = "SOBRAS_BESIDE";
+
+/// What a command that stays open is told of the others like it in the machine.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Beside {
+    /// Whether one was closed to make room.
+    pub closed: bool,
+    /// What this one took the last time.
+    pub took: Option<u64>,
+    pub others: Vec<Other>,
+}
+
+/// One that is open, or was.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct Other {
+    pub took: u64,
+    pub thought: u64,
+    pub open: bool,
+}
 
 #[derive(Serialize)]
 struct Task<'a> {
@@ -100,6 +126,8 @@ struct State {
     enough: f64,
     /// When it did its last piece.
     used: Instant,
+    /// What it said that it took, and that it thought that it would.
+    size: Option<(u64, u64)>,
 }
 
 /// Something that it said.
@@ -177,6 +205,7 @@ impl Warm {
             busy: 0.0,
             enough: Gauge::ENOUGH,
             used: Instant::now(),
+            size: None,
         };
         Ok(Self {
             job,
@@ -206,15 +235,31 @@ impl Warm {
         self.state().used.elapsed()
     }
 
+    /// What it said that it took, and that it thought that it would.
+    pub fn size(&self) -> Option<(u64, u64)> {
+        self.state().size
+    }
+
     /// Waits until it can take pieces. Returns the processor it has spent, or the code
-    /// it ended with.
-    pub fn ready(&self, chatter: &mut File) -> io::Result<Result<f64, i32>> {
+    /// it ended with. To `make_room` for it closes another one.
+    pub fn ready(
+        &self,
+        chatter: &mut File,
+        make_room: impl Fn() -> Beside,
+    ) -> io::Result<Result<f64, i32>> {
         let ready = loop {
             match self.listen(chatter)? {
-                Says::Line(line) => match line.strip_prefix(UNABLE) {
-                    Some(reason) => return Err(io::Error::other(reason.to_owned())),
-                    None => break Ok(self.group.spent().cpu),
-                },
+                Says::Line(line) if line == CROWDED => {
+                    self.say(format!("{}\n", serde_json::to_string(&make_room())?).as_bytes());
+                }
+                Says::Line(line) => {
+                    if let Some(reason) = line.strip_prefix(UNABLE) {
+                        return Err(io::Error::other(reason.to_owned()));
+                    }
+                    let mut words = line.split(' ').skip(1).map_while(|word| word.parse().ok());
+                    self.state().size = words.next().zip(words.next());
+                    break Ok(self.group.spent().cpu);
+                }
                 Says::Print(_) => {}
                 Says::End(code) => break Err(code),
             }
@@ -430,7 +475,7 @@ mod tests {
     fn does_many_pieces_and_says_how_each_went() {
         let folder = Folder::new();
         let (warm, mut chatter) = open(&folder);
-        assert!(warm.ready(&mut chatter).unwrap().is_ok());
+        assert!(warm.ready(&mut chatter, Beside::default).unwrap().is_ok());
         for (item, code) in [("1", 0), ("bad", 4), ("ñ \"2\"", 0)] {
             let told = warm.work(0, item, &folder.0, None, &mut chatter).unwrap();
             assert_eq!(told.code, Ok(code));
@@ -448,7 +493,7 @@ mod tests {
     fn says_so_when_it_ends_in_the_middle() {
         let folder = Folder::new();
         let (warm, mut chatter) = open(&folder);
-        assert!(warm.ready(&mut chatter).unwrap().is_ok());
+        assert!(warm.ready(&mut chatter, Beside::default).unwrap().is_ok());
         let told = warm.work(0, "crash", &folder.0, None, &mut chatter).unwrap();
         assert_eq!(told.code, Err(7));
     }
@@ -457,7 +502,7 @@ mod tests {
     fn several_at_once_get_each_their_own_answer() {
         let folder = Folder::new();
         let (warm, mut chatter) = open(&folder);
-        assert!(warm.ready(&mut chatter).unwrap().is_ok());
+        assert!(warm.ready(&mut chatter, Beside::default).unwrap().is_ok());
         let next = AtomicU64::new(0);
         let tell = |items: &[String]| {
             thread::scope(|scope| {

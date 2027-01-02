@@ -6,6 +6,9 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use crate::need::Spent;
 
+/// How long to wait for a program that was told to end.
+const LEAVING: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub struct Running {
     child: Child,
     group: Group,
@@ -151,6 +154,11 @@ impl Group {
     pub fn end(&self) {
         // SAFETY: it only sends a signal, to a group that this program made.
         unsafe { libc::kill(-self.0, libc::SIGKILL) };
+    }
+
+    fn is_empty(&self) -> bool {
+        // SAFETY: it sends nothing, and only asks whether there is a group.
+        unsafe { libc::kill(-self.0, 0) != 0 }
     }
 }
 
@@ -319,6 +327,37 @@ impl Group {
         unsafe {
             windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0.as_raw_handle(), 137)
         };
+    }
+
+    fn is_empty(&self) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
+            QueryInformationJobObject,
+        };
+        let mut counts = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        // SAFETY: the job is alive, and the size is the one of what is written.
+        let known = unsafe {
+            QueryInformationJobObject(
+                self.0.as_raw_handle(),
+                JobObjectBasicAccountingInformation,
+                (&raw mut counts).cast(),
+                size_of_val(&counts) as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        known == 0 || counts.ActiveProcesses == 0
+    }
+}
+
+impl Group {
+    /// Waits until nothing is left of it, for a while. A program that is told to end
+    /// takes some time to give back what it has in a graphics card.
+    pub fn clear(&self) {
+        let start = std::time::Instant::now();
+        while !self.is_empty() && start.elapsed() < LEAVING {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 }
 

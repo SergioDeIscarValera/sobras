@@ -26,7 +26,7 @@ done without the machines of the pool, so that their time goes to measure.
 
 | | Without them | With them |
 |---|---|---|
-| 5. Many requests | Conversations that go back to their machine, two models in one card | The round to spend less, and a burst over the network |
+| 5. Many requests | Two models in one card, and sound into text | The round to spend less, and a burst over the network |
 | 4. Training | Steps, checkpoints, care of the card | A whole distillation through the pool |
 | 6. Large models | The encrypted channel, the plan of layers, two agents on one machine | Tokens per second, by cable and by wifi |
 | **v0.1.0** | The first release, with all of the above | Installed from nothing on each system |
@@ -202,8 +202,10 @@ One address, compatible with the OpenAI API, in front of every machine.
       to 49 s
 - [ ] Two small models open in the same card, if they fit, so that none waits. Today one takes
       all the memory for its context. With less of it, one of 1.7B opened in 5.6 s and not 10.9
-- [ ] A conversation goes back to the machine that has it in memory, unless another one
-      would end before
+- [x] A conversation goes back to the machine that has it in memory, unless another one
+      would end before. With two workers in one machine, six conversations that began with
+      some 750 tokens read nothing twice. The longest wait after the first answer went from
+      23-30 s to 6, and all of them from 52-66 s to 45-48
 - [x] Answers that come word by word
 - [ ] Sound into text with the same pool, cut where there is silence: an hour of sound is
       small and takes long

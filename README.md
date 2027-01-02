@@ -142,11 +142,12 @@ sobras answer Qwen3-1.7B-Q8_0.gguf      # answering at http://127.0.0.1:8080/v1
 ```
 
 It knows `/v1/chat/completions`, `/v1/completions` and `/v1/models`. Each question goes to
-the fastest machine that has room, and to another one if that machine is lost; the header
+the machine that should end it first, and to another one if that machine is lost; the header
 `X-Sobras-Machine` says which one answered. A program that asks for a stream gets the
 words as the model gives them. If the machine is lost in the middle of one, the stream ends
 with an error: what another machine says would not fit with what was already read. If the
 program leaves before the end, the model stops with that answer and takes another one.
+A long conversation goes back to the machine that read it, which only reads what is new.
 
 Several models can be at the same address, each with the name of its file, and a request
 says which one it wants in `model`:

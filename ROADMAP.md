@@ -173,10 +173,13 @@ same one with several seeds. Their weights never cross the network while they le
       for the slowest. Simulated, not measured yet: in 120 pools made at random, of 2 to 5
       machines, the time went from 82 % of the best possible to 94 %, and in the worst of
       them from 59 to 84 %
-- [ ] What slows a machine and gives no error is seen and said. By hand these cost the most:
+- [x] What slows a machine and gives no error is seen and said. By hand these cost the most:
       a small charger, that left a card at a third of its speed; Windows, that put the work
       on a slow core or the laptop to sleep; and a driver that was updated on its own, and
-      stopped a card for 2 hours and 40 minutes. A card that is too hot rests
+      stopped a card for 2 hours and 40 minutes. Tried with an imitation of the program that
+      asks the driver, not yet with a card in trouble
+- [ ] On a laptop with Windows that is locked, the work stays on the fast cores. It is asked
+      for, and nobody has measured if that is enough
 - [ ] Warn when runs to be compared go to cards that calculate in a different precision
 - [x] The rows of a dataset labelled by a large model on every machine. Two cards of
       different age and precision labelled 77.0 rows a second together, and 76.0 adding

@@ -8,6 +8,7 @@ mod check;
 pub mod compare;
 pub mod coordinator;
 mod form;
+mod health;
 pub mod id;
 pub mod identity;
 pub mod items;

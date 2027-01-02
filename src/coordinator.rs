@@ -309,6 +309,10 @@ impl Coordinator {
                 let board = self.board();
                 Reply::Inputs(board.inputs(job).ok_or(NO_JOB)?.clone())
             }
+            Request::Slow(why) => {
+                self.board().slow(peer, why);
+                Reply::Ok
+            }
             Request::Leave => {
                 self.board().leave(peer);
                 self.news.notify_all();
@@ -409,11 +413,13 @@ impl Coordinator {
                     board.watch(job, seen, Instant::now()).ok_or(NO_JOB)?;
                 let (machines, lines) = (board.machines().count(), board.lines(job));
                 let (parts, saved) = (board.parts(job), board.saved(job));
+                let notes = board.notes(job);
                 return Ok(Reply::Progress {
                     finished,
                     lines,
                     parts,
                     saved,
+                    notes,
                     running,
                     machines,
                     total,
@@ -431,14 +437,22 @@ impl Coordinator {
             .iter()
             .map(|(&key, member)| (key, Some(member.role), member.machine.clone()))
             .chain(members.waiting.iter().map(|(&key, machine)| (key, None, Some(machine.clone()))))
-            .map(|(key, role, machine)| (key, Listed { key, role, machine, working: None }))
+            .map(|(key, role, machine)| {
+                (key, Listed { key, role, machine, working: None, slow: Vec::new() })
+            })
             .collect();
-        for (key, machine, working) in board.machines() {
+        for (key, machine, working, slow) in board.machines() {
             let role = self.owner.eq(&key).then_some(Role::Owner);
-            let row =
-                listed.entry(key).or_insert(Listed { key, role, machine: None, working: None });
+            let row = listed.entry(key).or_insert(Listed {
+                key,
+                role,
+                machine: None,
+                working: None,
+                slow: Vec::new(),
+            });
             row.machine = Some(machine.clone());
             row.working = Some(working);
+            row.slow = slow.to_vec();
         }
         listed.into_values().collect()
     }

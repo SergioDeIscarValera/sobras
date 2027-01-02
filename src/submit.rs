@@ -135,6 +135,7 @@ pub enum News {
     Lines(Vec<Said>),
     Parts(Vec<Part>),
     Saved(Vec<(usize, Left)>),
+    Notes(Vec<String>),
     Finished(Vec<Finished>),
     Status { running: usize, machines: usize },
     Broken(crate::Error),
@@ -145,8 +146,16 @@ pub fn follow(line: &Line, job: u64, news: &Sender<News>) -> Result<()> {
     let (mut seen, mut total) = (0, usize::MAX);
     while seen < total {
         let reply = line.patiently(|| line.ask(&Request::Watch { job, seen }))?;
-        let Reply::Progress { finished, lines, parts, saved, running, machines, total: known } =
-            reply
+        let Reply::Progress {
+            finished,
+            lines,
+            parts,
+            saved,
+            notes,
+            running,
+            machines,
+            total: known,
+        } = reply
         else {
             return Err(surprise());
         };
@@ -155,6 +164,9 @@ pub fn follow(line: &Line, job: u64, news: &Sender<News>) -> Result<()> {
         news.send(News::Lines(lines))?;
         // Before the pieces that end: some of these are theirs.
         news.send(News::Parts(parts))?;
+        if !notes.is_empty() {
+            news.send(News::Notes(notes))?;
+        }
         if !saved.is_empty() {
             news.send(News::Saved(saved))?;
         }
@@ -527,6 +539,10 @@ pub fn run(line: Arc<Line>, order: Order) -> Result<bool> {
                 }
             }
             News::Parts(_) => {}
+            News::Notes(notes) => {
+                let clean = if terminal { "\r\x1b[K" } else { "" };
+                notes.iter().for_each(|note| eprintln!("{clean}{note}"));
+            }
             News::Saved(saved) => {
                 for (index, left) in saved {
                     let index = places.get(index).copied().unwrap_or(index);

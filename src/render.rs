@@ -266,7 +266,13 @@ mod tests {
             port: 0,
             memory: 0,
         };
-        Listed { key: Id([1; 32]), role: None, machine: Some(machine), working: Some(0) }
+        Listed {
+            key: Id([1; 32]),
+            role: None,
+            machine: Some(machine),
+            working: Some(0),
+            slow: vec![],
+        }
     }
 
     #[test]

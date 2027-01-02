@@ -211,6 +211,8 @@ pub struct Listed {
     pub machine: Option<Machine>,
     /// Pieces in hand, if it is connected.
     pub working: Option<usize>,
+    /// What slows it down.
+    pub slow: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -257,6 +259,8 @@ pub enum Request {
         waits: Vec<u64>,
     },
     Leave,
+    /// What slows this machine down now, or nothing any more.
+    Slow(Vec<String>),
     /// The files that each piece of a job needs.
     Inputs(u64),
 
@@ -337,6 +341,8 @@ pub enum Reply {
         parts: Vec<Part>,
         /// What the pieces left to go on from there.
         saved: Vec<(usize, Left)>,
+        /// What whoever sent the job should know of the machines.
+        notes: Vec<String>,
         running: usize,
         machines: usize,
         /// The pieces known until now, and one more if there is something to cut.

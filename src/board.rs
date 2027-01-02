@@ -50,6 +50,9 @@ const SLOWER: f64 = 1.4;
 /// read 300 words a second on an integrated card and wrote 11, of some 5 bytes each.
 const READING: f64 = 1.0 / 140.0;
 
+/// A machine that takes this many times what it did is slowed down by something.
+const SLOWED: f64 = 1.5;
+
 /// Seconds to start a long piece in another machine, until it is seen.
 const START: f64 = 10.0;
 
@@ -105,6 +108,8 @@ struct Seat {
     before: Vec<(PieceId, Held)>,
     /// The open jobs whose command it has, with or without pieces.
     opened: Vec<u64>,
+    /// What slows it down, as it says.
+    slow: Vec<String>,
 }
 
 /// A piece in the hands of a machine, which starts them in the order it got them.
@@ -215,6 +220,11 @@ struct Work {
     /// those that it takes to start.
     wholes: HashMap<Key, f64>,
     start: Option<f64>,
+    /// The least of those seconds in each machine, and whether it takes many more now.
+    best: HashMap<Key, (f64, bool)>,
+    /// What nobody was told yet of the machines, and all that was.
+    notes: Vec<String>,
+    noted: HashSet<String>,
     /// Pieces that moved: the machines that had them, and for how many seconds.
     moved: HashMap<usize, Vec<(String, f64)>>,
     /// The machine that each of these is for, and since when.
@@ -501,6 +511,7 @@ impl Board {
             room: u64::MAX,
             ended: HashSet::new(),
             opened: Vec::new(),
+            slow: Vec::new(),
         });
     }
 
@@ -595,6 +606,9 @@ impl Board {
             saved: saved.collect(),
             wholes: HashMap::new(),
             start: None,
+            best: HashMap::new(),
+            notes: Vec::new(),
+            noted: HashSet::new(),
             moved: HashMap::new(),
             meant: HashMap::new(),
             unable: HashMap::new(),
@@ -731,7 +745,9 @@ impl Board {
         at: Option<f64>,
         now: Instant,
     ) {
-        let held = self.seats.get_mut(&key).and_then(|seat| seat.holding.get_mut(&id));
+        let Some(seat) = self.seats.get_mut(&key) else { return };
+        let host = &seat.machine.host;
+        let held = seat.holding.get_mut(&id);
         let (Some(held), Some(work)) = (held, self.jobs.get_mut(&id.job)) else { return };
         let (since, before) = held.last;
         let every = now.saturating_duration_since(since).as_secs_f64();
@@ -752,6 +768,13 @@ impl Board {
             let (given, from) = held.first;
             let all = now.saturating_duration_since(given).as_secs_f64();
             work.start = Some((all - (at - from) * whole).max(0.0));
+            let (best, slow) = work.best.entry(key).or_insert((whole, false));
+            *best = best.min(whole);
+            let was = std::mem::replace(slow, whole > *best * SLOWED);
+            if *slow && !was {
+                let part = *best / whole * 100.0;
+                work.notes.push(format!("{host} goes at {part:.0} % of the speed that it had"));
+            }
         }
         self.rearrange(key, id, every, now);
     }
@@ -818,6 +841,28 @@ impl Board {
     /// What the pieces of a job have given since the last time.
     pub fn parts(&mut self, job: u64) -> Vec<Part> {
         self.jobs.get_mut(&job).map(|work| std::mem::take(&mut work.parts)).unwrap_or_default()
+    }
+
+    /// Notes what slows a machine down.
+    pub fn slow(&mut self, key: Key, why: Vec<String>) {
+        if let Some(seat) = self.seats.get_mut(&key) {
+            seat.slow = why;
+        }
+    }
+
+    /// What slows down the machines that are in a job, each thing once.
+    pub fn notes(&mut self, job: u64) -> Vec<String> {
+        let Some(work) = self.jobs.get_mut(&job) else { return Vec::new() };
+        let its = |seat: &&Seat| seat.holding.keys().any(|id| id.job == job);
+        for seat in self.seats.values().filter(its) {
+            for why in &seat.slow {
+                let note = format!("{}: {why}", seat.machine.host);
+                if work.noted.insert(note.clone()) {
+                    work.notes.push(note);
+                }
+            }
+        }
+        std::mem::take(&mut work.notes)
     }
 
     /// What the pieces of a job have left to go on from there since the last time.
@@ -1431,8 +1476,12 @@ impl Board {
         Some((news, self.seats.values().map(mine).sum(), total))
     }
 
-    pub fn machines(&self) -> impl Iterator<Item = (Key, &Machine, usize)> {
-        self.seats.iter().map(|(key, seat)| (*key, &seat.machine, seat.holding.len()))
+    pub fn machines(&self) -> impl Iterator<Item = (Key, &Machine, usize, &[String])> {
+        let about = |(key, seat): (&Key, _)| {
+            let seat: &Seat = seat;
+            (*key, &seat.machine, seat.holding.len(), &seat.slow[..])
+        };
+        self.seats.iter().map(about)
     }
 
     /// The files of the jobs that are still open.
@@ -1705,6 +1754,27 @@ mod tests {
         }
         // One for each, all the same: nothing to win.
         assert_eq!(trainings(4, &[1000.0; 4], true).1, 0);
+    }
+
+    #[test]
+    fn what_slows_a_machine_is_told_once_to_who_waits_for_it() {
+        let (mut board, start) = pair();
+        let number = board.submit(job(1, None), start);
+        board.slow(A, vec!["it is hot".into()]);
+        // It does nothing for this job yet.
+        assert!(board.notes(number).is_empty());
+        let id = next(&mut board, A).unwrap().id;
+        assert_eq!(board.notes(number), ["a: it is hot"]);
+        assert!(board.notes(number).is_empty());
+        // Each tenth takes 10 s, then 40 for two of them, and 10 again.
+        let (mut time, mut notes) = (0, Vec::new());
+        for (tenth, seconds) in [10, 10, 10, 40, 40, 10, 40].into_iter().enumerate() {
+            time += seconds;
+            let now = start + Duration::from_secs(time);
+            board.save(A, id, Vec::new(), Some((tenth + 1) as f64 / 10.0), now);
+            notes.push(board.notes(number).len());
+        }
+        assert_eq!(notes, [0, 0, 0, 1, 0, 0, 1]);
     }
 
     #[test]

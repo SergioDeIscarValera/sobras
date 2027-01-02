@@ -22,11 +22,13 @@ use serde_json::{Value, json};
 use crate::Result;
 use crate::form;
 use crate::items::Items;
+use crate::need::Memory;
 use crate::process;
 use crate::programs::{SOBRAS, VERSION, variable};
 use crate::protocol::Program;
 use crate::store::walk;
 use crate::submit::Order;
+use crate::warm::{BESIDE, Beside};
 
 /// What `sobras` is called with to answer questions.
 pub const WORK: &str = "model";
@@ -35,6 +37,8 @@ const JSON: &str = "application/json";
 const SPOKEN: f64 = 960.0;
 /// The name that a machine gives to its llama.cpp server, and the one it has in PATH.
 const SERVER: (&str, &str) = ("llama", "llama-server");
+/// The MiB that stay free in a card: the least, and what llama.cpp leaves if it may.
+const MARGIN: [u64; 2] = [256, 1024];
 /// In a folder, the file with more words for the server.
 const OPTIONS: &str = "options";
 /// The path of a question that only opens the model, and measures it with a few words.
@@ -53,6 +57,8 @@ pub struct Questions {
     pub whole: bool,
     /// Whether more may come later.
     pub open: bool,
+    /// The MiB of the other models that may be open beside this one.
+    pub others: Vec<u64>,
 }
 
 /// What to do on each machine.
@@ -62,8 +68,10 @@ pub fn order(questions: Questions) -> Result<Order> {
     let name = questions.model.file_name().and_then(|name| name.to_str());
     let name = format!("./{}", name.ok_or("the model has no usable name")?);
     let (at_once, whole) = (questions.at_once.to_string(), questions.whole.to_string());
+    let others: Vec<_> = questions.others.iter().map(u64::to_string).collect();
+    let others = others.join(",");
     Ok(Order {
-        command: [SOBRAS, WORK, &name, &at_once, &whole].map(Into::into).into(),
+        command: [SOBRAS, WORK, &name, &at_once, &whole, &others].map(Into::into).into(),
         open: questions.open,
         items: questions.items,
         split: None,
@@ -117,6 +125,71 @@ fn words(model: &Path) -> Result<Vec<String>> {
     words.extend(eyes.into_iter().flat_map(|eyes| ["--mmproj".into(), eyes]));
     words.extend(options);
     Ok(words)
+}
+
+/// The MiB of the files of a model.
+fn size(model: &Path) -> Result<u64> {
+    let files =
+        if model.is_dir() { walk(model, true)? } else { vec![(String::new(), model.into())] };
+    let size = |path: PathBuf| fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()));
+    let sizes = files.into_iter().map(|(_, path)| Ok(size(path)?.len()));
+    Ok(sizes.sum::<Result<u64>>()? >> 20)
+}
+
+/// The MiB of a card that a model takes beside others, until it is opened once and seen.
+/// Besides its file it was from 0.2 to 1.8 GiB, and nothing in the file says how much.
+pub fn share(model: &Path) -> Result<u64> {
+    size(model).map(|size| size + size / 4 + 1280)
+}
+
+/// How many MiB a model has to leave free, with the ones that are free now, or None if it
+/// does not fit. The largest takes what the others do not need, and those take their share.
+fn leave(free: u64, size: u64, share: u64, others: &[u64], beside: &Beside) -> Option<u64> {
+    let largest = others.iter().all(|other| share >= *other);
+    let need = if largest { size + 1024 } else { beside.took.unwrap_or(share) };
+    let spare = free.checked_sub(need)?;
+    if !largest {
+        return Some(free.saturating_sub(share.max(need)).max(MARGIN[0]));
+    }
+    let mut closed = others.to_vec();
+    for other in &beside.others {
+        // Of the ones that were seen, what was seen.
+        if let Some(place) = closed.iter().position(|share| *share == other.thought) {
+            closed.swap_remove(place);
+            closed.extend((!other.open).then_some(other.took));
+        }
+    }
+    // There is no use in leaving room for one that will not fit.
+    closed.sort_unstable();
+    let sums = closed.iter().scan(0, |sum, other| {
+        *sum += other;
+        Some(*sum)
+    });
+    let room = sums.take_while(|sum| *sum <= spare).last().unwrap_or(0);
+    Some(room.max(MARGIN[1]).min(spare).max(MARGIN[0]))
+}
+
+/// The MiB that are free in the cards that the server uses, or in the machine if none.
+fn free(program: &str) -> Option<u64> {
+    let output = Command::new(program).arg("--list-devices").stdin(Stdio::null()).output().ok()?;
+    let cards = read_free(&String::from_utf8_lossy(&output.stdout));
+    cards.or_else(|| Memory::new().map(|mut memory| memory.read().1 >> 20))
+}
+
+fn read_free(cards: &str) -> Option<u64> {
+    let free = |line: &str| line.strip_suffix(" MiB free)")?.rsplit(' ').next()?.parse().ok();
+    let cards: Vec<u64> = cards.lines().filter_map(|line| free(line.trim_end())).collect();
+    (!cards.is_empty()).then(|| cards.iter().sum())
+}
+
+/// Asks for another model to be closed. Returns what is known of the others, or None if
+/// there was none to close.
+fn make_room() -> Result<Option<Beside>> {
+    println!("@sobras crowded");
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    let beside: Beside = serde_json::from_str(&line)?;
+    Ok(beside.closed.then_some(beside))
 }
 
 /// The questions of a file, one in each line that has something.
@@ -199,15 +272,19 @@ struct Answered {
 }
 
 /// Answers the questions that it is told, several at once, as `warm` says.
-pub fn work(model: &Path, at_once: usize, whole: bool) -> Result<()> {
-    let server = match Server::open(model, at_once) {
+pub fn work(model: &Path, at_once: usize, whole: bool, others: &str) -> Result<()> {
+    let others: Vec<u64> = others.split(',').filter_map(|size| size.parse().ok()).collect();
+    let (server, took) = match Server::fit(model, at_once, &others) {
         Ok(server) => server,
         Err(reason) => {
             println!("@sobras unable {reason}");
             return Ok(());
         }
     };
-    println!("@sobras ready");
+    match took {
+        Some((took, thought)) => println!("@sobras ready {took} {thought}"),
+        None => println!("@sobras ready"),
+    }
     // The questions that somebody waits for, each with its connection once it has one.
     let wanted = Mutex::new(HashMap::<u64, Option<TcpStream>>::new());
     let wants = || wanted.lock().expect("a list is never left broken");
@@ -276,13 +353,47 @@ impl Drop for Server {
 }
 
 impl Server {
-    fn open(model: &Path, at_once: usize) -> Result<Self> {
+    /// Opens a model that may have others beside, and returns what it took too. If it does
+    /// not fit one of them is closed.
+    fn fit(model: &Path, at_once: usize, others: &[u64]) -> Result<(Self, Option<(u64, u64)>)> {
         let program = std::env::var(variable(SERVER.0)).unwrap_or_else(|_| SERVER.1.into());
+        if others.is_empty() {
+            return Ok((Self::open(&program, model, at_once, None)?, None));
+        }
+        let (size, share) = (size(model)?, share(model)?);
+        let beside = std::env::var(BESIDE).unwrap_or_default();
+        let mut beside: Beside = serde_json::from_str(&beside).unwrap_or_default();
+        loop {
+            let before = free(&program);
+            let leave = before.and_then(|free| leave(free, size, share, others, &beside));
+            if leave.is_none()
+                && before.is_some()
+                && let Some(left) = make_room()?
+            {
+                beside = left;
+                continue;
+            }
+            match Self::open(&program, model, at_once, leave) {
+                Ok(server) => {
+                    let took = before.zip(free(&program)).map(|(had, has)| had.saturating_sub(has));
+                    return Ok((server, took.map(|took| (took, share))));
+                }
+                // It took more than it seemed.
+                Err(reason) => beside = make_room()?.ok_or(reason)?,
+            }
+        }
+    }
+
+    /// Opens a model in all the memory, or leaves these MiB.
+    fn open(program: &str, model: &Path, at_once: usize, leave: Option<u64>) -> Result<Self> {
         // Nobody else takes it in the instant until the server does.
         let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port();
-        let mut command = Command::new(&program);
+        let mut command = Command::new(program);
         if model.is_dir() {
             command.current_dir(model);
+        }
+        if let Some(leave) = leave {
+            command.args(["--fit-target", &leave.to_string()]);
         }
         let child = process::tie(&mut command)
             .args(words(model)?)
@@ -473,6 +584,7 @@ mod tests {
 
     use super::*;
     use crate::identity::tests::Folder;
+    use crate::warm::Other;
 
     #[test]
     fn a_line_is_a_question_or_a_whole_request() {
@@ -505,6 +617,38 @@ mod tests {
         assert!(words().is_err());
         add("options", "-m a.gguf");
         assert_eq!(words().unwrap(), "-m a.gguf");
+    }
+
+    #[test]
+    fn a_model_leaves_room_for_those_that_will_fit() {
+        let alone = Beside::default();
+        // The largest, with two others that nobody has opened.
+        assert_eq!(leave(7700, 1750, 3466, &[1602, 2495], &alone), Some(4097));
+        // In a small card only the small one will fit, or none.
+        assert_eq!(leave(4500, 1750, 3466, &[1602, 2495], &alone), Some(1602));
+        assert_eq!(leave(4000, 1750, 3466, &[1602, 2495], &alone), Some(1024));
+        assert_eq!(leave(2800, 1750, 3466, &[1602, 2495], &alone), Some(256));
+        assert_eq!(leave(2000, 1750, 3466, &[1602, 2495], &alone), None);
+        // Once they were seen, what they took. One that is open has it already.
+        let seen = |open| Beside {
+            others: vec![Other { took: 2064, thought: 1602, open }],
+            ..Beside::default()
+        };
+        assert_eq!(leave(7700, 1750, 3466, &[1602, 2495], &seen(false)), Some(4559));
+        assert_eq!(leave(5600, 1750, 3466, &[1602, 2495], &seen(true)), Some(2495));
+        // Another that is not the largest takes its share, and then what it was seen to take.
+        assert_eq!(leave(7700, 972, 2495, &[1602, 3466], &alone), Some(5205));
+        assert_eq!(leave(2100, 972, 2495, &[1602, 3466], &alone), None);
+        let took = Beside { took: Some(2064), ..Beside::default() };
+        assert_eq!(leave(2100, 972, 2495, &[1602, 3466], &took), Some(256));
+    }
+
+    #[test]
+    fn reads_how_much_is_free_in_the_cards() {
+        let cards = "Available devices:\n  CUDA0: NVIDIA X (4096 MiB, 3300 MiB free)\n  \
+            Vulkan0: AMD Radeon (RADV) (7943 MiB, 7718 MiB free)\r\n";
+        assert_eq!(read_free(cards), Some(3300 + 7718));
+        assert_eq!(read_free("Available devices:\n"), None);
     }
 
     #[test]

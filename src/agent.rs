@@ -26,7 +26,7 @@ use crate::protocol::{Machine, Outcome, PORT, Piece, PieceId, Printed, Reply, Re
 use crate::share::{self, LARGE, Share};
 use crate::store::{Blob, Named, Store, blob_of, inside, matches, walk};
 use crate::swarm::Neighbour;
-use crate::warm::{Give, Told, Warm};
+use crate::warm::{BESIDE, Beside, Give, Other, Told, Warm};
 
 /// Where what a piece prints is kept, in its folder.
 const OUTPUT: &str = "output";
@@ -90,6 +90,8 @@ pub struct Agent {
     warm: Mutex<Vec<Arc<Warm>>>,
     /// Pieces that share a command wait here for the first one to open it.
     opening: Mutex<()>,
+    /// What the commands that stay open took, and what they thought, by job.
+    sizes: Mutex<BTreeMap<u64, (u64, u64)>>,
     /// Whether two pieces at once are worth it in the job in hand, and how many
     /// open commands have one now.
     pair: Mutex<Pair>,
@@ -301,6 +303,7 @@ impl Agent {
             hands: Mutex::default(),
             warm: Mutex::default(),
             opening: Mutex::default(),
+            sizes: Mutex::default(),
             pair: Mutex::new(Pair::new(0)),
             telling: AtomicUsize::new(0),
             room: AtomicU64::new(available.saturating_sub(spare(total))),
@@ -399,22 +402,28 @@ impl Agent {
                 paused = reason;
             }
             self.cool(|warm| Arc::strong_count(warm) > 1 || warm.stays || warm.idle() < WARMTH);
-            let waits = self.opened().iter().find(|warm| warm.stays).map(|warm| warm.job);
-            let opening = || Some(self.held().iter().find(|(_, hold)| hold.stays)?.0.job);
-            let waits = waits.or_else(opening);
+            let waits = self.waits();
             let holding = self.held().keys().copied().collect();
             let trip = self.trip.load(Ordering::Relaxed) as f64 / 1e6;
             let paired = self.pair().job();
             let room = self.room.load(Ordering::Relaxed);
-            let request =
-                Request::Next { holding, paused: paused.is_some(), paired, room, trip, waits };
+            let request = Request::Next {
+                holding,
+                paused: paused.is_some(),
+                paired,
+                room,
+                trip,
+                waits: waits.clone(),
+            };
             match ask(&mut channel, &request)? {
                 Reply::Work { pieces, drop, over, calls } => {
-                    if over {
-                        self.cool(|warm| Some(warm.job) != waits);
+                    if !over.is_empty() {
+                        self.cool(|warm| !over.contains(&warm.job));
+                        let mut sizes = self.sizes.lock().expect("the list is never left broken");
+                        sizes.retain(|job, _| !over.contains(job));
                     }
                     calls.into_iter().for_each(|call| self.visit(call));
-                    drop.iter().for_each(|id| self.drop_piece(id, over && waits == Some(id.job)));
+                    drop.iter().for_each(|id| self.drop_piece(id, over.contains(&id.job)));
                     for piece in pieces {
                         let turn = self.turns.fetch_add(1, Ordering::Relaxed);
                         let (shared, stays) = (piece.shared, piece.stays);
@@ -445,7 +454,8 @@ impl Agent {
             let threads = piece.threads.min(self.machine.threads);
             let room = self.room.load(Ordering::Relaxed);
             let mut running = hands.running.values();
-            let joins = piece.shared && running.any(|run| run.id.job == piece.id.job);
+            let joins = piece.shared && running.any(|run| run.id.job == piece.id.job)
+                || piece.stays && self.opened().iter().any(|warm| warm.job == piece.id.job);
             // Alone it always starts: nobody could make more room for it.
             if !(hands.running.is_empty() || joins)
                 && (threads + hands.threads() > self.machine.threads
@@ -585,7 +595,7 @@ impl Agent {
             if back >= enough || (count > 1 && stopped.len() == count - 1) {
                 break;
             }
-            for turn in self.beside(turns[at]) {
+            for turn in self.together(turns[at]) {
                 self.squeezed().insert(turn, (largest, count == 1));
             }
             groups[at].end();
@@ -604,7 +614,7 @@ impl Agent {
     }
 
     /// The pieces that are in the same command as this one, and this one.
-    fn beside(&self, turn: u64) -> Vec<u64> {
+    fn together(&self, turn: u64) -> Vec<u64> {
         let held = self.held();
         let job = held.iter().find(|(_, hold)| hold.turn == turn && hold.shared);
         let job = job.map(|(id, _)| id.job);
@@ -637,6 +647,48 @@ impl Agent {
             self.cool(|warm| warm.job != id.job);
         }
         group.end();
+    }
+
+    /// The open jobs whose command is here, or is about to be.
+    fn waits(&self) -> Vec<u64> {
+        let opened = self.opened();
+        let mut jobs: Vec<_> = opened.iter().filter(|warm| warm.stays).map(|it| it.job).collect();
+        drop(opened);
+        jobs.extend(self.held().iter().filter(|(_, hold)| hold.stays).map(|(id, _)| id.job));
+        jobs.sort_unstable();
+        jobs.dedup();
+        jobs
+    }
+
+    /// What is known of the commands that stay open, for the one of a job.
+    fn beside(&self, job: u64) -> Beside {
+        let opened: Vec<u64> = self.opened().iter().map(|warm| warm.job).collect();
+        let sizes = self.sizes.lock().expect("the list is never left broken");
+        let others = sizes.iter().filter(|(its, _)| **its != job);
+        let others = others.map(|(its, &(took, thought))| Other {
+            took,
+            thought,
+            open: opened.contains(its),
+        });
+        Beside {
+            closed: false,
+            took: sizes.get(&job).map(|(took, _)| *took),
+            others: others.collect(),
+        }
+    }
+
+    /// Closes the command that stays open and is idle since longer, for the one of a job
+    /// to fit.
+    fn make_room(&self, job: u64) -> Beside {
+        let mut opened = self.opened();
+        let idle = opened.iter().enumerate().filter(|(_, warm)| Arc::strong_count(warm) == 1);
+        let oldest = idle.max_by_key(|(_, warm)| warm.idle()).map(|(place, _)| place);
+        let oldest = oldest.map(|place| opened.remove(place));
+        drop(opened);
+        let closed = oldest.is_some();
+        // It is gone when this ends.
+        drop(oldest);
+        Beside { closed, ..self.beside(job) }
     }
 
     fn opened(&self) -> MutexGuard<'_, Vec<Arc<Warm>>> {
@@ -715,7 +767,8 @@ impl Agent {
             if !some && parts.is_empty() && done.is_empty() {
                 continue;
             }
-            let report = Request::Report { exited, needs, lines, parts, done };
+            let waits = self.waits();
+            let report = Request::Report { exited, needs, lines, parts, done, waits };
             // If it does not get there, the coordinator gives the pieces to others.
             let _ = self.insist(&ended, longest, || self.timed(|| self.line.ask(&report)));
             let mut held = self.held();
@@ -761,7 +814,7 @@ impl Agent {
         let printed = [scratch.0.join(OUTPUT), scratch.0.join(ERRORS)];
         let files = [File::create(&printed[0])?, File::create(&printed[1])?];
         // What another job left open takes memory that this one may need.
-        self.cool(|warm| warm.job == piece.id.job);
+        self.cool(|warm| warm.job == piece.id.job || warm.stays && piece.stays);
         let (code, seconds, size, need, inputs) = match &piece.item {
             Some(item) => {
                 let ended = self.tell_warm(turn, piece, item, &folder, files, &busy)?;
@@ -859,7 +912,12 @@ impl Agent {
         if !self.holds(turn) {
             return Err("it was no longer wanted".into());
         }
-        let open = if piece.shared { self.opened().last().cloned() } else { self.opened().pop() };
+        let its = |warm: &&Arc<Warm>| warm.job == piece.id.job;
+        let open = if piece.shared {
+            self.opened().iter().find(its).cloned()
+        } else {
+            self.opened().pop()
+        };
         let fresh = open.is_none();
         let warm = match open {
             Some(warm) => warm,
@@ -868,7 +926,11 @@ impl Agent {
                 let place = scratch.0.join("piece");
                 fs::create_dir_all(&place)?;
                 self.furnish(turn, piece, &place)?;
-                let (job, command, env) = (piece.id.job, self.command(piece)?, self.env(piece));
+                let (job, command) = (piece.id.job, self.command(piece)?);
+                let mut env = self.env(piece);
+                if piece.stays {
+                    env.push((BESIDE.into(), serde_json::to_string(&self.beside(job))?));
+                }
                 let warm =
                     Warm::start(job, command, place, env, piece.threads, piece.stays, scratch);
                 Arc::new(warm.map_err(|error| format!("cannot run {}: {error}", piece.command[0]))?)
@@ -878,7 +940,10 @@ impl Agent {
         let mut ready = Ok(0.0);
         if fresh {
             self.begin(turn, 0.0, true);
-            ready = warm.ready(&mut output)?;
+            ready = warm.ready(&mut output, || self.make_room(piece.id.job))?;
+            if let Some(size) = warm.size() {
+                self.sizes.lock().expect("the list is never left broken").insert(warm.job, size);
+            }
             self.begin(turn, *ready.as_ref().unwrap_or(&0.0), false);
         }
         if piece.shared && fresh && ready.is_ok() {

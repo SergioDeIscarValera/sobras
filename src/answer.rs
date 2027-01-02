@@ -59,8 +59,9 @@ pub fn serve(line: Arc<Line>, address: Address) -> Result<()> {
     let count = here.count().max(1);
 
     let (broken, breaks) = channel();
+    let sizes = address.models.iter().map(|path| model::share(path)).collect::<Result<Vec<_>>>()?;
     let (mut models, mut opened) = (Vec::<Model>::new(), Vec::new());
-    for path in address.models {
+    for (place, path) in address.models.into_iter().enumerate() {
         // A folder may have a point in its name.
         let name = if path.is_dir() { path.file_name() } else { path.file_stem() };
         let name = name.unwrap_or_default().to_string_lossy().into_owned();
@@ -78,6 +79,7 @@ pub fn serve(line: Arc<Line>, address: Address) -> Result<()> {
             retries: 2,
             whole: true,
             open: true,
+            others: [&sizes[..place], &sizes[place + 1..]].concat(),
         })?;
         let (job, _) = submit::send(&line, order)?;
         let (asks, asked) = channel();

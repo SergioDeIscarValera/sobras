@@ -99,8 +99,8 @@ struct Seat {
     ended: HashSet<PieceId>,
     /// What it was doing when it was given up for lost, if it still does it.
     before: Vec<(PieceId, Held)>,
-    /// The open job whose command it has, with or without pieces.
-    opened: Option<u64>,
+    /// The open jobs whose command it has, with or without pieces.
+    opened: Vec<u64>,
 }
 
 /// A piece in the hands of a machine, which starts them in the order it got them.
@@ -119,6 +119,13 @@ impl Seat {
     fn load(&self) -> usize {
         let each = self.holding.iter().map(|(id, held)| (id.job, held.shared, held.threads));
         once(each).sum()
+    }
+
+    /// Whether the command of an open job is there, and nothing else is being opened that
+    /// could close it.
+    fn has_open(&self, job: u64) -> bool {
+        let others = self.holding.iter().filter(|(id, _)| id.job != job);
+        self.opened.contains(&job) && others.into_iter().all(|(_, held)| held.opens.is_none())
     }
 
     /// The pieces of these that have not ended, waiting or not.
@@ -457,7 +464,7 @@ impl Board {
             paused: false,
             room: u64::MAX,
             ended: HashSet::new(),
-            opened: None,
+            opened: Vec::new(),
         });
     }
 
@@ -626,6 +633,13 @@ impl Board {
             }
         }
         true
+    }
+
+    /// Notes the open jobs whose command a machine has.
+    pub fn keeps(&mut self, key: Key, jobs: &[u64]) {
+        if let Some(seat) = self.seats.get_mut(&key) {
+            seat.opened = jobs.to_vec();
+        }
     }
 
     /// Notes whether a machine takes more work.
@@ -813,18 +827,19 @@ impl Board {
             .seats
             .iter()
             .filter(|(other, seat)| {
-                let free = seat.load() == 0 || seat.active(number) > 0;
+                let free = seat.load() == 0 || seat.active(number) > 0 || seat.has_open(number);
                 (*other == key || !seat.paused && free) && fits(work, other, &seat.machine)
             })
             .map(|(other, seat)| {
                 let paces = work.paces.get(other);
                 let most = paces.map_or(1, |_| work.at_once(number, other, seat));
-                // To change the command of a machine costs to open this one, and to open
-                // again the one it had.
-                let had = seat.opened.filter(|had| *had != number);
-                let had = had.and_then(|had| self.jobs.get(&had)).map_or(0.0, Work::opening);
-                let price = if seat.opened == Some(number) { 0.0 } else { work.opening() + had };
-                let known = work.known.get(other).filter(|_| seat.opened == Some(number));
+                // To change the command of a machine costs to open this one, and maybe to
+                // open again one that it had.
+                let had = seat.opened.iter().filter_map(|had| self.jobs.get(had));
+                let had = had.map(Work::opening).fold(0.0, f64::max);
+                let here = seat.opened.contains(&number);
+                let price = if here { 0.0 } else { work.opening() + had };
+                let known = work.known.get(other).filter(|_| here);
                 (other, paces, seat.active(number), most, (price, known))
             })
             .collect();
@@ -858,7 +873,8 @@ impl Board {
     fn yields(&self, key: &Key, number: u64) -> bool {
         self.jobs.iter().any(|(&other, work)| {
             let long = || Duration::from_secs_f64(work.opening() * TURN);
-            if other == number || !work.job.open || work.asked() == 0 {
+            let here = self.seats.get(key).is_some_and(|seat| seat.opened.contains(&other));
+            if other == number || here || !work.job.open || work.asked() == 0 {
                 return false;
             }
             let able = self.seats.iter().filter(|(_, seat)| !seat.paused);
@@ -894,11 +910,13 @@ impl Board {
             }
             let threads = work.threads_in(number, &key, seat);
             let full = || seat.active(number) >= work.at_once(number, &key, seat);
-            let joins = work.job.lanes > 0 && seat.active(number) > 0;
+            // Two open jobs take turns, see `yields`, unless it has the command of both.
+            let open = |id: &PieceId| self.jobs.get(&id.job).is_some_and(|work| work.job.open);
+            let beside = work.job.open && seat.holding.keys().all(open);
+            let joins =
+                work.job.lanes > 0 && seat.active(number) > 0 || beside && seat.has_open(number);
             if !early && (threads > free && !joins || full()) {
-                // Two open jobs take turns: see `yields`.
-                let open = |id: &PieceId| self.jobs.get(&id.job).is_some_and(|work| work.job.open);
-                if work.job.open && seat.holding.keys().all(open) {
+                if beside {
                     continue;
                 }
                 // Later jobs wait too, or small ones would keep this one out for ever.
@@ -964,15 +982,17 @@ impl Board {
             };
             work.ignored = (piece.stays && work.asked() > 0).then(Instant::now);
             let seat = self.seats.get_mut(&key)?;
-            let opened = piece.stays.then_some(number);
-            let opens = (piece.stays && seat.opened != opened).then(Instant::now);
+            let opens = (piece.stays && !seat.opened.contains(&number)).then(Instant::now);
             if opens.is_some() {
                 work.known.remove(&key);
             }
             if let Some(trail) = work.trails.get(&index) {
                 work.known.entry(key).or_default().note(trail);
             }
-            seat.opened = opened;
+            // The machine says later if the others are still there.
+            if opens.is_some() || !piece.stays {
+                seat.opened = piece.stays.then_some(number).into_iter().collect();
+            }
             let held = Held { order: seat.given, threads, shared: piece.shared, opens };
             seat.holding.insert(id, held);
             seat.given += 1;
@@ -1546,7 +1566,7 @@ mod tests {
         // If that one opens another model, it has forgotten it.
         board.done(B, held[0].id, ended(0));
         measure(&mut board);
-        board.seats.get_mut(&B).unwrap().opened = None;
+        board.keeps(B, &[]);
         ask(&mut board, say(&[&long, "answer", "and then?", "more", "why?"]));
         assert!(load(&mut board, B).is_empty());
         assert_eq!(load(&mut board, A).len(), 1);
@@ -1614,6 +1634,40 @@ mod tests {
         assert!(load(&mut board, A).is_empty());
         board.done(A, beside[0].id, ended(0));
         assert_eq!(jobs(&load(&mut board, A)), [other]);
+    }
+
+    #[test]
+    fn a_machine_with_two_open_jobs_does_both_at_once() {
+        let (mut board, now) = pair();
+        board.pause(B, true);
+        let open = || Job {
+            lanes: 2,
+            warm: true,
+            open: true,
+            items: std::iter::once("first").collect(),
+            ..job(0, None)
+        };
+        let (one, other) = (board.submit(open(), now), board.submit(open(), now));
+        let ask = |board: &mut Board, job, from| {
+            let items = (0..2).map(|item| item.to_string()).collect();
+            assert!(board.add(job, from, &items, Vec::new()));
+        };
+        let jobs = |pieces: &[Piece]| pieces.iter().map(|piece| piece.id.job).collect::<Vec<_>>();
+        let first = load(&mut board, A);
+        board.done(A, first[0].id, ended(0));
+        ask(&mut board, one, 1);
+        // While it opens one, the other could be closed to make room.
+        let held = load(&mut board, A);
+        assert_eq!(jobs(&held), [one, one]);
+        held.iter().for_each(|piece| board.done(A, piece.id, ended(0)));
+        let first = load(&mut board, A);
+        board.keeps(A, &[one, other]);
+        ask(&mut board, one, 3);
+        assert_eq!((jobs(&first), load(&mut board, A).len()), (vec![other], 0));
+        board.done(A, first[0].id, ended(0));
+        ask(&mut board, other, 1);
+        assert_eq!(jobs(&load(&mut board, A)), [one, one, other, other]);
+        assert_eq!(board.seats[&A].opened, [one, other]);
     }
 
     #[test]

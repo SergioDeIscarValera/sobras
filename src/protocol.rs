@@ -218,8 +218,8 @@ pub enum Request {
         room: u64,
         /// Seconds that a question and its answer take to travel.
         trip: f64,
-        /// The job that has a command here waiting for more.
-        waits: Option<u64>,
+        /// The open jobs that have a command here waiting for more.
+        waits: Vec<u64>,
     },
     Report {
         /// The command ended and its threads are free, but its files are still on the way.
@@ -231,6 +231,8 @@ pub enum Request {
         /// What others give before they end, each with how many it gave before.
         parts: Vec<(PieceId, usize, String)>,
         done: Vec<(PieceId, Outcome)>,
+        /// The same as when it asks for work: a piece may have closed another command.
+        waits: Vec<u64>,
     },
     Leave,
     /// The files that each piece of a job needs.
@@ -294,8 +296,8 @@ pub enum Reply {
         pieces: Vec<Piece>,
         /// Pieces it holds that are no longer wanted.
         drop: Vec<PieceId>,
-        /// Whether what waits for more will get no more.
-        over: bool,
+        /// Those that wait for more and will get no more.
+        over: Vec<u64>,
         /// Machines that want a file that this one has, to call them.
         calls: Vec<Neighbour>,
     },

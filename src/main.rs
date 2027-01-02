@@ -93,7 +93,7 @@ enum Command {
     Ask(Ask),
     /// Answer as the OpenAI API does, at one address, with a model on every machine that has llama.cpp
     Answer {
-        /// The models, each a file in GGUF or a folder. A machine has one open at a time
+        /// The models, each a file in GGUF or a folder. A machine keeps open those that fit
         #[arg(required = true, value_name = "MODEL")]
         models: Vec<PathBuf>,
         /// Where to listen. Outside of this machine it needs a key, in SOBRAS_API_KEY
@@ -133,7 +133,7 @@ enum Command {
     Kernel { kernel: PathBuf, join: Join },
     /// Answer questions for a model, told one by one
     #[command(name = model::WORK, hide = true)]
-    Model { model: PathBuf, at_once: usize, whole: String },
+    Model { model: PathBuf, at_once: usize, whole: String, others: String },
     /// Wait for other machines to measure the network to this one
     Listen {
         /// The address and port to listen on
@@ -416,7 +416,9 @@ fn run(cli: Cli) -> Result<bool> {
             let at_once = at_once.max(1);
             let items = model::read(&questions, tokens)?;
             let (whole, open) = (false, false);
-            let questions = Questions { model, items, at_once, hosts: on, retries, whole, open };
+            let others = Vec::new();
+            let questions =
+                Questions { model, items, at_once, hosts: on, retries, whole, open, others };
             return submit::run(Arc::new(line()?), model::order(questions)?);
         }
         Command::Answer { models, listen, at_once, on } => {
@@ -424,8 +426,8 @@ fn run(cli: Cli) -> Result<bool> {
             let at_once = at_once.max(1);
             answer::serve(Arc::new(line()?), Address { listen, key, models, at_once, hosts: on })?;
         }
-        Command::Model { model, at_once, whole } => {
-            model::work(&model, at_once, whole == "true")?;
+        Command::Model { model, at_once, whole, others } => {
+            model::work(&model, at_once, whole == "true", &others)?;
         }
         Command::Kernel { kernel, join } => kernel::work(&kernel, join)?,
         Command::Render(shot) => {

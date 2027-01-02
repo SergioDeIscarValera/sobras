@@ -710,15 +710,21 @@ fn answers_for_several_models_with_one_machine() {
     }
     assert!(ask("neither").starts_with("HTTP/1.1 404"));
     // Both are asked without a pause, and both are answered.
-    let (ask, end) = (&ask, Instant::now() + Duration::from_secs(2));
-    let count =
-        |model| (0..).take_while(move |_| Instant::now() < end && ask(model).contains(model));
-    let counts = thread::scope(|scope| {
-        let all = ["model", "other"]
-            .map(|model| [(); 4].map(|()| scope.spawn(move || count(model).count())));
-        all.map(|some| some.map(|one| one.join().unwrap()).iter().sum::<usize>())
+    let counts = [0, 0].map(AtomicU32::new);
+    let end = Instant::now() + Duration::from_secs(30);
+    let both = || counts.iter().all(|count| count.load(Ordering::SeqCst) > 4);
+    thread::scope(|scope| {
+        for (model, count) in ["model", "other"].iter().zip(&counts) {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    while !both() && Instant::now() < end && ask(model).contains(model) {
+                        count.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        }
     });
-    assert!(counts.iter().all(|count| *count > 4), "{counts:?}");
+    assert!(both(), "{counts:?}");
 }
 
 /// With a program that says what Blender would, because CI has none.

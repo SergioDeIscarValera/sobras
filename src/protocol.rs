@@ -78,7 +78,7 @@ pub struct Job {
     /// The files, with `*` too, from which a piece that is cut can go on.
     pub checkpoint: Vec<String>,
     /// What some of its items left when they were cut before.
-    pub saved: Vec<(usize, Vec<Named>)>,
+    pub saved: Vec<(usize, Left)>,
     /// Whether to tell what the pieces print before they end.
     pub follow: bool,
     /// Pieces that a command that stays open does at once, if it does several.
@@ -157,6 +157,16 @@ pub struct Finished {
     pub result: Result<Outcome, String>,
     /// If another machine had to do it too.
     pub checked: Option<Checked>,
+    /// The machines that did a part of it before, and for how many seconds.
+    pub moved: Vec<(String, f64)>,
+}
+
+/// What a piece left to go on from there.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Left {
+    pub files: Vec<Named>,
+    /// The part of the piece that was done, or 0 if nobody knows.
+    pub at: f64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,8 +249,9 @@ pub enum Request {
         lines: Vec<(PieceId, String)>,
         /// What others give before they end, each with how many it gave before.
         parts: Vec<(PieceId, usize, String)>,
-        /// What others left to go on from there if they are cut.
-        saved: Vec<(PieceId, Vec<Named>)>,
+        /// What others left to go on from there if they are cut, and the part that they had
+        /// done, if it says it.
+        saved: Vec<(PieceId, Vec<Named>, Option<f64>)>,
         done: Vec<(PieceId, Outcome)>,
         /// The same as when it asks for work: a piece may have closed another command.
         waits: Vec<u64>,
@@ -325,7 +336,7 @@ pub enum Reply {
         lines: Vec<Said>,
         parts: Vec<Part>,
         /// What the pieces left to go on from there.
-        saved: Vec<(usize, Vec<Named>)>,
+        saved: Vec<(usize, Left)>,
         running: usize,
         machines: usize,
         /// The pieces known until now, and one more if there is something to cut.

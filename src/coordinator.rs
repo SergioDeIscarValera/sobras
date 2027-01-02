@@ -296,7 +296,8 @@ impl Coordinator {
                 needs.into_iter().for_each(|(id, need)| board.need(peer, id.job, need));
                 lines.into_iter().for_each(|(id, line)| board.say(peer, id, line));
                 parts.into_iter().for_each(|(id, from, text)| board.give(peer, id, from, text));
-                saved.into_iter().for_each(|(id, files)| board.save(peer, id, files));
+                let now = Instant::now();
+                saved.into_iter().for_each(|(id, files, at)| board.save(peer, id, files, at, now));
                 exited.into_iter().for_each(|id| board.exited(peer, id));
                 done.into_iter().for_each(|(id, outcome)| board.done(peer, id, outcome));
                 board.keeps(peer, &waits);
@@ -384,7 +385,7 @@ impl Coordinator {
         }
         loop {
             let drop = board.unwanted(peer, holding);
-            let pieces = if paused { Vec::new() } else { board.fill(peer, trip) };
+            let pieces = if paused { Vec::new() } else { board.fill(peer, trip, Instant::now()) };
             let calls = self.swarm().calls(peer);
             let left = PATIENCE.saturating_sub(start.elapsed());
             let over: Vec<u64> = waits.iter().copied().filter(|job| !board.has(*job)).collect();

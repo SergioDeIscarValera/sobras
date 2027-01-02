@@ -13,7 +13,7 @@ use crate::Result;
 use crate::items::Items;
 use crate::join::{Join, Total};
 use crate::line::{Line, surprise};
-use crate::protocol::{Finished, Job, Outcome, Part, Printed, Program, Reply, Request, Said};
+use crate::protocol::{Finished, Job, Left, Outcome, Part, Printed, Program, Reply, Request, Said};
 use crate::record::Record;
 use crate::span::Span;
 use crate::store::{Blob, Named, blob_of, inside, put, receive, walk};
@@ -134,7 +134,7 @@ fn names(inputs: &[PathBuf]) -> Result<Vec<(String, PathBuf)>> {
 pub enum News {
     Lines(Vec<Said>),
     Parts(Vec<Part>),
-    Saved(Vec<(usize, Vec<Named>)>),
+    Saved(Vec<(usize, Left)>),
     Finished(Vec<Finished>),
     Status { running: usize, machines: usize },
     Broken(crate::Error),
@@ -311,6 +311,9 @@ impl Desk<'_> {
                 if !before {
                     let share = self.hosts.entry(host.clone()).or_default();
                     *share = (share.0 + 1, share.1 + seconds);
+                    for (host, seconds) in &finished.moved {
+                        self.hosts.entry(host.clone()).or_default().1 += seconds;
+                    }
                 }
                 if *code == 0 && self.total.is_some() {
                     let mut bytes = Vec::new();
@@ -438,7 +441,7 @@ pub fn run(line: Arc<Line>, order: Order) -> Result<bool> {
     let items = std::mem::replace(&mut job.items, missing);
     if let Some(record) = &record {
         job.saved = record.saved(&job.items);
-        let files = job.saved.iter().flat_map(|(_, files)| files);
+        let files = job.saved.iter().flat_map(|(_, left)| &left.files);
         let here = files.filter_map(|file| Some((&file.blob, record.has(&file.blob)?)));
         let here: Vec<_> = here.collect();
         line.put_missing(here.iter().map(|(blob, path)| (*blob, path.as_path())))?;
@@ -525,10 +528,10 @@ pub fn run(line: Arc<Line>, order: Order) -> Result<bool> {
             }
             News::Parts(_) => {}
             News::Saved(saved) => {
-                for (index, files) in saved {
+                for (index, left) in saved {
                     let index = places.get(index).copied().unwrap_or(index);
                     if let Some(record) = &mut desk.record {
-                        record.save(&line, desk.items.get(index), files)?;
+                        record.save(&line, desk.items.get(index), left)?;
                     }
                 }
             }

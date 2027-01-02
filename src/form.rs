@@ -45,6 +45,27 @@ fn find(text: &[u8], what: &[u8]) -> Option<usize> {
     text.windows(what.len()).position(|window| window == what)
 }
 
+/// A form with these fields, and what to say that it is. The value of the last one is a
+/// file, as a sound.
+pub fn write(fields: &[Field]) -> (String, Vec<u8>) {
+    let mut hasher = blake3::Hasher::new();
+    for field in fields {
+        hasher.update(field.value);
+    }
+    // Nothing of what is inside has the hash of all of it.
+    let mark = hasher.finalize().to_hex();
+    let mut body = Vec::new();
+    for (place, Field { name, value }) in fields.iter().enumerate() {
+        let file = if place + 1 == fields.len() { "; filename=\"part.wav\"" } else { "" };
+        let about = format!("Content-Disposition: form-data; name=\"{name}\"{file}");
+        body.extend(format!("--{mark}\r\n{about}\r\n\r\n").as_bytes());
+        body.extend(*value);
+        body.extend(b"\r\n");
+    }
+    body.extend(format!("--{mark}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={mark}"), body)
+}
+
 const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Bytes as a text in base64.
@@ -111,6 +132,8 @@ mod tests {
         assert_eq!(fields[0], Field { name: "model".into(), value: b"one" });
         assert_eq!(fields[1], Field { name: "file".into(), value: b"\x00\r\n--X\r\n\xff" });
         assert_eq!(fields.len(), 2);
+        let (again, written) = write(&fields);
+        assert_eq!(read(&again, &written).unwrap(), fields);
         assert!(read("application/json", body).is_none());
         assert!(read("multipart/form-data", body).is_none());
         for cut in 1..body.len() - 4 {

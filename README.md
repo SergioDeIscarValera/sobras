@@ -194,7 +194,12 @@ It gives each image in base64, and `/v1/images/edits` changes one that is sent. 
 is in several files, `options` says which is which: `--diffusion-model flux.gguf --vae ae.sft`.
 It is also the place for the steps of the model, `--steps 4 --cfg-scale 1`.
 
-Each of these is done by one machine, and what is sent may have up to 16 MB.
+What is sent may have up to 16 MB, and a sound 256. A sound of more than 40 seconds is cut
+where there is silence, and the machines share out the parts. For that it has to be a WAV of
+16 bits, or the machine of the address needs `ffmpeg`. It is not cut if the answer has to
+say when each thing was said. A long text to say is cut between sentences, if the request
+says which `voice`: without it, each part could have another one. An image is made by one
+machine.
 
 For other machines to ask, say where to listen and a key, which they give as the one of
 the API. It travels without encryption, so do this only in a network that you trust:

@@ -52,6 +52,9 @@ pub struct Beside {
     pub closed: bool,
     /// What this one took the last time.
     pub took: Option<u64>,
+    /// Whether another one is still open, and at work or about to be closed.
+    #[serde(default)]
+    pub busy: bool,
     pub others: Vec<Other>,
 }
 

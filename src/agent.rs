@@ -762,6 +762,7 @@ impl Agent {
         Beside {
             closed: false,
             took: sizes.get(&job).map(|(took, _)| *took),
+            busy: opened.iter().any(|open| *open != job),
             others: others.collect(),
         }
     }

@@ -16,7 +16,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Mutex;
 use std::sync::mpsc::channel;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
@@ -52,6 +52,9 @@ const OPTIONS: &str = "options";
 pub const HELLO: &str = "hello";
 /// What the server of llama.cpp is asked for its cards.
 const CARDS: &str = "--list-devices";
+/// How long a model waits for the card that another one is about to leave. A job whose sender
+/// is gone lasts ten seconds more.
+const SETTLE: Duration = Duration::from_secs(15);
 pub const CHAT: &str = "/v1/chat/completions";
 pub const WORDS: &str = "/v1/completions";
 pub const SPEECH: &str = "/v1/audio/speech";
@@ -234,7 +237,7 @@ fn says(word: &str) -> Option<String> {
 
 /// The MiB that are free in the cards that llama.cpp uses. The other server does not say it.
 fn cards() -> Option<u64> {
-    read_free(&says(CARDS)?)
+    read_cards(&says(CARDS)?).map(|(free, _)| free)
 }
 
 /// The MiB that are free in the machine.
@@ -245,7 +248,7 @@ fn memory() -> Option<u64> {
 /// Says what this machine can lend to a model that has to be cut.
 pub fn weigh() -> Result<()> {
     let cards = says(CARDS).unwrap_or_default();
-    let free = read_free(&cards);
+    let free = read_cards(&cards).map(|(free, _)| free);
     // Without what changes each time.
     let names = cards.lines().filter(|line| line.contains(" MiB free)"));
     let names: String = names.filter_map(|line| line.split(" (").next()).collect();
@@ -254,20 +257,24 @@ pub fn weigh() -> Result<()> {
     layers::weigh(build.unwrap_or_default().into(), &names, free)
 }
 
-fn read_free(cards: &str) -> Option<u64> {
-    let free = |line: &str| line.strip_suffix(" MiB free)")?.rsplit(' ').next()?.parse().ok();
-    let cards: Vec<u64> = cards.lines().filter_map(|line| free(line.trim_end())).collect();
-    (!cards.is_empty()).then(|| cards.iter().sum())
+/// The MiB that are free in all the cards, and those that they have.
+fn read_cards(cards: &str) -> Option<(u64, u64)> {
+    let read = |line: &str| -> Option<(u64, u64)> {
+        let (rest, free) = line.strip_suffix(" MiB free)")?.rsplit_once(" MiB, ")?;
+        Some((free.parse().ok()?, rest.rsplit_once('(')?.1.parse().ok()?))
+    };
+    let cards: Vec<_> = cards.lines().filter_map(|line| read(line.trim_end())).collect();
+    let sum = |all: (u64, u64), one: &(u64, u64)| (all.0 + one.0, all.1 + one.1);
+    (!cards.is_empty()).then(|| cards.iter().fold((0, 0), sum))
 }
 
-/// Asks for another model to be closed. Returns what is known of the others, or None if
-/// there was none to close.
-fn make_room() -> Result<Option<Beside>> {
+/// Asks for another model to be closed. Returns what is known of the others, and whether there
+/// was one to close.
+fn make_room() -> Result<Beside> {
     println!("@sobras crowded");
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
-    let beside: Beside = serde_json::from_str(&line)?;
-    Ok(beside.closed.then_some(beside))
+    Ok(serde_json::from_str(&line)?)
 }
 
 /// The questions of a file, one in each line that has something.
@@ -482,8 +489,29 @@ impl Server {
         talks: bool,
         others: &[u64],
     ) -> Result<(Self, Option<(u64, u64)>)> {
+        let start = Instant::now();
+        // Another one that is at work, or whose job has just ended, may give back its memory. If
+        // not, a part of this one stays out of the card for as long as it is open.
+        let waits = |beside: &Beside| {
+            let waits = beside.busy && start.elapsed() < SETTLE;
+            if waits {
+                thread::sleep(SETTLE / 30);
+            }
+            waits
+        };
         if others.is_empty() {
-            let card = (engine == Engine::Llama).then(cards).flatten();
+            let card = loop {
+                let all = (engine == Engine::Llama).then(|| says(CARDS)).flatten();
+                let Some((free, total)) = all.as_deref().and_then(read_cards) else { break None };
+                let need = size(model)? + layers::WORKING;
+                if free >= need || total < need {
+                    break Some(free);
+                }
+                let beside = make_room()?;
+                if !beside.closed && !waits(&beside) {
+                    break Some(free);
+                }
+            };
             return Ok((Self::open(model, engine, at_once, talks, card, None)?, None));
         }
         let (size, share) = (size(model)?, share(model)?);
@@ -493,12 +521,12 @@ impl Server {
             let card = cards();
             let before = card.or_else(memory);
             let leave = before.and_then(|free| leave(free, size, share, others, &beside));
-            if leave.is_none()
-                && before.is_some()
-                && let Some(left) = make_room()?
-            {
-                beside = left;
-                continue;
+            if leave.is_none() && before.is_some() {
+                let left = make_room()?;
+                if left.closed || waits(&left) {
+                    beside = left;
+                    continue;
+                }
             }
             match Self::open(model, engine, at_once, talks, card, leave) {
                 Ok(server) => {
@@ -511,7 +539,12 @@ impl Server {
                     return Ok((server, took.map(|took| (took, share))));
                 }
                 // It took more than it seemed.
-                Err(reason) => beside = make_room()?.ok_or(reason)?,
+                Err(reason) => {
+                    beside = make_room()?;
+                    if !beside.closed {
+                        return Err(reason);
+                    }
+                }
             }
         }
     }
@@ -853,8 +886,8 @@ mod tests {
     fn reads_how_much_is_free_in_the_cards() {
         let cards = "Available devices:\n  CUDA0: NVIDIA X (4096 MiB, 3300 MiB free)\n  \
             Vulkan0: AMD Radeon (RADV) (7943 MiB, 7718 MiB free)\r\n";
-        assert_eq!(read_free(cards), Some(3300 + 7718));
-        assert_eq!(read_free("Available devices:\n"), None);
+        assert_eq!(read_cards(cards), Some((3300 + 7718, 4096 + 7943)));
+        assert_eq!(read_cards("Available devices:\n"), None);
     }
 
     #[test]

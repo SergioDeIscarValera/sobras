@@ -12,6 +12,8 @@ const STEPS: usize = 32;
 const KNOWN: usize = 4096;
 /// Bytes of a step in a text that has no messages.
 const STEP: usize = 1024;
+/// What an image or a sound counts as, in bytes of text: it is long, but soon read.
+const SEEN: u32 = 4096;
 
 /// The start of a request up to several points of it: a hash, and its bytes.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -24,23 +26,35 @@ impl Trail {
         // They are written before the messages.
         hasher.update(body["tools"].to_string().as_bytes());
         let mut bytes = 0;
-        let mut step = |part: &[u8]| {
+        let mut step = |part: &[u8], size: u32| {
             hasher.update(part);
-            bytes += part.len() as u32;
+            bytes += size;
             let hash = hasher.finalize();
             let first = hash.as_bytes().first_chunk().expect("it has 32 bytes");
             (u64::from_le_bytes(*first), bytes)
         };
         let mut steps: Vec<_> = match (&body["messages"], &body["prompt"]) {
             (Value::Array(messages), _) => {
-                messages.iter().map(|message| step(message.to_string().as_bytes())).collect()
+                let size = |message: &Value, text: &str| match &message["content"] {
+                    Value::Array(parts) => parts.iter().map(size).sum(),
+                    _ => text.len() as u32,
+                };
+                let texts = messages.iter().map(|message| (message, message.to_string()));
+                texts.map(|(message, text)| step(text.as_bytes(), size(message, &text))).collect()
             }
-            (_, Value::String(text)) => text.as_bytes().chunks(STEP).map(step).collect(),
+            (_, Value::String(text)) => {
+                text.as_bytes().chunks(STEP).map(|part| step(part, part.len() as u32)).collect()
+            }
             _ => Vec::new(),
         };
         steps.drain(..steps.len().saturating_sub(STEPS));
         Self(steps)
     }
+}
+
+/// How much there is to read in a part of a message.
+fn size(part: &Value) -> u32 {
+    if part["type"] == "text" { part.to_string().len() as u32 } else { SEEN }
 }
 
 /// What one machine has read lately.
@@ -108,6 +122,21 @@ mod tests {
         known.note(&with(json!(["one"])));
         assert_eq!(unread(&with(json!(["one"])), Some(&known)), 0);
         assert!(unread(&with(json!(["two"])), Some(&known)) > 0);
+    }
+
+    #[test]
+    fn an_image_is_not_read_as_if_it_was_a_text() {
+        let ask = |image: &str| {
+            let image = json!({ "type": "image_url", "image_url": { "url": image } });
+            let text = json!({ "type": "text", "text": "what is this?" });
+            Trail::of(&json!({ "messages": [{ "role": "user", "content": [text, image] }] }))
+        };
+        let (one, other) = ("a".repeat(1 << 20), "b".repeat(1 << 20));
+        let mut known = Known::default();
+        known.note(&ask(&one));
+        assert!((SEEN..2 * SEEN).contains(&unread(&ask(&one), None)));
+        assert_eq!(unread(&ask(&one), Some(&known)), 0);
+        assert_eq!(unread(&ask(&other), Some(&known)), unread(&ask(&other), None));
     }
 
     #[test]

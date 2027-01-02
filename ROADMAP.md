@@ -188,6 +188,10 @@ same one with several seeds. Their weights never cross the network while they le
       different age and precision labelled 77.0 rows a second together, and 76.0 adding
       what each one does alone. Of the 20 likeliest tokens of a row they agree on 19
 - [x] A machine that loses the network for a while goes on with its training
+- [x] A whole distillation in one order, in `examples/distil`: label, train with several seeds,
+      average and judge. Cut in the middle of a checkpoint and resumed, a training of 12 steps
+      on the processor learnt the same to the last digit shown, 0.00 % apart, as the script that
+      was used by hand, which was not cut. The labelling was not tried: it needs a card
 - [ ] One training on several machines, that agree only now and then. A first try, with
       two workers imitated on one card that did half of the steps each and averaged
       8 times, was right in 426 of 600 questions, and the usual training in 441, with a

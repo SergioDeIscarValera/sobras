@@ -1,0 +1,3 @@
+--out seed-1 --seed 1
+--out seed-2 --seed 2
+--out seed-3 --seed 3

@@ -108,15 +108,20 @@ different machines, do the same one on both and see how much they differ.
 ### Label rows with a large model
 
 To distil a model, a large one says first what it would answer to each row, and that
-takes as long as the training or longer. [examples/label.py](examples/label.py) shares out
-the rows, and each machine opens the model once:
+takes as long as the training or longer.
+[examples/distil/label.py](examples/distil/label.py) shares out the rows, and each machine
+opens the model once, with as many bits as fit in its card:
 
 ```bash
-sobras run --program torch --split 1..60000 --warm --input examples/label.py --input rows.jsonl \
-    -- label.py rows.jsonl --model Qwen/Qwen3-1.7B > labels.jsonl
+sobras run --program torch --split 1..60000 --warm --input examples/distil/label.py \
+    --input rows.jsonl -- label.py rows.jsonl --model Qwen/Qwen3-1.7B > labels.jsonl
 ```
 
-The model has to fit in the card of each machine that takes part: `--on` chooses them.
+If the cards open it with different bits, they do not say exactly the same. `--bits` after
+the name of the file fixes them, and `--on` chooses the machines.
+
+[examples/distil](examples/distil) has the rest: to train a small model several times with
+those labels, join what each training learnt, and judge all of them, with one order.
 
 ### Work in several steps
 

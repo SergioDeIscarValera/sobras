@@ -1,0 +1,18 @@
+# A whole distillation: sobras steps distil.steps
+# Beside it, rows.jsonl to learn from and test.jsonl to judge. See README.md.
+
+[label]
+sobras run --program torch --split 1..ROWS --warm --input label.py --input rows.jsonl
+    -- label.py rows.jsonl --model LARGE > labels.jsonl
+
+[train] after label
+sobras run --program torch --each @seeds.txt --checkpoint 'checkpoint-*' --follow
+    --env PYTHONUNBUFFERED=1 --input train.py --input models.py --input labels.jsonl --to runs
+    -- train.py labels.jsonl --model SMALL {words}
+
+[judge] after train
+sobras run --program torch --each @models.txt --input judge.py --input models.py
+    --input test.jsonl --input runs -- judge.py test.jsonl --model SMALL {words} > answers.jsonl
+
+[table] after judge
+python3 table.py answers.jsonl > table.txt

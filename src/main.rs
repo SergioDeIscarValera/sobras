@@ -366,6 +366,7 @@ fn machines() -> Result<()> {
         };
         let sender = if one.role > Some(Role::Worker) { ", may send work" } else { "" };
         println!("{}  {machine}: {state}{sender}", one.key.short());
+        one.slow.iter().for_each(|why| println!("          {why}"));
     }
     Ok(())
 }

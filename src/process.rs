@@ -225,6 +225,8 @@ impl Group {
             JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
             QueryInformationJobObject,
         };
+        // Those that it started since the last look are new.
+        self.hurry();
         let job = self.0.as_raw_handle();
         let mut times = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -259,20 +261,12 @@ impl Group {
         groups.iter().map(Self::spent).collect()
     }
 
-    /// Whether any of its processes loaded what programs use to reach a card.
-    fn uses_card(&self) -> bool {
-        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    /// The first of its processes, by number.
+    fn processes(&self) -> Vec<u32> {
+        use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::System::JobObjects::{
             JobObjectBasicProcessIdList, QueryInformationJobObject,
         };
-        use windows_sys::Win32::System::ProcessStatus::{
-            K32EnumProcessModules, K32GetModuleBaseNameW,
-        };
-        use windows_sys::Win32::System::Threading::{
-            OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
-        };
-        const CARDS: [&str; 6] =
-            ["nvcuda", "nvoptix", "vulkan-1", "opencl", "amdhip64", "nvoglv64"];
         // Two counts, that take the room of one number, and the numbers after them.
         let mut list = [0usize; 65];
         // SAFETY: the job is alive, and the list lives while the call writes in it.
@@ -286,11 +280,59 @@ impl Group {
             )
         };
         let count = if known == 0 { 0 } else { (list[0] >> 32).min(64) };
-        list[1..=count].iter().any(|&process| {
+        list[1..=count].iter().map(|process| *process as u32).collect()
+    }
+
+    /// Asks for the full speed of the machine. Windows puts on its slow cores what runs
+    /// without a window, and each process has to be told.
+    fn hurry(&self) {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+            PROCESS_SET_INFORMATION, ProcessPowerThrottling, SetProcessInformation,
+        };
+        // It takes control of the speed, and says that it is not to be held.
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: 0,
+        };
+        for process in self.processes() {
+            // SAFETY: the handle is new and has no other owner, and the state is alive
+            // while the call reads it. An older Windows refuses, and has no such thing.
+            unsafe {
+                let process = OpenProcess(PROCESS_SET_INFORMATION, 0, process);
+                if process.is_null() {
+                    continue;
+                }
+                let process = OwnedHandle::from_raw_handle(process);
+                SetProcessInformation(
+                    process.as_raw_handle(),
+                    ProcessPowerThrottling,
+                    (&raw const state).cast(),
+                    size_of_val(&state) as u32,
+                );
+            }
+        }
+    }
+
+    /// Whether any of its processes loaded what programs use to reach a card.
+    fn uses_card(&self) -> bool {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::ProcessStatus::{
+            K32EnumProcessModules, K32GetModuleBaseNameW,
+        };
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+        };
+        const CARDS: [&str; 6] =
+            ["nvcuda", "nvoptix", "vulkan-1", "opencl", "amdhip64", "nvoglv64"];
+        self.processes().into_iter().any(|process| {
             // SAFETY: it returns a handle that nobody else has, or none.
             let process = unsafe {
                 let access = PROCESS_QUERY_INFORMATION | PROCESS_VM_READ;
-                let process = OpenProcess(access, 0, process as u32);
+                let process = OpenProcess(access, 0, process);
                 if process.is_null() {
                     return false;
                 }

@@ -15,6 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::Result;
 use crate::board::{AWAY, once};
 use crate::channel::{Channel, Host};
+use crate::health;
 use crate::id::Hash;
 use crate::identity::Identity;
 use crate::limits;
@@ -42,6 +43,8 @@ const SHORT: u64 = 16 * 1024;
 const PERSISTENCE: u64 = 10;
 /// Results in one message, which each may have twice `SHORT` of text.
 const MOST_TOLD: usize = 500;
+/// How often to ask a card what slows it down.
+const CHECKUP: Duration = Duration::from_secs(60);
 /// How often to look at the battery and the keyboard.
 const LOOK: Duration = Duration::from_secs(5);
 /// How often to look at the memory while something runs: the less there is, the
@@ -333,6 +336,8 @@ impl Agent {
         let agent = self.clone();
         thread::spawn(move || agent.welcome());
         let agent = self.clone();
+        thread::spawn(move || agent.feel());
+        let agent = self.clone();
         let watcher = thread::spawn(move || agent.watch());
         let _ = self.watcher.set(watcher.thread().clone());
         let mut said = String::new();
@@ -521,6 +526,34 @@ impl Agent {
                 self.listen();
             }
             thread::sleep(Duration::from_secs_f64(left as f64 / FILL).clamp(WATCH[0], WATCH[1]));
+        }
+    }
+
+    /// While a piece uses a graphics card, tells what slows the card down. What is seen only
+    /// once may be for a moment.
+    fn feel(&self) {
+        let (mut before, mut told) = (Vec::new(), Vec::new());
+        loop {
+            thread::sleep(CHECKUP);
+            if !self.hands().running.values().any(|run| run.need.card) {
+                before.clear();
+                continue;
+            }
+            // Without such a card there will be none later either.
+            let Some(now) = health::look() else { return };
+            let stays: Vec<_> =
+                now.iter().filter(|(trouble, _)| before.contains(trouble)).cloned().collect();
+            before = now.iter().map(|(trouble, _)| *trouble).collect();
+            let (troubles, why): (Vec<_>, Vec<_>) = stays.into_iter().unzip();
+            // Again each time: the coordinator forgets it if the machine goes and comes back.
+            if !(told.is_empty() && why.is_empty()) {
+                if told != troubles {
+                    why.iter().for_each(|why| eprintln!("this machine goes slower: {why}"));
+                }
+                told = troubles;
+                // In a minute there is another chance.
+                let _ = self.line.ask(&Request::Slow(why));
+            }
         }
     }
 

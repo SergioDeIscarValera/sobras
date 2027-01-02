@@ -175,6 +175,11 @@ leave one with nothing to do. The trainer of Hugging Face says it by itself, in
 `trainer_state.json`. Any other command may write a number from 0 to 1 in a file called
 `progress`, which has to be one of those that `--checkpoint` names.
 
+While a piece uses a graphics card of NVIDIA, its driver is asked once a minute, and `sobras
+run` and `sobras machines` say what slows it down without an error: a charger or a mode of
+power that gives it little, the heat, or a driver that no longer answers. With checkpoints
+that say how much is done, they also tell of a machine that goes much slower than it did.
+
 A checkpoint is sent once nothing of it has changed for 3 seconds. To be sure that it is
 whole, write it with another name and rename it at the end. They are not results: what is
 wanted at the end needs another name.

@@ -27,6 +27,7 @@ pub mod span;
 pub mod store;
 pub mod submit;
 pub mod swarm;
+pub mod trail;
 pub mod warm;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;

@@ -11,6 +11,7 @@ use crate::need::Need;
 use crate::span::Span;
 use crate::store::{Blob, Named};
 use crate::swarm::Neighbour;
+use crate::trail::Trail;
 
 pub const PORT: u16 = 7628;
 
@@ -256,6 +257,9 @@ pub enum Request {
         job: u64,
         from: usize,
         items: Items,
+        /// What each one shares with others, if they are requests for a model.
+        #[serde(default)]
+        trails: Vec<Trail>,
     },
     /// Nobody waits any more for these pieces of a job that is open.
     Forget {

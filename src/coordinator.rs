@@ -331,8 +331,8 @@ impl Coordinator {
                 self.news.notify_all();
                 Reply::Job(number)
             }
-            Request::Add { job, from, items } => {
-                if !self.board().add(job, from, &items) {
+            Request::Add { job, from, items, trails } => {
+                if !self.board().add(job, from, &items, trails) {
                     return Err(NO_JOB.into());
                 }
                 self.news.notify_all();

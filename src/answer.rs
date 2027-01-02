@@ -17,6 +17,7 @@ use crate::line::{Line, surprise};
 use crate::model::{self, Questions};
 use crate::protocol::{Outcome, Part, Printed, Reply, Request};
 use crate::submit::{self, News};
+use crate::trail::Trail;
 
 /// How long a connection may stay without a request.
 const QUIET: Duration = Duration::from_secs(60);
@@ -153,6 +154,7 @@ type Place = Arc<OnceLock<usize>>;
 enum Ask {
     Item {
         item: String,
+        trail: Trail,
         to: Sender<Heard>,
         place: Place,
     },
@@ -169,14 +171,15 @@ fn add(
     waiting: &Waiting,
 ) -> Result<()> {
     while let Ok(first) = asked.recv() {
-        let (mut items, mut left) = (Vec::new(), Vec::new());
+        let (mut items, mut trails, mut left) = (Vec::new(), Vec::new(), Vec::new());
         let mut all = waiting.lock().expect("a list is never left broken");
         for ask in std::iter::once(first).chain(asked.try_iter()) {
             match ask {
-                Ask::Item { item, to, place } => {
+                Ask::Item { item, trail, to, place } => {
                     let index = *place.get_or_init(|| from + items.len());
                     all.insert(index, to);
                     items.push(item);
+                    trails.push(trail);
                 }
                 // It was asked before it was left.
                 Ask::Leave(place) => left.extend(place.get().copied()),
@@ -185,7 +188,7 @@ fn add(
         drop(all);
         if !items.is_empty() {
             let count = items.len();
-            let request = Request::Add { job, from, items: items.iter().collect() };
+            let request = Request::Add { job, from, items: items.iter().collect(), trails };
             line.patiently(|| line.ask(&request))?;
             from += count;
         }
@@ -406,7 +409,8 @@ impl Model {
     /// Asks the pool. If it is gone, nothing will be heard.
     fn ask(&self, path: &str, body: &Value, caller: TcpStream) -> Hearing {
         let (item, (to, heard), place) = (item(path, body), channel(), Place::default());
-        let _ = self.asks.send(Ask::Item { item, to, place: place.clone() });
+        let _ =
+            self.asks.send(Ask::Item { item, trail: Trail::of(body), to, place: place.clone() });
         Hearing { heard, place, asks: self.asks.clone(), caller, whole: false }
     }
 }

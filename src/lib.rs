@@ -7,6 +7,7 @@ pub mod channel;
 mod check;
 pub mod compare;
 pub mod coordinator;
+mod form;
 pub mod id;
 pub mod identity;
 pub mod items;

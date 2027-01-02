@@ -203,7 +203,8 @@ One address, compatible with the OpenAI API, in front of every machine.
 - [ ] Two small models open in the same card, if they fit, so that none waits. Today one takes
       all the memory for its context. With less of it, one of 1.7B opened in 5.6 s and not 10.9.
       Two servers opened by hand in one card gave 111 tokens a second between them, and the one
-      that was not asked took nothing from the other
+      that was not asked took nothing from the other. Who talks with a voice needs three: in one
+      machine that heard, wrote and spoke, each change of model took from 4 to 9 s
 - [x] A conversation goes back to the machine that has it in memory, unless another one
       would end before. With two workers in one machine, six conversations that began with
       some 750 tokens read nothing twice. The longest wait after the first answer went from
@@ -211,10 +212,10 @@ One address, compatible with the OpenAI API, in front of every machine.
 - [x] Answers that come word by word
 - [ ] Every kind of model at the same address, each asked as in the OpenAI API and tested with
       real ones. llama.cpp already does all but the last:
-  - [ ] Questions about an image
-  - [ ] Sound into text. A long one is cut where there is silence, and shared out: an hour of
+  - [x] Questions about an image
+  - [ ] Sound into text. Done for what fits in one question. A long one is cut where there is silence, and shared out: an hour of
         sound is small and takes long
-  - [ ] Text into speech. A long one is shared out by sentences
+  - [ ] Text into speech. Done, and a long one is still to be shared out by sentences
   - [ ] Text into images, and changes to an image, with stable-diffusion.cpp
 
 **Closes at** 80 % efficiency on a batch job. Reached: 97 % with three graphics cards, of

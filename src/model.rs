@@ -1,9 +1,13 @@
 //! Many questions for a language model. Each machine opens the model with the
 //! llama.cpp server that it has, and answers as many at once as it was told.
+//!
+//! A model is a file, or a folder with all that it needs: the one that turns images or
+//! sound into what the model reads is a file whose name starts with `mmproj`. A file
+//! `options` there has more words for the server, and may name files of the folder.
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -12,20 +16,31 @@ use std::sync::mpsc::channel;
 use std::thread;
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::Result;
+use crate::form;
 use crate::items::Items;
 use crate::process;
 use crate::programs::{SOBRAS, VERSION, variable};
 use crate::protocol::Program;
+use crate::store::walk;
 use crate::submit::Order;
 
 /// What `sobras` is called with to answer questions.
 pub const WORK: &str = "model";
+const JSON: &str = "application/json";
+/// Bytes of speech that count as much as a word does: a fiftieth of a second.
+const SPOKEN: f64 = 960.0;
 /// The name that a machine gives to its llama.cpp server, and the one it has in PATH.
 const SERVER: (&str, &str) = ("llama", "llama-server");
+/// In a folder, the file with more words for the server.
+const OPTIONS: &str = "options";
+/// The path of a question that only opens the model, and measures it with a few words.
+pub const HELLO: &str = "hello";
+pub const CHAT: &str = "/v1/chat/completions";
+pub const SPEECH: &str = "/v1/audio/speech";
 
 pub struct Questions {
     pub model: PathBuf,
@@ -42,6 +57,8 @@ pub struct Questions {
 
 /// What to do on each machine.
 pub fn order(questions: Questions) -> Result<Order> {
+    // What is missing is better known before it travels.
+    words(&questions.model)?;
     let name = questions.model.file_name().and_then(|name| name.to_str());
     let name = format!("./{}", name.ok_or("the model has no usable name")?);
     let (at_once, whole) = (questions.at_once.to_string(), questions.whole.to_string());
@@ -68,6 +85,38 @@ pub fn order(questions: Questions) -> Result<Order> {
         follow: false,
         lanes: questions.at_once,
     })
+}
+
+/// What to tell the server so that it opens a model. Of a folder, from inside it.
+fn words(model: &Path) -> Result<Vec<String>> {
+    if !model.is_dir() {
+        let model = model.to_str().ok_or("the model has a name that is not text")?;
+        return Ok(vec!["--model".into(), model.into()]);
+    }
+    let about = model.display();
+    let options = match fs::read_to_string(model.join(OPTIONS)) {
+        Ok(text) => text.split_whitespace().map(Into::into).collect(),
+        Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(format!("{about}/{OPTIONS}: {error}").into()),
+    };
+    if options.iter().any(|word| word == "--model" || word == "-m") {
+        return Ok(options);
+    }
+    let files = walk(model, true)?.into_iter().map(|(name, _)| name);
+    let files = files.filter(|name| name.ends_with(".gguf") && !name.contains('/'));
+    let (eyes, models): (Vec<_>, Vec<_>) = files.partition(|name| name.starts_with("mmproj"));
+    // One that is cut in files is opened by the first one.
+    let parts = |first: &str| first.contains("-00001-of-");
+    let ([model], [] | [_]) = (&models[..models.len().min(1)], &eyes[..]) else {
+        return Err(format!("{about} has no model in GGUF, or several mmproj files").into());
+    };
+    if models.len() > 1 && !parts(model) {
+        return Err(format!("{about} has several models: say which one in {OPTIONS}").into());
+    }
+    let mut words = vec!["--model".into(), model.clone()];
+    words.extend(eyes.into_iter().flat_map(|eyes| ["--mmproj".into(), eyes]));
+    words.extend(options);
+    Ok(words)
 }
 
 /// The questions of a file, one in each line that has something.
@@ -130,10 +179,23 @@ enum Told {
 /// Keeps the connection of a question, to cut it. It fails if it is not wanted any more.
 type Keep<'a> = &'a dyn Fn(&TcpStream) -> Result<()>;
 
-#[derive(Deserialize)]
-struct Asked {
-    path: String,
-    body: Value,
+/// A question with its path.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Asked {
+    pub path: String,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    pub body: Value,
+    /// In place of a body in JSON, another one: what it is, and its bytes in base64.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<(String, String)>,
+}
+
+/// What the server answers.
+struct Answered {
+    code: u32,
+    kind: String,
+    from: Box<dyn BufRead>,
 }
 
 /// Answers the questions that it is told, several at once, as `warm` says.
@@ -218,9 +280,12 @@ impl Server {
         let program = std::env::var(variable(SERVER.0)).unwrap_or_else(|_| SERVER.1.into());
         // Nobody else takes it in the instant until the server does.
         let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port();
-        let child = process::tie(&mut Command::new(&program))
-            .arg("--model")
-            .arg(model)
+        let mut command = Command::new(&program);
+        if model.is_dir() {
+            command.current_dir(model);
+        }
+        let child = process::tie(&mut command)
+            .args(words(model)?)
             .args(["--host", "127.0.0.1", "--port", &port.to_string(), "--no-webui"])
             // All share the memory, and it takes as much context as fits in the card.
             .args(["--parallel", &at_once.to_string(), "--kv-unified"])
@@ -229,7 +294,7 @@ impl Server {
             .spawn()
             .map_err(|error| format!("it has no llama.cpp server: {program}: {error}"))?;
         let mut server = Self { child, port };
-        while !server.call("GET", "/health", "", &|_| Ok(())).is_ok_and(|(code, _)| code == 200) {
+        while !server.get("/health").is_ok_and(|answered| answered.code == 200) {
             if let Some(status) = server.child.try_wait()? {
                 return Err(format!("the llama.cpp server did not open the model: {status}").into());
             }
@@ -239,7 +304,7 @@ impl Server {
     }
 
     /// Answers a question. One that the server refuses has an error for an answer,
-    /// because it would be refused everywhere. Returns its tokens too.
+    /// because it would be refused everywhere. Returns its size too.
     fn ask(
         &self,
         request: &str,
@@ -247,57 +312,84 @@ impl Server {
         give: &dyn Fn(&str),
         keep: Keep,
     ) -> Result<(f64, Value)> {
-        const CHAT: &str = "/v1/chat/completions";
-        let (code, mut from) = if whole {
-            let Asked { path, mut body } = serde_json::from_str(request)?;
-            let stream = body["stream"] == true;
+        let Answered { code, kind, mut from } = if whole {
+            let Asked { mut path, mut body, file } = serde_json::from_str(request)?;
+            if path == HELLO {
+                (path, body) = self.hello()?;
+            }
+            let stream = path != SPEECH && body["stream"] == true;
             if stream {
                 // To know how large it was.
                 body["stream_options"] = json!({ "include_usage": true });
             }
-            let (code, from) = self.call("POST", &path, &body.to_string(), keep)?;
-            if stream && code == 200 {
-                let (tokens, parts) = pour(from, give)?;
-                return Ok((tokens, json!({ "code": code, "parts": parts })));
+            let answered = match file {
+                Some((kind, bytes)) => {
+                    let bytes = form::unpack(&bytes).ok_or("the body is not in base64")?;
+                    self.call("POST", &path, &kind, &bytes, keep)?
+                }
+                None => self.call("POST", &path, JSON, body.to_string().as_bytes(), keep)?,
+            };
+            if stream && answered.code == 200 {
+                let (tokens, parts) = pour(answered.from, give)?;
+                return Ok((tokens, json!({ "code": 200, "parts": parts })));
             }
-            (code, from)
+            answered
         } else {
-            self.call("POST", CHAT, request, keep)?
+            self.call("POST", CHAT, JSON, request.as_bytes(), keep)?
         };
-        let mut body = String::new();
-        from.read_to_string(&mut body)?;
+        let mut body = Vec::new();
+        from.read_to_end(&mut body)?;
         if code >= 500 {
+            let body = String::from_utf8_lossy(&body);
             return Err(format!("the llama.cpp server failed: {body}").into());
         }
-        let body: Value = serde_json::from_str(&body).unwrap_or_else(|_| body.into());
+        if whole && code == 200 && !kind.starts_with(JSON) {
+            let size = (body.len() as f64 / SPOKEN).max(1.0);
+            return Ok((size, json!({ "code": code, "file": (kind, form::pack(&body)) })));
+        }
+        let body: Value =
+            serde_json::from_slice(&body).unwrap_or_else(|_| String::from_utf8_lossy(&body).into());
         let answer =
             if whole { json!({ "code": code, "body": body }) } else { answer(code, &body) };
         Ok((tokens(&body).unwrap_or(1.0), answer))
     }
 
-    /// Asks the server something, and returns the code and what has its body. It is in
-    /// this machine, so a connection costs nothing.
-    fn call(
-        &self,
-        how: &str,
-        path: &str,
-        body: &str,
-        keep: Keep,
-    ) -> Result<(u32, Box<dyn BufRead>)> {
+    /// The path and the body of a short question that this model can answer.
+    fn hello(&self) -> Result<(String, Value)> {
+        let about: Value = serde_json::from_reader(self.get("/v1/models")?.from)?;
+        let gives = about["data"][0]["architecture"]["output_modalities"].as_array();
+        // One that only speaks refuses to write.
+        if gives.is_some_and(|gives| !gives.iter().any(|kind| kind == "text")) {
+            return Ok((SPEECH.into(), json!({ "input": "Hello." })));
+        }
+        let messages = json!([{ "role": "user", "content": "Hi" }]);
+        Ok((CHAT.into(), json!({ "messages": messages, "max_tokens": 8 })))
+    }
+
+    fn get(&self, path: &str) -> Result<Answered> {
+        self.call("GET", path, JSON, &[], &|_| Ok(()))
+    }
+
+    /// Asks the server something. It is in this machine, so a connection costs nothing.
+    fn call(&self, how: &str, path: &str, kind: &str, body: &[u8], keep: Keep) -> Result<Answered> {
         let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port))?;
         keep(&socket)?;
         write!(
             socket,
             "{how} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
-             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+             Content-Type: {kind}\r\nContent-Length: {}\r\n\r\n",
             body.len()
         )?;
+        socket.write_all(body)?;
         hear(BufReader::new(socket))
     }
 }
 
 fn tokens(body: &Value) -> Option<f64> {
-    body["usage"]["completion_tokens"].as_f64().map(|tokens| tokens.max(1.0))
+    let usage = &body["usage"];
+    // What was written of a sound is told with the other name.
+    let tokens = usage["completion_tokens"].as_f64().or(usage["output_tokens"].as_f64());
+    tokens.map(|tokens| tokens.max(1.0))
 }
 
 /// Gives each part of an answer as it comes. Returns its tokens, and all the parts.
@@ -320,9 +412,9 @@ fn pour(from: impl BufRead, give: &dyn Fn(&str)) -> Result<(f64, Vec<String>)> {
     Err("an answer was cut".into())
 }
 
-/// The code of an answer, and what has the body, which ends when the connection does.
-fn hear(mut from: impl BufRead + 'static) -> Result<(u32, Box<dyn BufRead>)> {
-    let (mut code, mut chunked) = (None, false);
+/// An answer, with a body that ends when the connection does.
+fn hear(mut from: impl BufRead + 'static) -> Result<Answered> {
+    let (mut code, mut chunked, mut kind) = (None, false, JSON.to_owned());
     loop {
         let mut line = String::new();
         if from.read_line(&mut line)? == 0 {
@@ -334,12 +426,14 @@ fn hear(mut from: impl BufRead + 'static) -> Result<(u32, Box<dyn BufRead>)> {
         }
         code = code.or_else(|| line.split(' ').nth(1)?.parse().ok());
         chunked |= line == "transfer-encoding: chunked";
+        if let Some(its) = line.strip_prefix("content-type: ") {
+            kind = its.into();
+        }
     }
     let code = code.ok_or("the server does not speak HTTP")?;
-    Ok((
-        code,
-        if chunked { Box::new(BufReader::new(Chunks { from, left: 0 })) } else { Box::new(from) },
-    ))
+    let from: Box<dyn BufRead> =
+        if chunked { Box::new(BufReader::new(Chunks { from, left: 0 })) } else { Box::new(from) };
+    Ok(Answered { code, kind, from })
 }
 
 /// A body that comes in chunks, each after its size.
@@ -378,6 +472,7 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
+    use crate::identity::tests::Folder;
 
     #[test]
     fn a_line_is_a_question_or_a_whole_request() {
@@ -392,6 +487,27 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_says_how_to_open_its_model() {
+        let folder = Folder::new();
+        let words = || words(&folder.0).map(|words| words.join(" "));
+        let add = |name: &str, text: &str| fs::write(folder.0.join(name), text).unwrap();
+        assert!(words().is_err());
+        add("one-00002-of-00002.gguf", "");
+        add("one-00001-of-00002.gguf", "");
+        add("README.md", "");
+        assert_eq!(words().unwrap(), "--model one-00001-of-00002.gguf");
+        add("mmproj-one.gguf", "");
+        add("options", "-c 8192\n--reasoning off\n");
+        let all =
+            "--model one-00001-of-00002.gguf --mmproj mmproj-one.gguf -c 8192 --reasoning off";
+        assert_eq!(words().unwrap(), all);
+        add("a.gguf", "");
+        assert!(words().is_err());
+        add("options", "-m a.gguf");
+        assert_eq!(words().unwrap(), "-m a.gguf");
+    }
+
+    #[test]
     fn reads_what_the_server_answers() {
         let body = r#"{"choices":[{"message":{"content":"hi\n"},"finish_reason":"stop"}],"usage":{"completion_tokens":2}}"#;
         let plain = format!("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{body}");
@@ -402,7 +518,7 @@ mod tests {
             second.len()
         );
         for whole in [plain, chunked] {
-            let (code, mut from) = hear(Cursor::new(whole)).unwrap();
+            let Answered { code, mut from, .. } = hear(Cursor::new(whole)).unwrap();
             let mut body = String::new();
             from.read_to_string(&mut body).unwrap();
             let expected = json!({ "answer": "hi\n", "tokens": 2, "ended": "stop" });

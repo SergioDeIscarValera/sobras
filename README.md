@@ -62,7 +62,10 @@ asks for one at a time.
 - A file travels once to each machine, however many pieces need it. One of 8 MB or
   more goes in parts, and the machines give them to each other on port 7629. If a
   firewall closes it in one of the two, the other is enough. A machine that is far gets
-  them by several connections at once.
+  them by several connections at once. What came of a file before its job ended waits ten
+  minutes for the next one that wants it.
+- Files stay for other jobs in a fourth of the free disk, from 10 to 200 GB. Past that the
+  oldest ones go. `sobras join --room` says another limit, in GB.
 - What travels between machines is packed with zstd if that makes it smaller.
 - Work runs behind the programs of whoever uses the machine, and none starts on
   battery. `sobras join --when-idle` also waits for the keyboard to rest.
@@ -324,10 +327,10 @@ another, and each token goes to every machine and back.
 The machines have to be of the same version of llama.cpp, with the `ggml-rpc-server` that
 comes in its builds next to `llama-server`. They do nothing else for as long as the model is
 open. Each one keeps the layers that it was given, those of the last model only, so the next time
-they do not travel. A machine without memory or disk for a model is left out of it. If one goes away, the questions that were waiting end with an error, and the
-others open the model again, if they can. Its context is short, some 4000 tokens between all the
-questions, because the layers take the room: a folder with `--ctx-size` in its `options` asks
-for more.
+they do not travel. A machine without memory or disk for a model is left out of it. If one goes
+away, the questions that were waiting end with an error, and the others open the model again, if
+they can. Its context is short, some 4000 tokens between all the questions, because the layers
+take the room: a folder with `--ctx-size` in its `options` asks for more.
 
 The models stay in memory until you stop it. A machine that gets other work closes its
 model, and opens it again for the next question that it has to answer.

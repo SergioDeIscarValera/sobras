@@ -539,9 +539,7 @@ impl Server {
                 command.args(["--host", "127.0.0.1", "--port", &port, "--no-webui"]);
                 // All share the memory, and it takes as much context as fits in the card.
                 command.args(["--parallel", &at_once.to_string(), "--kv-unified"]);
-                if let Some(leave) = leave {
-                    command.args(["--fit-target", &leave.to_string()]);
-                }
+                command.args(["--fit-target", &leave.unwrap_or(layers::MARGIN).to_string()]);
                 // With all of it in the card its threads only wait, and each one burns a core. Those
                 // of a team are for the layers that stay out.
                 if layers::seat().is_none() && card >= Some(size(model)? + layers::WORKING) {

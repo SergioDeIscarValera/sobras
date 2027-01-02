@@ -25,14 +25,16 @@ use crate::link::{PORTS, SEAT};
 use crate::need::Memory;
 use crate::programs::{SOBRAS, VERSION};
 use crate::protocol::{Outcome, Printed, Program};
-use crate::store::walk;
+use crate::store::{free, walk};
 use crate::submit::{self, Order};
 
 /// What `sobras` is called with to say what a machine can lend to a model.
 pub const WEIGH: &str = "weigh";
-/// The MiB of each card that are not for layers: what llama.cpp leaves free, and the least
-/// that it works with.
-pub const WORKING: u64 = 1024 + 512;
+/// The MiB that stay free in each card. By itself llama.cpp leaves 1024, and a model of 2.4 GiB
+/// did not fit in a card of 4: it answered 3.5 questions a second, and with these 12.5.
+pub const MARGIN: u64 = 512;
+/// The MiB of each card that are not for layers: those, and the least that it works with.
+pub const WORKING: u64 = MARGIN + 512;
 /// The MiB of ordinary memory that stay free for the rest of the machine.
 const SPARE: u64 = 2048;
 /// Times that a token goes to each other machine and back, by what was seen.
@@ -441,17 +443,10 @@ fn trips(seat: usize, ports: &[u16]) -> Result<Vec<f64>> {
 /// The MiB that are free where the files of the jobs are, and those of the largest one.
 fn disk() -> Result<(u64, u64)> {
     let files = home()?.join("files");
-    // Of two disks one inside the other, the files are in the one of the longest path.
-    let disks = sysinfo::Disks::new_with_refreshed_list()?;
-    let here = files.canonicalize().unwrap_or(files.clone());
-    let here = here.to_string_lossy();
-    let here = Path::new(here.trim_start_matches(r"\\?\"));
-    let mine = disks.iter().filter(|disk| here.starts_with(disk.mount_point()));
-    let mine = mine.max_by_key(|disk| disk.mount_point().as_os_str().len());
     let sizes = fs::read_dir(&files).into_iter().flatten().flatten();
     let largest = sizes.filter_map(|file| Some(file.metadata().ok()?.len())).max();
     // Where nobody knows, it is tried.
-    Ok((mine.map_or(u64::MAX, |disk| disk.available_space()) >> 20, largest.unwrap_or(0) >> 20))
+    Ok((free(&files).unwrap_or(u64::MAX) >> 20, largest.unwrap_or(0) >> 20))
 }
 
 /// Says what this machine can lend, and how far the others are.
@@ -605,7 +600,7 @@ mod tests {
     #[test]
     fn layers_go_to_as_many_cards_as_it_takes() {
         let near = |card| laptop(card, &[0.0005; 4]);
-        let four = [near(5_600), near(7_600), near(7_600), near(7_600)];
+        let four = [near(5_600), near(7_100), near(7_100), near(7_100)];
         let Plan::Together(team, Some((_, alone))) = DENSE.plan(&four) else { panic!() };
         // Three cards of 8 GB give 18 GB, so the small one takes the rest.
         assert_eq!(team.seats.len(), 4);

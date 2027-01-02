@@ -31,6 +31,8 @@ use crate::identity::{Identity, key_of};
 /// Longer than any wait the protocol makes on purpose.
 const SILENCE: Duration = Duration::from_secs(20);
 const GREETING: Duration = Duration::from_secs(5);
+/// How long a machine of the same house may take to answer.
+const NEAR: Duration = Duration::from_millis(300);
 const LARGEST_MESSAGE: usize = 64 << 20;
 const CHUNK: usize = 256 * 1024;
 /// The length of a chunk goes before it, and this bit says that it is packed.
@@ -193,14 +195,33 @@ fn prepare(socket: &TcpStream) -> io::Result<()> {
 }
 
 impl Channel {
-    /// Calls a machine, and hangs up if it is not the one with that key.
+    /// Calls a machine, and hangs up if it is not the one with that key. If there are several
+    /// ways to it, with commas, the first that answers.
     pub fn call(address: &str, identity: &Identity, peer: Key) -> Result<Self> {
+        let mut last = address;
+        if let Some((nearer, rest)) = address.rsplit_once(',') {
+            for way in nearer.split(',') {
+                if let Ok(channel) = Self::near(way, identity, peer) {
+                    return Ok(channel);
+                }
+            }
+            last = rest;
+        }
+        Self::dial(last, identity, peer, GREETING)
+    }
+
+    /// Calls one that should be very near, or nobody is there.
+    pub fn near(address: &str, identity: &Identity, peer: Key) -> Result<Self> {
+        Self::dial(address, identity, peer, NEAR)
+    }
+
+    fn dial(address: &str, identity: &Identity, peer: Key, patience: Duration) -> Result<Self> {
         let mut last = None;
         let socket = address
             .to_socket_addrs()
             .map_err(|error| Error::new(ErrorKind::HostUnreachable, format!("{address}: {error}")))?
             .find_map(|address| {
-                TcpStream::connect_timeout(&address, GREETING)
+                TcpStream::connect_timeout(&address, patience)
                     .map_err(|error| last = Some(error))
                     .ok()
             });
@@ -458,6 +479,19 @@ mod tests {
         let (address, answer) = echo(&impostor);
         assert!(Channel::call(&address, &client, expected).is_err());
         assert!(answer.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn of_several_ways_it_takes_the_first_that_has_the_key() {
+        let (impostor, server, client) = (identity(), identity(), identity());
+        let (wrong, _) = echo(&impostor);
+        let (right, answer) = echo(&server);
+        let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let ways = format!("{free},{wrong},{right}");
+        let mut channel = Channel::call(&ways, &client, server.key).unwrap();
+        assert_eq!(channel.peer, server.key);
+        channel.send(&0u64).unwrap();
+        assert_eq!(answer.join().unwrap().unwrap(), client.key);
     }
 
     #[test]

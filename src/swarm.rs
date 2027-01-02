@@ -2,11 +2,13 @@
 //! who has some of each, where they are, and which parts went out the least.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::net::{Ipv4Addr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
 
 use crate::id::{Hash, Key};
 use crate::link::{Mate, Ring};
+use crate::near::ways;
 use crate::share::parts;
 use crate::store::Blob;
 
@@ -25,7 +27,8 @@ struct Shared {
 
 #[derive(Default)]
 pub struct Swarm {
-    addresses: BTreeMap<Key, String>,
+    /// Where each one was seen, and its address in its house.
+    addresses: BTreeMap<Key, (SocketAddr, Option<Ipv4Addr>)>,
     files: HashMap<Hash, Shared>,
     /// Whom each machine has to call, until it asks.
     calls: BTreeMap<Key, Vec<Neighbour>>,
@@ -34,8 +37,8 @@ pub struct Swarm {
 }
 
 impl Swarm {
-    pub fn join(&mut self, key: Key, address: String) {
-        self.addresses.insert(key, address);
+    pub fn join(&mut self, key: Key, seen: SocketAddr, near: Option<Ipv4Addr>) {
+        self.addresses.insert(key, (seen, near));
         self.calls.remove(&key);
         self.rings.remove(&key);
         // It may be another day, and the files gone.
@@ -45,6 +48,12 @@ impl Swarm {
         });
     }
 
+    /// Where one machine has to call another.
+    fn ways(&self, from: &Key, to: &Key) -> Option<String> {
+        let (seen, near) = *self.addresses.get(to)?;
+        Some(ways(self.addresses.get(from)?.1, near, seen))
+    }
+
     /// Notes that a machine wants a file, and returns whom to call. They will
     /// call it too: a firewall often lets only one of the two through.
     pub fn enter(&mut self, key: Key, blob: &Blob, here: &BTreeSet<Key>) -> Vec<Neighbour> {
@@ -52,26 +61,25 @@ impl Swarm {
         let file = self.files.entry(blob.hash).or_insert_with(new);
         file.who.retain(|one| here.contains(one));
         let first = file.who.insert(key);
-        let place = |key: &Key| {
-            let address = self.addresses.get(key)?.clone();
-            Some(Neighbour { key: *key, address, blob: blob.clone() })
+        let others: Vec<Key> = file.who.iter().filter(|one| **one != key).copied().collect();
+        let place = |from: Key, to: Key| {
+            Some(Neighbour { key: to, address: self.ways(&from, &to)?, blob: blob.clone() })
         };
-        let others: Vec<_> = file.who.iter().filter(|one| **one != key).collect();
-        if let (true, Some(place)) = (first, place(&key)) {
-            for other in &others {
-                self.calls.entry(**other).or_default().push(place.clone());
-            }
+        let found = others.iter().filter_map(|other| place(key, *other)).collect();
+        let calls = others.iter().filter_map(|other| Some((*other, place(*other, key)?)));
+        for (other, place) in calls.filter(|_| first).collect::<Vec<_>>() {
+            self.calls.entry(other).or_default().push(place);
         }
-        others.into_iter().filter_map(place).collect()
+        found
     }
 
     pub fn calls(&mut self, key: Key) -> Vec<Neighbour> {
         self.calls.remove(&key).unwrap_or_default()
     }
 
-    /// Where to call each machine of a team, if all of them are known.
-    pub fn team(&self, keys: &[Key]) -> Option<Vec<Mate>> {
-        let mate = |key: &Key| Some(Mate { key: *key, address: self.addresses.get(key)?.clone() });
+    /// Where one of a team has to call each machine of it, if all of them are known.
+    pub fn team(&self, from: Key, keys: &[Key]) -> Option<Vec<Mate>> {
+        let mate = |key: &Key| Some(Mate { key: *key, address: self.ways(&from, key)? });
         keys.iter().map(mate).collect()
     }
 
@@ -107,11 +115,12 @@ mod tests {
         let here = BTreeSet::from([one, two]);
         let blob = Blob { hash: Id([9; 32]), size: 4 * PART };
         let mut swarm = Swarm::default();
-        swarm.join(one, "a:1".into());
-        swarm.join(two, "b:1".into());
+        let at = |last| SocketAddr::from(([10, 0, 0, last], 1));
+        swarm.join(one, at(1), None);
+        swarm.join(two, at(2), None);
         assert_eq!(swarm.enter(one, &blob, &here), []);
-        assert_eq!(swarm.enter(two, &blob, &here)[0].address, "a:1");
-        assert_eq!(swarm.calls(one)[0].address, "b:1");
+        assert_eq!(swarm.enter(two, &blob, &here)[0].address, "10.0.0.1:1");
+        assert_eq!(swarm.calls(one)[0].address, "10.0.0.2:1");
         assert!(swarm.calls(one).is_empty() && swarm.calls(two).is_empty());
         // Asking again, after an error, calls nobody twice.
         swarm.enter(two, &blob, &here);

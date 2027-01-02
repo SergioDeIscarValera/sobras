@@ -248,6 +248,9 @@ out of it: with half of that it went from 3.5 to 12.5 answers a second. And a mo
 finish arriving before its job ended was brought from the beginning in the next one, so the
 fastest card answered nothing in two jobs. Now the next job goes on from where it was.
 
+Two laptops in the same house, in a pool joined through a VPN, now call the coordinator and each
+other without it. By wifi, a file of 400 MB to both took 62 s by the VPN, and 48 and 58 s so.
+
 What is left is to know it better. A GTX 1660 Ti gives 1124 tokens a second in the
 benchmark of llama.cpp, and from 590 to 700 in its server. The benchmark does not count the
 questions that come in, which cost as much as what is written. And this card works by blocks of

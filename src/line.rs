@@ -55,6 +55,8 @@ pub struct Line {
     pool: Pool,
     identity: Arc<Identity>,
     idle: Mutex<Vec<(Instant, Channel)>>,
+    /// A way to the coordinator that is shorter than the one it was given, while it answers.
+    nearer: Mutex<Option<String>>,
 }
 
 type Wanted<'a> = &'a dyn Fn() -> bool;
@@ -73,7 +75,7 @@ impl Read for While<'_> {
 
 impl Line {
     pub fn new(pool: Pool, identity: Arc<Identity>) -> Self {
-        Self { pool, identity, idle: Mutex::default() }
+        Self { pool, identity, idle: Mutex::default(), nearer: Mutex::default() }
     }
 
     /// The key of this machine.
@@ -83,6 +85,22 @@ impl Line {
 
     pub fn call(&self) -> Result<Channel> {
         Channel::call(&self.pool.address, &self.identity, self.pool.key)
+    }
+
+    pub fn nearer(&self, way: Option<String>) {
+        *self.nearer.lock().expect("a way is never left broken") = way;
+    }
+
+    /// By the shortest way. One that fails is not tried again until somebody says another.
+    fn dial(&self) -> Result<Channel> {
+        let way = self.nearer.lock().expect("a way is never left broken").clone();
+        if let Some(way) = way {
+            match Channel::near(&way, &self.identity, self.pool.key) {
+                Ok(channel) => return Ok(channel),
+                Err(_) => self.nearer(None),
+            }
+        }
+        self.call()
     }
 
     /// Does something with a connection: one that was idle or, if those are
@@ -103,7 +121,7 @@ impl Line {
         loop {
             let idle = self.idle.lock().expect("a list is never left broken").pop();
             let fresh = idle.is_none();
-            let mut channel = idle.map_or_else(|| self.call(), |(_, channel)| Ok(channel))?;
+            let mut channel = idle.map_or_else(|| self.dial(), |(_, channel)| Ok(channel))?;
             match ask(&mut channel) {
                 Ok(answer) => return Ok((channel, answer)),
                 Err(error) if fresh => return Err(error),

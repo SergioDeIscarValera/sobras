@@ -266,6 +266,7 @@ mod tests {
             programs: BTreeMap::from([(BLENDER.into(), versions)]),
             port: 0,
             memory: 0,
+            near: None,
         };
         Listed {
             key: Id([1; 32]),

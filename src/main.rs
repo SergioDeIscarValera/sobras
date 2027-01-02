@@ -14,7 +14,7 @@ use sobras::items::{Items, WORDS, words};
 use sobras::join::Join;
 use sobras::kernel::{self, Search};
 use sobras::line::{Line, Pool, surprise};
-use sobras::model::{self, Questions};
+use sobras::model::{self, Engine, Questions};
 use sobras::pair;
 use sobras::programs::{self, BLENDER, Programs, SOBRAS};
 use sobras::protocol::{PORT, Program, Reply, Request, Role};
@@ -94,8 +94,12 @@ enum Command {
     /// Answer as the OpenAI API does, at one address, with a model on every machine that has llama.cpp
     Answer {
         /// The models, each a file in GGUF or a folder. A machine keeps open those that fit
-        #[arg(required = true, value_name = "MODEL")]
+        #[arg(required_unless_present = "images", value_name = "MODEL")]
         models: Vec<PathBuf>,
+        /// A model that makes images, on every machine that has stable-diffusion.cpp. Any
+        /// number of times
+        #[arg(long, value_name = "MODEL")]
+        images: Vec<PathBuf>,
         /// Where to listen. Outside of this machine it needs a key, in SOBRAS_API_KEY
         #[arg(long, default_value = "127.0.0.1:8080")]
         listen: SocketAddr,
@@ -133,7 +137,7 @@ enum Command {
     Kernel { kernel: PathBuf, join: Join },
     /// Answer questions for a model, told one by one
     #[command(name = model::WORK, hide = true)]
-    Model { model: PathBuf, at_once: usize, whole: String, others: String },
+    Model { model: PathBuf, engine: Engine, at_once: usize, whole: String, others: String },
     /// Wait for other machines to measure the network to this one
     Listen {
         /// The address and port to listen on
@@ -416,18 +420,29 @@ fn run(cli: Cli) -> Result<bool> {
             let at_once = at_once.max(1);
             let items = model::read(&questions, tokens)?;
             let (whole, open) = (false, false);
-            let others = Vec::new();
-            let questions =
-                Questions { model, items, at_once, hosts: on, retries, whole, open, others };
+            let (others, engine) = (Vec::new(), Engine::Llama);
+            let questions = Questions {
+                model,
+                engine,
+                items,
+                at_once,
+                hosts: on,
+                retries,
+                whole,
+                open,
+                others,
+            };
             return submit::run(Arc::new(line()?), model::order(questions)?);
         }
-        Command::Answer { models, listen, at_once, on } => {
+        Command::Answer { models, images, listen, at_once, on } => {
+            let models = models.into_iter().map(|path| (path, Engine::Llama));
+            let models = models.chain(images.into_iter().map(|path| (path, Engine::Sd))).collect();
             let key = std::env::var("SOBRAS_API_KEY").ok().filter(|key| !key.is_empty());
             let at_once = at_once.max(1);
             answer::serve(Arc::new(line()?), Address { listen, key, models, at_once, hosts: on })?;
         }
-        Command::Model { model, at_once, whole, others } => {
-            model::work(&model, at_once, whole == "true", &others)?;
+        Command::Model { model, engine, at_once, whole, others } => {
+            model::work(&model, engine, at_once, whole == "true", &others)?;
         }
         Command::Kernel { kernel, join } => kernel::work(&kernel, join)?,
         Command::Render(shot) => {

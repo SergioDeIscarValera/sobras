@@ -180,6 +180,20 @@ curl http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/json' \
 curl http://127.0.0.1:8080/v1/audio/transcriptions -F model=Qwen3-ASR-0.6B -F file=@said.wav
 ```
 
+Images are made by another program, the server of
+[stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp/releases). Each machine
+says where it is with `--program sd=/home/me/sd/sd-server`, and the model goes after `--images`:
+
+```bash
+sobras answer Qwen3-1.7B-Q8_0.gguf --images sdxs/
+curl http://127.0.0.1:8080/v1/images/generations -H 'Content-Type: application/json' \
+    -d '{"model": "sdxs", "prompt": "a red bicycle", "size": "512x512"}'
+```
+
+It gives each image in base64, and `/v1/images/edits` changes one that is sent. If the model
+is in several files, `options` says which is which: `--diffusion-model flux.gguf --vae ae.sft`.
+It is also the place for the steps of the model, `--steps 4 --cfg-scale 1`.
+
 Each of these is done by one machine, and what is sent may have up to 16 MB.
 
 For other machines to ask, say where to listen and a key, which they give as the one of

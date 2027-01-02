@@ -369,13 +369,21 @@ fn join_with_a_model(pool: &mut Pool, machine: &str) -> (Arc<AtomicU32>, PathBuf
     pool.kill(machine);
     let (program, told) = (pool.folder.join("llama"), pool.folder.join("port"));
     let script = format!(
-        "#!/bin/sh\n[ $1 = --list-devices ] && exec cat {}/card\nwhile [ $1 != --model ]; do shift; done\nmodel=$2\nwhile [ $1 != --port ]; do shift; done\necho $2 $model >> {}\nexec sleep 60\n",
+        r#"#!/bin/sh
+        [ $1 = --list-devices ] && exec cat {}/card
+        for word; do
+            case $last in --port|--listen-port) port=$word;; --model) model=$word;; esac
+            last=$word
+        done
+        echo $port $model >> {}
+        exec sleep 60"#,
         pool.folder.display(),
         told.display()
     );
     fs::write(&program, script).unwrap();
     fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
-    pool.join(machine, &["--program", &format!("llama={}", program.display())]);
+    let [llama, sd] = ["llama", "sd"].map(|name| format!("{name}={}", program.display()));
+    pool.join(machine, &["--program", &llama, "--program", &sd]);
     pool.wait_for(1, "idle");
     fs::write(pool.folder.join("here/model.gguf"), "a model").unwrap();
 
@@ -407,6 +415,11 @@ fn join_with_a_model(pool: &mut Pool, machine: &str) -> (Arc<AtomicU32>, PathBuf
                     return;
                 }
                 let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                if heads.starts_with("POST /v1/images/") {
+                    let answer = serde_json::json!({ "data": [{ "b64_json": body["prompt"] }] });
+                    write!(socket, "HTTP/1.1 200 OK\r\n\r\n{answer}").unwrap();
+                    return;
+                }
                 if body["messages"][0]["content"] == "endless" {
                     if body["stream"] == true {
                         let part = r#"data: {"id":"x","choices":[{"delta":{"content":"one"}}]}"#;
@@ -617,7 +630,7 @@ fn answers_as_the_openai_api_at_one_address() {
 /// The model is a folder, and speech and sound go as they are, without being a text.
 #[cfg(unix)]
 #[test]
-fn speaks_and_hears_with_a_model_in_a_folder() {
+fn speaks_hears_and_paints_at_one_address() {
     let mut pool = Pool::with(&["a"]);
     let (_, told, _) = join_with_a_model(&mut pool, "a");
     let folder = pool.folder.join("here/voice-1.5");
@@ -625,14 +638,15 @@ fn speaks_and_hears_with_a_model_in_a_folder() {
     for name in ["voice.gguf", "mmproj-voice.gguf"] {
         fs::write(folder.join(name), name).unwrap();
     }
-    let serve = ["answer", "voice-1.5", "--listen", "127.0.0.1:0"];
+    fs::write(pool.folder.join("here/paint.safetensors"), "a model").unwrap();
+    let images = ["--images", "paint.safetensors"];
+    let serve = [&["answer", "voice-1.5", "--listen", "127.0.0.1:0"][..], &images].concat();
     let mut serve = pool.command("owner", &serve).stdout(Stdio::piped()).spawn().unwrap();
     let mut said = String::new();
     BufReader::new(serve.stdout.take().unwrap()).read_line(&mut said).unwrap();
     pool.programs.push(("answer".into(), serve));
     let address = said.trim().strip_prefix("answering at http://").unwrap();
     let address = address.strip_suffix("/v1").unwrap().to_owned();
-    assert!(fs::read_to_string(told).unwrap().ends_with(" voice.gguf\n"));
     let ask = |path: &str, heads: &str, body: &[u8]| {
         let mut socket = TcpStream::connect(&address).unwrap();
         let size = body.len();
@@ -648,9 +662,16 @@ fn speaks_and_hears_with_a_model_in_a_folder() {
         (text(&answer[..end]), answer[end + 4..].to_vec())
     };
     let json = "Content-Type: application/json";
-    let (heads, sound) = ask("/v1/audio/speech", json, br#"{"input":"hi","stream":true}"#);
+    let (heads, image) =
+        ask("/v1/images/generations", json, br#"{"model":"paint","prompt":"a tree"}"#);
+    assert!(heads.starts_with("HTTP/1.1 200"), "{heads}");
+    assert_eq!(text(&image), r#"{"data":[{"b64_json":"a tree"}]}"#);
+    let told = fs::read_to_string(told).unwrap();
+    assert!(told.contains(" voice.gguf\n") && told.contains(" ./paint.safetensors\n"), "{told}");
+    let say = br#"{"input":"hi","model":"voice-1.5","stream":true}"#;
+    let (heads, sound) = ask("/v1/audio/speech", json, say);
     assert!(heads.starts_with("HTTP/1.1 200") && heads.contains("audio/wav"), "{heads}");
-    assert!(sound.starts_with(&[0, 255]) && sound.ends_with(br#"{"input":"hi","stream":true}"#));
+    assert!(sound.starts_with(&[0, 255]) && sound.ends_with(say));
     let form = "Content-Type: multipart/form-data; boundary=XX";
     let field = |name: &str, value: &[u8]| {
         let head = format!("--XX\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n");

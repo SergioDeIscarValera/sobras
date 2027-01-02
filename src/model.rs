@@ -4,6 +4,8 @@
 //! A model is a file, or a folder with all that it needs: the one that turns images or
 //! sound into what the model reads is a file whose name starts with `mmproj`. A file
 //! `options` there has more words for the server, and may name files of the folder.
+//!
+//! One that makes images is opened in the same way by the server of stable-diffusion.cpp.
 
 use std::collections::HashMap;
 use std::fs;
@@ -16,6 +18,7 @@ use std::sync::mpsc::channel;
 use std::thread;
 use std::time::Duration;
 
+use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -35,8 +38,11 @@ pub const WORK: &str = "model";
 const JSON: &str = "application/json";
 /// Bytes of speech that count as much as a word does: a fiftieth of a second.
 const SPOKEN: f64 = 960.0;
-/// The name that a machine gives to its llama.cpp server, and the one it has in PATH.
-const SERVER: (&str, &str) = ("llama", "llama-server");
+/// The images that a machine is given at once. Its server makes one at a time, and the
+/// other is there for when it ends.
+const IMAGES: usize = 2;
+/// Pixels of an image of size 1.
+const PIXELS: f64 = 512.0 * 512.0;
 /// The MiB that stay free in a card: the least, and what llama.cpp leaves if it may.
 const MARGIN: [u64; 2] = [256, 1024];
 /// In a folder, the file with more words for the server.
@@ -44,10 +50,42 @@ const OPTIONS: &str = "options";
 /// The path of a question that only opens the model, and measures it with a few words.
 pub const HELLO: &str = "hello";
 pub const CHAT: &str = "/v1/chat/completions";
+pub const WORDS: &str = "/v1/completions";
 pub const SPEECH: &str = "/v1/audio/speech";
+pub const IMAGE: &str = "/v1/images/generations";
+
+/// What opens a model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Engine {
+    Llama,
+    /// For those that make images.
+    Sd,
+}
+
+impl Engine {
+    /// The name that a machine gives to its server, the one it has in PATH, and whose it is.
+    fn names(self) -> [&'static str; 3] {
+        match self {
+            Self::Llama => ["llama", "llama-server", "llama.cpp"],
+            Self::Sd => ["sd", "sd-server", "stable-diffusion.cpp"],
+        }
+    }
+
+    /// Where the server is in this machine.
+    fn program(self) -> String {
+        let [name, program, _] = self.names();
+        std::env::var(variable(name)).unwrap_or_else(|_| program.into())
+    }
+
+    /// Whether a file is a model that it opens.
+    fn opens(self, name: &str) -> bool {
+        name.ends_with(".gguf") || self == Self::Sd && name.ends_with(".safetensors")
+    }
+}
 
 pub struct Questions {
     pub model: PathBuf,
+    pub engine: Engine,
     /// Requests for the server.
     pub items: Items,
     pub at_once: usize,
@@ -64,14 +102,19 @@ pub struct Questions {
 /// What to do on each machine.
 pub fn order(questions: Questions) -> Result<Order> {
     // What is missing is better known before it travels.
-    words(&questions.model)?;
+    words(&questions.model, questions.engine)?;
     let name = questions.model.file_name().and_then(|name| name.to_str());
     let name = format!("./{}", name.ok_or("the model has no usable name")?);
-    let (at_once, whole) = (questions.at_once.to_string(), questions.whole.to_string());
+    let lanes = match questions.engine {
+        Engine::Llama => questions.at_once,
+        Engine::Sd => questions.at_once.min(IMAGES),
+    };
+    let (at_once, whole) = (lanes.to_string(), questions.whole.to_string());
+    let engine = questions.engine.names()[0];
     let others: Vec<_> = questions.others.iter().map(u64::to_string).collect();
     let others = others.join(",");
     Ok(Order {
-        command: [SOBRAS, WORK, &name, &at_once, &whole, &others].map(Into::into).into(),
+        command: [SOBRAS, WORK, &name, engine, &at_once, &whole, &others].map(Into::into).into(),
         open: questions.open,
         items: questions.items,
         split: None,
@@ -91,32 +134,32 @@ pub fn order(questions: Questions) -> Result<Order> {
         env: Vec::new(),
         skip: Vec::new(),
         follow: false,
-        lanes: questions.at_once,
+        lanes,
     })
 }
 
 /// What to tell the server so that it opens a model. Of a folder, from inside it.
-fn words(model: &Path) -> Result<Vec<String>> {
+fn words(model: &Path, engine: Engine) -> Result<Vec<String>> {
     if !model.is_dir() {
         let model = model.to_str().ok_or("the model has a name that is not text")?;
         return Ok(vec!["--model".into(), model.into()]);
     }
     let about = model.display();
     let options = match fs::read_to_string(model.join(OPTIONS)) {
-        Ok(text) => text.split_whitespace().map(Into::into).collect(),
+        Ok(text) => text.split_whitespace().map(str::to_owned).collect(),
         Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(format!("{about}/{OPTIONS}: {error}").into()),
     };
-    if options.iter().any(|word| word == "--model" || word == "-m") {
+    if options.iter().any(|word| ["--model", "-m", "--diffusion-model"].contains(&&**word)) {
         return Ok(options);
     }
     let files = walk(model, true)?.into_iter().map(|(name, _)| name);
-    let files = files.filter(|name| name.ends_with(".gguf") && !name.contains('/'));
+    let files = files.filter(|name| engine.opens(name) && !name.contains('/'));
     let (eyes, models): (Vec<_>, Vec<_>) = files.partition(|name| name.starts_with("mmproj"));
     // One that is cut in files is opened by the first one.
     let parts = |first: &str| first.contains("-00001-of-");
     let ([model], [] | [_]) = (&models[..models.len().min(1)], &eyes[..]) else {
-        return Err(format!("{about} has no model in GGUF, or several mmproj files").into());
+        return Err(format!("{about} has no model, or several mmproj files").into());
     };
     if models.len() > 1 && !parts(model) {
         return Err(format!("{about} has several models: say which one in {OPTIONS}").into());
@@ -169,9 +212,14 @@ fn leave(free: u64, size: u64, share: u64, others: &[u64], beside: &Beside) -> O
     Some(room.max(MARGIN[1]).min(spare).max(MARGIN[0]))
 }
 
-/// The MiB that are free in the cards that the server uses, or in the machine if none.
-fn free(program: &str) -> Option<u64> {
-    let output = Command::new(program).arg("--list-devices").stdin(Stdio::null()).output().ok()?;
+/// The MiB that are free in the cards that llama.cpp uses, or in the machine if none. The
+/// other server does not say it.
+fn free() -> Option<u64> {
+    let output = Command::new(Engine::Llama.program())
+        .arg("--list-devices")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
     let cards = read_free(&String::from_utf8_lossy(&output.stdout));
     cards.or_else(|| Memory::new().map(|mut memory| memory.read().1 >> 20))
 }
@@ -272,9 +320,9 @@ struct Answered {
 }
 
 /// Answers the questions that it is told, several at once, as `warm` says.
-pub fn work(model: &Path, at_once: usize, whole: bool, others: &str) -> Result<()> {
+pub fn work(model: &Path, engine: Engine, at_once: usize, whole: bool, others: &str) -> Result<()> {
     let others: Vec<u64> = others.split(',').filter_map(|size| size.parse().ok()).collect();
-    let (server, took) = match Server::fit(model, at_once, &others) {
+    let (server, took) = match Server::fit(model, engine, at_once, &others) {
         Ok(server) => server,
         Err(reason) => {
             println!("@sobras unable {reason}");
@@ -342,6 +390,7 @@ pub fn work(model: &Path, at_once: usize, whole: bool, others: &str) -> Result<(
 
 struct Server {
     child: Child,
+    engine: Engine,
     port: u16,
 }
 
@@ -355,16 +404,20 @@ impl Drop for Server {
 impl Server {
     /// Opens a model that may have others beside, and returns what it took too. If it does
     /// not fit one of them is closed.
-    fn fit(model: &Path, at_once: usize, others: &[u64]) -> Result<(Self, Option<(u64, u64)>)> {
-        let program = std::env::var(variable(SERVER.0)).unwrap_or_else(|_| SERVER.1.into());
+    fn fit(
+        model: &Path,
+        engine: Engine,
+        at_once: usize,
+        others: &[u64],
+    ) -> Result<(Self, Option<(u64, u64)>)> {
         if others.is_empty() {
-            return Ok((Self::open(&program, model, at_once, None)?, None));
+            return Ok((Self::open(model, engine, at_once, None)?, None));
         }
         let (size, share) = (size(model)?, share(model)?);
         let beside = std::env::var(BESIDE).unwrap_or_default();
         let mut beside: Beside = serde_json::from_str(&beside).unwrap_or_default();
         loop {
-            let before = free(&program);
+            let before = free();
             let leave = before.and_then(|free| leave(free, size, share, others, &beside));
             if leave.is_none()
                 && before.is_some()
@@ -373,9 +426,12 @@ impl Server {
                 beside = left;
                 continue;
             }
-            match Self::open(&program, model, at_once, leave) {
+            match Self::open(model, engine, at_once, leave) {
                 Ok(server) => {
-                    let took = before.zip(free(&program)).map(|(had, has)| had.saturating_sub(has));
+                    let took = before.zip(free()).map(|(had, has)| had.saturating_sub(has));
+                    // To make an image takes more than to wait for one.
+                    let least = if engine == Engine::Sd { share } else { 0 };
+                    let took = took.map(|took| took.max(least));
                     return Ok((server, took.map(|took| (took, share))));
                 }
                 // It took more than it seemed.
@@ -385,29 +441,40 @@ impl Server {
     }
 
     /// Opens a model in all the memory, or leaves these MiB.
-    fn open(program: &str, model: &Path, at_once: usize, leave: Option<u64>) -> Result<Self> {
+    fn open(model: &Path, engine: Engine, at_once: usize, leave: Option<u64>) -> Result<Self> {
+        let (program, [_, _, whose]) = (engine.program(), engine.names());
         // Nobody else takes it in the instant until the server does.
         let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port();
-        let mut command = Command::new(program);
+        let mut command = Command::new(&program);
         if model.is_dir() {
             command.current_dir(model);
         }
-        if let Some(leave) = leave {
-            command.args(["--fit-target", &leave.to_string()]);
-        }
+        let port = port.to_string();
+        let ready = match engine {
+            Engine::Llama => {
+                command.args(["--host", "127.0.0.1", "--port", &port, "--no-webui"]);
+                // All share the memory, and it takes as much context as fits in the card.
+                command.args(["--parallel", &at_once.to_string(), "--kv-unified"]);
+                if let Some(leave) = leave {
+                    command.args(["--fit-target", &leave.to_string()]);
+                }
+                "/health"
+            }
+            Engine::Sd => {
+                command.args(["--listen-ip", "127.0.0.1", "--listen-port", &port, "--eager-load"]);
+                "/v1/models"
+            }
+        };
         let child = process::tie(&mut command)
-            .args(words(model)?)
-            .args(["--host", "127.0.0.1", "--port", &port.to_string(), "--no-webui"])
-            // All share the memory, and it takes as much context as fits in the card.
-            .args(["--parallel", &at_once.to_string(), "--kv-unified"])
+            .args(words(model, engine)?)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .spawn()
-            .map_err(|error| format!("it has no llama.cpp server: {program}: {error}"))?;
-        let mut server = Self { child, port };
-        while !server.get("/health").is_ok_and(|answered| answered.code == 200) {
+            .map_err(|error| format!("it has no {whose} server: {program}: {error}"))?;
+        let mut server = Self { child, engine, port: port.parse()? };
+        while !server.get(ready).is_ok_and(|answered| answered.code == 200) {
             if let Some(status) = server.child.try_wait()? {
-                return Err(format!("the llama.cpp server did not open the model: {status}").into());
+                return Err(format!("the {whose} server did not open the model: {status}").into());
             }
             thread::sleep(Duration::from_millis(50));
         }
@@ -423,12 +490,14 @@ impl Server {
         give: &dyn Fn(&str),
         keep: Keep,
     ) -> Result<(f64, Value)> {
+        let mut size = None;
         let Answered { code, kind, mut from } = if whole {
             let Asked { mut path, mut body, file } = serde_json::from_str(request)?;
             if path == HELLO {
                 (path, body) = self.hello()?;
             }
-            let stream = path != SPEECH && body["stream"] == true;
+            size = (path == IMAGE).then(|| pixels(&body) / PIXELS);
+            let stream = [CHAT, WORDS].contains(&&*path) && body["stream"] == true;
             if stream {
                 // To know how large it was.
                 body["stream_options"] = json!({ "include_usage": true });
@@ -452,7 +521,8 @@ impl Server {
         from.read_to_end(&mut body)?;
         if code >= 500 {
             let body = String::from_utf8_lossy(&body);
-            return Err(format!("the llama.cpp server failed: {body}").into());
+            let [_, _, whose] = self.engine.names();
+            return Err(format!("the {whose} server failed: {body}").into());
         }
         if whole && code == 200 && !kind.starts_with(JSON) {
             let size = (body.len() as f64 / SPOKEN).max(1.0);
@@ -462,11 +532,14 @@ impl Server {
             serde_json::from_slice(&body).unwrap_or_else(|_| String::from_utf8_lossy(&body).into());
         let answer =
             if whole { json!({ "code": code, "body": body }) } else { answer(code, &body) };
-        Ok((tokens(&body).unwrap_or(1.0), answer))
+        Ok((size.or(tokens(&body)).unwrap_or(1.0), answer))
     }
 
     /// The path and the body of a short question that this model can answer.
     fn hello(&self) -> Result<(String, Value)> {
+        if self.engine == Engine::Sd {
+            return Ok((IMAGE.into(), json!({ "prompt": "a stone", "size": "256x256" })));
+        }
         let about: Value = serde_json::from_reader(self.get("/v1/models")?.from)?;
         let gives = about["data"][0]["architecture"]["output_modalities"].as_array();
         // One that only speaks refuses to write.
@@ -494,6 +567,14 @@ impl Server {
         socket.write_all(body)?;
         hear(BufReader::new(socket))
     }
+}
+
+/// The pixels that a request for images wants.
+fn pixels(body: &Value) -> f64 {
+    let size = body["size"].as_str().and_then(|size| size.split_once('x'));
+    let size = size.and_then(|(wide, high)| Some((wide.parse().ok()?, high.parse().ok()?)));
+    let (wide, high): (f64, f64) = size.unwrap_or((512.0, 512.0));
+    (wide * high * body["n"].as_f64().unwrap_or(1.0)).max(1.0)
 }
 
 fn tokens(body: &Value) -> Option<f64> {
@@ -601,7 +682,7 @@ mod tests {
     #[test]
     fn a_folder_says_how_to_open_its_model() {
         let folder = Folder::new();
-        let words = || words(&folder.0).map(|words| words.join(" "));
+        let words = || words(&folder.0, Engine::Llama).map(|words| words.join(" "));
         let add = |name: &str, text: &str| fs::write(folder.0.join(name), text).unwrap();
         assert!(words().is_err());
         add("one-00002-of-00002.gguf", "");
@@ -617,6 +698,22 @@ mod tests {
         assert!(words().is_err());
         add("options", "-m a.gguf");
         assert_eq!(words().unwrap(), "-m a.gguf");
+    }
+
+    #[test]
+    fn what_makes_images_may_be_in_several_files() {
+        let folder = Folder::new();
+        let words = || super::words(&folder.0, Engine::Sd).map(|words| words.join(" "));
+        let add = |name: &str, text: &str| fs::write(folder.0.join(name), text).unwrap();
+        add("one.safetensors", "");
+        assert_eq!(words().unwrap(), "--model one.safetensors");
+        assert!(super::words(&folder.0, Engine::Llama).is_err());
+        add("vae.safetensors", "");
+        assert!(words().is_err());
+        add("options", "--diffusion-model one.safetensors --vae vae.safetensors --steps 4");
+        assert!(words().unwrap().starts_with("--diffusion-model one.safetensors --vae"));
+        assert_eq!(pixels(&json!({ "size": "256x128", "n": 2 })), 65536.0);
+        assert_eq!(pixels(&json!({ "size": "auto" })), PIXELS);
     }
 
     #[test]

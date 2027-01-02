@@ -165,9 +165,12 @@ same one with several seeds. Their weights never cross the network while they le
       it, train, join, judge. A step that is done is not done again
 - [x] Of a work that was cut, or a step of it, only the pieces that were missing. To keep
       them took from 1 to 5 % more with 8000 pieces that do nothing but a small file
-- [ ] A run that is cut goes on from its last checkpoint, on any machine. By hand, a cut lost
-      up to 145 minutes. With that, the last runs also move to the machines that end first,
-      and none waits for the slowest
+- [x] A run that is cut goes on from its last checkpoint, on any machine. By hand, a cut lost
+      up to 145 minutes. Two checkpoints of 240 MB in half a minute took under a second of
+      processor in the machine that worked and 1 MB more of memory, and the run ended in the
+      same time. Tried with a command that imitates a training, on one machine
+- [ ] The last runs move to the machines that end first, from their checkpoint, and none waits
+      for the slowest
 - [ ] What slows a machine and gives no error is seen and said. By hand these cost the most:
       a small charger, that left a card at a third of its speed; Windows, that put the work
       on a slow core or the laptop to sleep; and a driver that was updated on its own, and

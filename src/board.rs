@@ -147,6 +147,15 @@ struct Progress {
     last_host: Option<u32>,
 }
 
+/// What a piece left to go on from there.
+struct Saved {
+    files: Vec<Named>,
+    /// Whether somebody went on from it already, and whether whoever waits for the job
+    /// was told.
+    used: bool,
+    told: bool,
+}
+
 struct Work {
     job: Job,
     queue: VecDeque<usize>,
@@ -192,6 +201,8 @@ struct Work {
     answers: HashMap<usize, Vec<Answer>>,
     /// What each machine did, and how much of it is for another to do too.
     shares: HashMap<Key, (u64, u64)>,
+    /// The last that each piece left to go on from there, until it is done.
+    saved: HashMap<usize, Saved>,
     /// Machines that cannot do this job, and why.
     unable: HashMap<Key, String>,
     /// What its pieces say, if they are followed and nobody was told yet.
@@ -295,6 +306,7 @@ impl Work {
     fn is_whole(&self, index: usize) -> bool {
         self.pieces[index].tries > 0
             || self.doubts.contains_key(&index)
+            || self.saved.contains_key(&index)
             || self.answers.contains_key(&index)
     }
 
@@ -407,6 +419,7 @@ impl Work {
         self.finished.push_back(Finished { index, span, host, tries, result, checked: None });
         self.failed_on.remove(&index);
         self.added.remove(&index);
+        self.saved.remove(&index);
         self.trails.remove(&index);
     }
 
@@ -525,8 +538,10 @@ impl Board {
         seat.given += 1;
     }
 
-    pub fn submit(&mut self, job: Job, now: Instant) -> u64 {
+    pub fn submit(&mut self, mut job: Job, now: Instant) -> u64 {
         self.last_job += 1;
+        let saved = std::mem::take(&mut job.saved).into_iter();
+        let saved = saved.map(|(index, files)| (index, Saved { files, used: false, told: true }));
         // A range has pieces once they are cut.
         let count = if job.split.is_some() { 0 } else { job.items.len() };
         let work = Work {
@@ -554,6 +569,7 @@ impl Board {
             failed_on: HashMap::new(),
             answers: HashMap::new(),
             shares: HashMap::new(),
+            saved: saved.collect(),
             unable: HashMap::new(),
             lines: BTreeMap::new(),
             parts: Vec::new(),
@@ -678,6 +694,14 @@ impl Board {
         }
     }
 
+    /// Notes what a piece left to go on from there, if it has to.
+    pub fn save(&mut self, key: Key, id: PieceId, files: Vec<Named>) {
+        let held = self.seats.get(&key).is_some_and(|seat| seat.holding.contains_key(&id));
+        if let Some(work) = self.jobs.get_mut(&id.job).filter(|_| held) {
+            work.saved.insert(id.index, Saved { files, used: false, told: false });
+        }
+    }
+
     /// Notes something that a piece gives before it ends.
     pub fn give(&mut self, key: Key, id: PieceId, from: usize, text: String) {
         let Some(seat) = self.seats.get(&key).filter(|seat| seat.holding.contains_key(&id)) else {
@@ -695,6 +719,17 @@ impl Board {
     /// What the pieces of a job have given since the last time.
     pub fn parts(&mut self, job: u64) -> Vec<Part> {
         self.jobs.get_mut(&job).map(|work| std::mem::take(&mut work.parts)).unwrap_or_default()
+    }
+
+    /// What the pieces of a job have left to go on from there since the last time.
+    pub fn saved(&mut self, job: u64) -> Vec<(usize, Vec<Named>)> {
+        let Some(work) = self.jobs.get_mut(&job) else { return Vec::new() };
+        let new = work.saved.iter_mut().filter(|(_, saved)| !saved.told);
+        new.map(|(index, saved)| {
+            saved.told = true;
+            (*index, saved.files.clone())
+        })
+        .collect()
     }
 
     /// What the pieces of a job have said since the last time.
@@ -964,6 +999,12 @@ impl Board {
             let id = PieceId { job: number, index };
             work.ran_on(index, &host);
             let (command, item) = work.words(index);
+            // What two machines have to do, each does whole.
+            let whole = work.pieces[index].twice;
+            let saved = work.saved.get_mut(&index).filter(|_| !whole).map(|saved| {
+                saved.used = true;
+                saved.files.clone()
+            });
             let piece = Piece {
                 id,
                 command,
@@ -976,6 +1017,8 @@ impl Board {
                 memory: work.memory,
                 env: work.job.env.clone(),
                 skip: work.job.skip.clone(),
+                checkpoint: work.job.checkpoint.clone(),
+                saved: saved.unwrap_or_default(),
                 follow: work.job.follow,
                 shared: work.job.lanes > 0,
                 stays: work.job.open,
@@ -1138,6 +1181,10 @@ impl Board {
                     }
                 } else {
                     work.failed_on.entry(id.index).or_default().insert(key);
+                    // If it got no further, what it started from may be what is wrong.
+                    if work.saved.get(&id.index).is_some_and(|saved| saved.used) {
+                        work.saved.remove(&id.index);
+                    }
                     if !elsewhere {
                         work.enqueue(id.index, false);
                     }
@@ -1271,6 +1318,8 @@ impl Board {
         for work in self.jobs.values() {
             needed.extend(work.job.inputs.iter().map(|input| input.blob.hash));
             needed.extend(&work.made);
+            let saved = work.saved.values().flat_map(|saved| &saved.files);
+            needed.extend(saved.map(|file| file.blob.hash));
             needed.extend(
                 work.finished.iter().flat_map(|finished| finished.result.iter().flat_map(made)),
             );
@@ -1375,6 +1424,8 @@ mod tests {
             check: 0.0,
             env: Vec::new(),
             skip: Vec::new(),
+            checkpoint: Vec::new(),
+            saved: Vec::new(),
             follow: false,
             lanes: 0,
             open: false,
@@ -1426,6 +1477,38 @@ mod tests {
         assert!(next(&mut board, B).is_none());
         board.exited(B, halves[1]);
         assert_eq!(next(&mut board, B).unwrap().threads, 8);
+    }
+
+    #[test]
+    fn a_piece_goes_on_from_the_last_that_it_left() {
+        let (mut board, now) = pair();
+        let number = board.submit(Job { retries: 3, ..job(1, None) }, now);
+        let left =
+            |text: &str| vec![Named { name: "state".into(), blob: Blob::of(text.as_bytes()) }];
+        let piece = next(&mut board, A).unwrap();
+        assert!(piece.saved.is_empty());
+        board.save(A, piece.id, left("one"));
+        board.save(A, piece.id, left("two"));
+        // Only from who has it.
+        board.save(B, piece.id, left("other"));
+        assert_eq!(board.saved(number), [(0, left("two"))]);
+        assert!(board.saved(number).is_empty());
+        assert!(board.needed().contains(&Blob::of(b"two").hash));
+        board.leave(A);
+        assert_eq!(next(&mut board, B).unwrap().saved, left("two"));
+        // It got further and failed: from there. And if it gets no further, from nothing.
+        board.save(B, piece.id, left("three"));
+        board.done(B, piece.id, ended(1));
+        assert_eq!(next(&mut board, B).unwrap().saved, left("three"));
+        board.done(B, piece.id, ended(1));
+        assert!(next(&mut board, B).unwrap().saved.is_empty());
+        board.done(B, piece.id, ended(0));
+        assert!(board.needed().is_empty());
+        // What was left in another order.
+        board.submit(Job { saved: vec![(1, left("old"))], ..job(2, None) }, now);
+        assert!(next(&mut board, B).unwrap().saved.is_empty());
+        board.join(A, machine("a", "linux"), now);
+        assert_eq!(next(&mut board, A).unwrap().saved, left("old"));
     }
 
     #[test]

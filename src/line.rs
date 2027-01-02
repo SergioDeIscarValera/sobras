@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -53,6 +53,20 @@ pub struct Line {
     pool: Pool,
     identity: Arc<Identity>,
     idle: Mutex<Vec<Channel>>,
+}
+
+type Wanted<'a> = &'a dyn Fn() -> bool;
+
+/// Reads a file for as long as somebody wants it.
+struct While<'a>(File, Wanted<'a>);
+
+impl Read for While<'_> {
+    fn read(&mut self, to: &mut [u8]) -> io::Result<usize> {
+        if !self.1() {
+            return Err(io::Error::other("it was no longer wanted"));
+        }
+        self.0.read(to)
+    }
 }
 
 impl Line {
@@ -116,14 +130,14 @@ impl Line {
         }
     }
 
-    fn put(&self, files: &[(&Blob, &Path)]) -> Result<()> {
+    fn put(&self, files: &[(&Blob, &Path)], wanted: Wanted) -> Result<()> {
         self.with(|channel| {
             for (position, (blob, path)) in files.iter().enumerate() {
                 if position >= AHEAD {
                     accepted(channel.receive()?)?;
                 }
                 channel.send(&Request::Put((*blob).clone()))?;
-                channel.send_bytes(File::open(path)?, blob.size)?;
+                channel.send_bytes(While(File::open(path)?, wanted), blob.size)?;
             }
             for _ in 0..files.len().min(AHEAD) {
                 accepted(channel.receive()?)?;
@@ -143,11 +157,20 @@ impl Line {
 
     /// Sends the files that the coordinator does not have yet.
     pub fn put_missing<'a>(&self, files: impl Iterator<Item = (&'a Blob, &'a Path)>) -> Result<()> {
+        self.put_missing_while(files, &|| true)
+    }
+
+    /// The same, but it stops in the middle when they are no longer wanted.
+    pub fn put_missing_while<'a>(
+        &self,
+        files: impl Iterator<Item = (&'a Blob, &'a Path)>,
+        wanted: Wanted,
+    ) -> Result<()> {
         let files: Vec<_> = files.collect();
         match files[..] {
             [] => return Ok(()),
             // Asking would cost as much as sending it.
-            [(blob, _)] if blob.size <= SMALL => return self.put(&files),
+            [(blob, _)] if blob.size <= SMALL => return self.put(&files, wanted),
             _ => {}
         }
         let hashes = files.iter().map(|(blob, _)| blob.hash).collect();
@@ -158,6 +181,7 @@ impl Line {
         // The same contents may be there under two names.
         self.put(
             &files.into_iter().filter(|(blob, _)| lacking.remove(&blob.hash)).collect::<Vec<_>>(),
+            wanted,
         )
     }
 

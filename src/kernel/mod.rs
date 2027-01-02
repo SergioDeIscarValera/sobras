@@ -80,6 +80,7 @@ pub fn run(line: Arc<Line>, search: Search) -> Result<bool> {
         check: search.check,
         env: Vec::new(),
         skip: Vec::new(),
+        checkpoint: Vec::new(),
         follow: false,
         lanes: 0,
         open: false,

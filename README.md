@@ -153,9 +153,25 @@ sobras run --each @runs.txt --input train.py --keep kept --to runs -- train.py {
 
 It is the same order if the command, its inputs, its variables and `--skip` are the same.
 The list may change: a run that is added is the only one that is done. `compute`, `ask` and
-`render` have it too, and the steps of a file always do it, in `distil.steps.cut`. A piece
-that was in the middle starts again. Where the disk allows, a file that is in both places
-takes the room of one.
+`render` have it too, and the steps of a file always do it, in `distil.steps.cut`. Where the
+disk allows, a file that is in both places takes the room of one.
+
+A long piece that was in the middle starts again, unless it leaves something to go on from:
+
+```bash
+sobras run --each @runs.txt --input train.py --checkpoint 'checkpoint-*' --keep kept --to runs
+    -- train.py {words}
+```
+
+What it leaves with those names is sent while it works. If its machine goes away, or the piece
+fails, another one starts with those files in its folder. The command has to look for them
+when it starts, and go on from there. With the trainer of Hugging Face, that is
+`resume_from_checkpoint=True` if there is one, and `save_total_limit=1` sends only the last.
+With `--keep`, they are also there if it is the order that is cut.
+
+A checkpoint is sent once nothing of it has changed for 3 seconds. To be sure that it is
+whole, write it with another name and rename it at the end. They are not results: what is
+wanted at the end needs another name.
 
 ### Ask a language model many things
 

@@ -7,6 +7,7 @@ use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -27,6 +28,8 @@ use crate::share::{self, LARGE, Share};
 use crate::store::{Blob, Named, Store, blob_of, inside, matches, walk};
 use crate::swarm::Neighbour;
 use crate::warm::{BESIDE, Beside, Give, Other, Told, Warm};
+
+mod checkpoint;
 
 /// Where what a piece prints is kept, in its folder.
 const OUTPUT: &str = "output";
@@ -225,6 +228,8 @@ enum News {
     Says(String),
     /// Something it gives before it ends, and how many it gave before.
     Gives(usize, String),
+    /// It left these to go on from there.
+    Saved(Vec<Named>),
     Done(Outcome),
 }
 
@@ -747,13 +752,14 @@ impl Agent {
             drop(untold);
             let (mut exited, mut needs, mut longest) = (Vec::new(), Vec::new(), 0.0_f64);
             let (mut done, mut ended, mut lines) = (Vec::new(), Vec::new(), Vec::new());
-            let mut parts = Vec::new();
+            let (mut parts, mut saved) = (Vec::new(), Vec::new());
             for (turn, news) in news.into_iter().filter(|(turn, _)| self.holds(*turn)) {
                 match news {
                     News::Exited => exited.push(turn.id),
                     News::Uses(need) => needs.push((turn.id, need)),
                     News::Says(line) => lines.push((turn.id, line)),
                     News::Gives(from, text) => parts.push((turn.id, from, text)),
+                    News::Saved(files) => saved.push((turn.id, files)),
                     News::Done(outcome) => {
                         if let Outcome::Ended { seconds, .. } = outcome {
                             longest = longest.max(seconds);
@@ -764,11 +770,11 @@ impl Agent {
                 }
             }
             let some = !(exited.is_empty() && needs.is_empty() && lines.is_empty());
-            if !some && parts.is_empty() && done.is_empty() {
+            if !some && parts.is_empty() && saved.is_empty() && done.is_empty() {
                 continue;
             }
             let waits = self.waits();
-            let report = Request::Report { exited, needs, lines, parts, done, waits };
+            let report = Request::Report { exited, needs, lines, parts, saved, done, waits };
             // If it does not get there, the coordinator gives the pieces to others.
             let _ = self.insist(&ended, longest, || self.timed(|| self.line.ask(&report)));
             let mut held = self.held();
@@ -822,6 +828,7 @@ impl Agent {
             }
             None => {
                 let inputs = self.furnish(turn, piece, &folder)?;
+                self.restore(turn, piece, &folder)?;
                 let start = Instant::now();
                 let [output, errors] = files.map(Stdio::from);
                 let pipes = [Stdio::null(), output, errors];
@@ -831,7 +838,14 @@ impl Agent {
                         .map_err(|error| format!("cannot run {}: {error}", piece.command[0]))?;
                 self.grip(turn, Some(running.group()), false);
                 self.begin(turn, 0.0, false);
-                let ((code, mut spent), seconds) = (running.wait()?, start.elapsed().as_secs_f64());
+                let (code, mut spent) = thread::scope(|scope| {
+                    let (_runs, ended) = channel::<()>();
+                    if !piece.checkpoint.is_empty() {
+                        scope.spawn(|| self.save_often(turn, piece, [&scratch.0, &folder], ended));
+                    }
+                    running.wait()
+                })?;
+                let seconds = start.elapsed().as_secs_f64();
                 if let Some(run) = self.hands().running.get(&turn.turn) {
                     spent.memory = spent.memory.max(run.need.memory);
                     spent.card |= run.need.card;
@@ -849,7 +863,9 @@ impl Agent {
         }
         let given: HashSet<&str> = inputs.iter().map(|input| input.name.as_str()).collect();
         let mut made = walk(&folder, false)?;
-        let skip = |name: &str| piece.skip.iter().any(|pattern| matches(pattern, name));
+        let skip = |name: &str| {
+            piece.skip.iter().chain(&piece.checkpoint).any(|pattern| matches(pattern, name))
+        };
         made.retain(|(name, _)| !given.contains(name.as_str()) && !skip(name));
         let mut long = false;
         for path in &printed {

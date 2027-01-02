@@ -203,6 +203,10 @@ struct Run {
     /// Do not bring back the files whose name is like this, with * for any text
     #[arg(long, value_name = "PATTERN")]
     skip: Vec<String>,
+    /// The files that the command leaves from time to time to go on from there if it is cut,
+    /// with * for any text: a piece that loses its machine starts in another with them
+    #[arg(long, value_name = "PATTERN", conflicts_with = "warm")]
+    checkpoint: Vec<String>,
     /// Show the last line that each piece has printed, every few seconds, before it ends
     #[arg(long, conflicts_with = "warm")]
     follow: bool,
@@ -431,6 +435,7 @@ fn run(cli: Cli) -> Result<bool> {
                 check: run.check,
                 env: run.env,
                 skip: run.skip,
+                checkpoint: run.checkpoint,
                 follow: run.follow,
                 lanes: 0,
                 open: false,

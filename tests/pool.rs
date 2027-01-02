@@ -448,6 +448,62 @@ fn a_work_that_is_cut_does_only_what_was_missing() {
     assert_eq!(fs::read_dir(pool.folder.join("here/kept")).unwrap().count(), 0);
 }
 
+/// Waits until the list of what is kept names a file with this in it.
+#[cfg(unix)]
+fn wait_until_kept(pool: &Pool, text: &str) {
+    let name = blake3::hash(text.as_bytes()).to_hex().to_string();
+    let start = Instant::now();
+    loop {
+        let entries = fs::read_dir(pool.folder.join("here/kept")).into_iter().flatten().flatten();
+        let mut lists = entries.filter(|entry| entry.path().is_file());
+        if lists.any(|list| fs::read_to_string(list.path()).unwrap().contains(&name)) {
+            return;
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "{text}");
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Its machine dies, and then whoever sent it: another goes on from the last that it left.
+#[cfg(unix)]
+#[test]
+fn a_long_piece_goes_on_from_its_checkpoint() {
+    let mut pool = Pool::with(&["a", "b"]);
+    let (log, go) = (pool.folder.join("log"), pool.folder.join("go"));
+    // At 10 and at 20 it waits, until it is told up to where it may go.
+    let script = format!(
+        "n=$(cat state/now 2>/dev/null || echo 0); echo $n $(basename $SOBRAS_HOME) >> {}
+        while [ $n -lt 30 ]; do
+            while [ $n -ge $(cat {}) ]; do sleep 0.1; done
+            n=$((n + 1)); mkdir -p state; echo $n > new; mv new state/now
+        done
+        rm new; echo it ended at $n",
+        log.display(),
+        go.display(),
+    );
+    fs::write(&go, "10").unwrap();
+    let run = ["run", "--checkpoint", "state/*", "--keep", "kept", "--to", "out", "--"];
+    let words = [&run[..], &shell(&script)].concat();
+    let mut cut = pool.command("owner", &words).stdout(Stdio::null()).spawn().unwrap();
+    wait_until_kept(&pool, "10\n");
+    let first = fs::read_to_string(&log).unwrap();
+    let first = first.trim().strip_prefix("0 ").unwrap().to_owned();
+    pool.kill(&first);
+    fs::write(&go, "20").unwrap();
+    wait_until_kept(&pool, "20\n");
+    cut.kill().unwrap();
+    cut.wait().unwrap();
+    fs::write(&go, "30").unwrap();
+    let output = pool.owner(&words);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), "it ended at 30\n");
+    let second = if first == "a" { "b" } else { "a" };
+    assert_eq!(fs::read_to_string(&log).unwrap(), format!("0 {first}\n10 {second}\n20 {second}\n"));
+    // What it left to go on is not a result.
+    assert!(!pool.folder.join("here/out").exists());
+    assert_eq!(fs::read_dir(pool.folder.join("here/kept")).unwrap().count(), 0);
+}
+
 /// The numbers that are missing are in several places.
 #[cfg(unix)]
 #[test]

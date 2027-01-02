@@ -19,6 +19,10 @@ use crate::trail::{Known, Trail, unread};
 /// After this long without a word a machine is gone, and so is whoever waited for a job
 /// and hung up.
 pub const GONE: Duration = Duration::from_secs(10);
+/// The most that the pieces of one message say, in bytes. Only one may be longer.
+const MOST_TOLD: usize = 1 << 20;
+/// Bytes a second of a network so slow that a machine is waited for longer.
+const LEAST_RATE: usize = 1 << 20;
 /// A job is kept for this long if whoever waits for it is not heard: it may be hours of
 /// work, and the network may come back.
 pub const AWAY: Duration = Duration::from_secs(300);
@@ -72,23 +76,56 @@ const TURN: f64 = 4.0;
 /// Seconds that a piece of size 1 takes in a machine, by how many it does at once:
 /// one, two or three, from four to seven, and so on.
 #[derive(Default)]
-struct Paces([Option<f64>; 12]);
+struct Paces {
+    known: [Option<f64>; 12],
+    /// When the first piece that counts ended. The others that had begun by then waited, like
+    /// it, for what a program does only once, as to make ready what runs in the card.
+    first: Option<Instant>,
+    /// Whether one that began later has ended, and when and how long the last one took.
+    sure: bool,
+    last: Option<(Instant, Duration)>,
+}
+
+/// What was measured this long ago may be no longer true, if it is also this many times what
+/// a piece takes: to try again what is slow must cost little.
+const OLD: Duration = Duration::from_secs(60);
+const OLD_TIMES: u32 = 50;
 
 impl Paces {
     fn place(&self, at_once: usize) -> usize {
-        (at_once.max(1).ilog2() as usize).min(self.0.len() - 1)
+        (at_once.max(1).ilog2() as usize).min(self.known.len() - 1)
     }
 
     fn note(&mut self, at_once: usize, seconds: f64) {
         let place = self.place(at_once);
-        let pace = self.0[place].get_or_insert(seconds);
+        let pace = self.known[place].get_or_insert(seconds);
         *pace += (seconds - *pace) / 4.0;
+    }
+
+    /// Notes a piece that has just ended and took this. What was known before the first ones
+    /// that count, or is old, is forgotten.
+    fn end(&mut self, at_once: usize, each: f64, took: Duration, now: Instant) {
+        let began = now.checked_sub(took).unwrap_or(now);
+        let later = self.first.is_some_and(|first| began >= first);
+        if self.first.is_none() || later && !self.sure || self.sure && self.doubts(now) {
+            self.known = Default::default();
+        }
+        self.first.get_or_insert(now);
+        self.sure |= later;
+        self.last = Some((now, took));
+        self.note(at_once, each);
+    }
+
+    /// Whether the machine deserves another try before it is taken for slow.
+    fn doubts(&self, now: Instant) -> bool {
+        let old = |(last, took): (Instant, Duration)| now - last > OLD.max(took * OLD_TIMES);
+        !self.sure || self.last.is_some_and(old)
     }
 
     /// What it should take with so many. If it never had them, from the nearest known.
     fn with(&self, at_once: usize) -> f64 {
         let place = self.place(at_once);
-        let known = self.0.iter().enumerate().filter_map(|(at, pace)| Some((at, (*pace)?)));
+        let known = self.known.iter().enumerate().filter_map(|(at, pace)| Some((at, (*pace)?)));
         let nearest = known.min_by_key(|(at, _)| at.abs_diff(place));
         nearest.map_or(f64::INFINITY, |(at, pace)| pace * SLOWER.powi(place as i32 - at as i32))
     }
@@ -977,13 +1014,40 @@ impl Board {
     /// What a machine can start now, and what it will need before an answer
     /// can reach it again.
     pub fn fill(&mut self, key: Key, trip: f64, now: Instant) -> Vec<Piece> {
-        let mut pieces: Vec<_> = std::iter::from_fn(|| self.next(key, false, now)).collect();
+        let (mut pieces, mut told) = (Vec::new(), 0);
+        self.hand(key, usize::MAX, false, now, &mut told, &mut pieces);
         self.relieve(key, now);
-        pieces.extend(std::iter::from_fn(|| self.next(key, false, now)));
-        for _ in 0..self.ahead(key, trip) {
-            pieces.extend(self.next(key, true, now));
+        self.hand(key, usize::MAX, false, now, &mut told, &mut pieces);
+        self.hand(key, self.ahead(key, trip), true, now, &mut told, &mut pieces);
+        if let Some(seat) = self.seats.get_mut(&key) {
+            // Nothing else is heard of it while this gets there.
+            seat.until =
+                seat.until.max(now + GONE + Duration::from_secs((told / LEAST_RATE) as u64));
         }
         pieces
+    }
+
+    /// Gives a machine so many pieces, or those that it takes if they are less. What they say
+    /// travels with them, as the images that somebody asks about: the rest goes once it has
+    /// got these, and is on the way while it does the first.
+    fn hand(
+        &mut self,
+        key: Key,
+        most: usize,
+        early: bool,
+        now: Instant,
+        told: &mut usize,
+        to: &mut Vec<Piece>,
+    ) {
+        for _ in 0..most {
+            if *told >= MOST_TOLD {
+                break;
+            }
+            let Some(piece) = self.next(key, early, now) else { break };
+            let words = piece.command.iter().chain(&piece.item);
+            *told += words.map(String::len).sum::<usize>();
+            to.push(piece);
+        }
     }
 
     /// Takes for a machine that has room, when nothing waits, pieces that others hold and would
@@ -1125,14 +1189,23 @@ impl Board {
                 (other, paces, seat.active(number), most, (price, known))
             })
             .collect();
+        let now = Instant::now();
+        let all = rivals.iter().filter_map(|(_, paces, ..)| *paces);
+        let least = all.map(|paces| paces.with(1)).fold(f64::INFINITY, f64::min);
         for (place, index) in work.queue.iter().enumerate() {
             if work.is_first(*index) {
                 continue;
             }
             let trail = work.trails.get(index);
             type Rival<'a> = (&'a Key, Option<&'a Paces>, usize, usize, (f64, Option<&'a Known>));
-            let takes = |(_, paces, active, _, (price, known)): &Rival| {
-                let pace = paces.map_or(f64::INFINITY, |paces| paces.with(active + 1));
+            let pace = |(_, paces, active, ..): &Rival| {
+                paces.map_or(f64::INFINITY, |paces| paces.with(active + 1))
+            };
+            let takes = |rival: &Rival| {
+                let (_, paces, active, _, (price, known)) = rival;
+                // One that is not known well is tried with one, as if it were the best.
+                let tries = *active == 0 && paces.is_some_and(|paces| paces.doubts(now));
+                let pace = if tries { pace(rival).min(least) } else { pace(rival) };
                 let reads = trail.map_or(0.0, |trail| f64::from(unread(trail, *known)) * READING);
                 // Once it is open for one, it is for the next.
                 pace * (work.size + reads) + if *active == 0 { *price } else { 0.0 }
@@ -1140,7 +1213,9 @@ impl Board {
             let room = rivals.iter_mut().filter(|(_, _, active, most, _)| active < most);
             let best = room.min_by(|one, other| {
                 // Of two that are the same, this one: if both left it, nobody would do it.
-                takes(one).total_cmp(&takes(other)).then((other.0 == key).cmp(&(one.0 == key)))
+                let same = takes(one).total_cmp(&takes(other));
+                let same = same.then(pace(one).total_cmp(&pace(other)));
+                same.then((other.0 == key).cmp(&(one.0 == key)))
             })?;
             if best.0 == key {
                 return Some(place);
@@ -1455,7 +1530,19 @@ impl Board {
                 let pace = work.pace.entry(key).or_insert(each);
                 *pace += (each - *pace) / 8.0;
                 if work.job.lanes > 0 && code == 0 {
-                    work.paces.entry(key).or_default().note(beside + 1, each);
+                    let (first, paces) = (work.is_first(id.index), &mut work.paces);
+                    let paces = paces.entry(key).or_default();
+                    // The first question only asks whether it is open.
+                    if first {
+                        paces.note(beside + 1, each);
+                    } else {
+                        paces.end(
+                            beside + 1,
+                            each,
+                            Duration::from_secs_f64(seconds),
+                            Instant::now(),
+                        );
+                    }
                 }
                 let answers = work.answers.get(&id.index);
                 if (code == 0 && work.pieces[id.index].twice) || answers.is_some() {
@@ -2147,6 +2234,29 @@ mod tests {
     }
 
     #[test]
+    fn what_is_long_to_say_goes_little_by_little() {
+        let (mut board, now) = pair();
+        board.leave(B);
+        // Each piece says it twice: in its command, and as its item.
+        let long = "x".repeat(MOST_TOLD / 5);
+        let items = (0..8).map(|item| format!("{item}{long}")).collect();
+        board.submit(Job { lanes: 8, warm: true, items, ..job(0, None) }, now);
+        let mut counts = Vec::new();
+        while counts.last() != Some(&0) {
+            counts.push(board.fill(A, 0.0, now).len());
+        }
+        assert_eq!(counts, [3, 3, 2, 0]);
+        // One that takes long to get there is not taken for dead.
+        let (mut board, now) = pair();
+        board.leave(B);
+        let items = std::iter::once("x".repeat(16 * LEAST_RATE)).collect();
+        board.submit(Job { lanes: 8, warm: true, items, ..job(0, None) }, now);
+        assert_eq!(board.fill(A, 0.0, now).len(), 1);
+        assert!(board.sweep(now + Duration::from_secs(35)).is_empty());
+        assert_eq!(board.sweep(now + Duration::from_secs(50)).len(), 1);
+    }
+
+    #[test]
     fn a_conversation_goes_back_to_the_machine_that_read_it() {
         let (mut board, now) = pair();
         let items = (0..2).map(|item| item.to_string()).collect();
@@ -2160,7 +2270,8 @@ mod tests {
         let measure = |board: &mut Board| {
             let work = board.jobs.get_mut(&number).unwrap();
             for (key, seconds) in [(A, 0.010), (B, 0.011)] {
-                work.paces.insert(key, Paces([Some(seconds); 12]));
+                let known = [Some(seconds); 12];
+                work.paces.insert(key, Paces { known, sure: true, ..Paces::default() });
             }
             work.size = 30.0;
         };
@@ -2320,6 +2431,24 @@ mod tests {
         assert_eq!((paces.with(1), paces.with(7)), (1.0, 9.0));
         assert!((paces.with(2) - SLOWER).abs() < 1e-9);
         assert!(paces.with(1 << 20) > 9.0);
+    }
+
+    #[test]
+    fn a_machine_is_not_slow_for_ever_because_it_began_slowly() {
+        let (start, mut paces) = (Instant::now(), Paces::default());
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut end = |began, ended| {
+            let took = Duration::from_secs(ended - began);
+            paces.end(1, took.as_secs_f64(), took, at(ended));
+            (paces.with(1), paces.doubts(at(ended)), paces.doubts(at(ended + 100)))
+        };
+        // The second one had begun with the first, and waited for the same.
+        assert_eq!(end(0, 20), (20.0, true, true));
+        assert_eq!(end(1, 21), (20.0, true, true));
+        assert_eq!(end(21, 22), (1.0, false, true));
+        assert_eq!(end(22, 26), (1.75, false, false));
+        // A long time after, only what it takes now.
+        assert_eq!(end(1000, 1002), (2.0, false, false));
     }
 
     const GIB: u64 = 1 << 30;

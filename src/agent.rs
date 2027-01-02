@@ -70,6 +70,11 @@ const SMALL: u64 = 64 << 20;
 const PART_BACK: u64 = 4;
 /// How long a command that stays open may wait for its next piece.
 const WARMTH: Duration = Duration::from_secs(10);
+/// A large file comes by one connection for each of these microseconds that an answer takes,
+/// up to some. Each one may have only 64 KiB on its way where nobody tuned the network, and
+/// slows down alone when something is lost.
+const NEAR: u64 = 1_500;
+const MOST_WAYS: u64 = 12;
 /// Machines that may ask for parts of files at once.
 const MOST_CALLS: usize = 64;
 /// How often to ask a machine of a team that has not started, and for how long.
@@ -1321,16 +1326,24 @@ impl Agent {
         let ask = || self.line.ask(&Request::Share(share.blob.hash));
         let Reply::Neighbours(others) = ask()? else { return Err(surprise()) };
         others.into_iter().for_each(|other| self.visit(other));
-        while !share.is_whole() {
-            let lacks = share.lacks();
-            if !lacks.is_empty() {
-                self.persist(&[turn], || self.line.part(share, lacks.clone()))?;
+        let bring = || {
+            while !share.is_whole() {
+                let lacks = share.lacks();
+                if !lacks.is_empty() {
+                    self.persist(&[turn], || self.line.part(share, lacks.clone()))?;
+                }
+                if !self.holds(turn) {
+                    return Err("it was no longer wanted".into());
+                }
             }
-            if !self.holds(turn) {
-                return Err("it was no longer wanted".into());
-            }
-        }
-        Ok(())
+            Ok(())
+        };
+        let ways = (self.trip.load(Ordering::Relaxed) / NEAR).clamp(1, MOST_WAYS);
+        thread::scope(|scope| {
+            // If one of these fails, the others bring what it did not.
+            (1..ways).for_each(|_| drop(scope.spawn(bring)));
+            bring()
+        })
     }
 
     fn printed(&self, turn: Turn, path: &Path) -> Result<Printed> {

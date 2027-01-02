@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/) and the versi
 - Each machine sees the threads and the memory that the pieces of a job use, and does as many at once as fit. If memory runs out it stops some, and they are done again later. `--threads` says it by hand, and `--alone` asks for one at a time.
 - What travels between machines is packed with zstd, chunk by chunk, if that makes it smaller.
 - Machines give each other the parts of a large file, instead of all asking the coordinator for all of it.
+- A large file reaches a machine that is far by several connections at once.
 - `sobras render` renders the frames of a Blender scene on every machine that has the same version, each with its graphics card if it has one. Blender opens the scene once on each. It stops if a file is missing or a simulation is not baked. `--video` puts the images together at the end. A machine with a graphics card does two frames at once if it measures that it is faster.
 - `sobras run --split 1..1e12` shares out a range of numbers in pieces that fit what each machine does in a few seconds, and `--join sum`, `min` or `max` puts together what they print.
 - `--on` runs or renders only on the machines that it names.

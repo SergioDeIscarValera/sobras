@@ -1314,33 +1314,42 @@ fn a_long_piece_is_heard_before_it_ends() {
 struct Road {
     address: String,
     cut: Arc<AtomicBool>,
+    /// How many went by it.
+    calls: Arc<AtomicU32>,
 }
 
 impl Road {
-    fn to(there: &str) -> Self {
+    /// A road where everything takes this long.
+    fn to(there: &str, delay: Duration) -> Self {
         let (listener, there) = (TcpListener::bind("127.0.0.1:0").unwrap(), there.to_owned());
         let address = listener.local_addr().unwrap().to_string();
         let cut = Arc::new(AtomicBool::new(false));
-        let is_cut = cut.clone();
+        let calls = Arc::new(AtomicU32::new(0));
+        let (is_cut, called) = (cut.clone(), calls.clone());
         thread::spawn(move || {
             for near in listener.incoming().map(Result::unwrap) {
                 let far = TcpStream::connect(&there).unwrap();
+                called.fetch_add(1, Ordering::Relaxed);
                 for (from, to) in [(&near, &far), (&far, &near)] {
                     let (from, to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
                     let is_cut = is_cut.clone();
-                    thread::spawn(move || carry(from, to, &is_cut));
+                    thread::spawn(move || carry(from, to, &is_cut, delay));
                 }
             }
         });
-        Self { address, cut }
+        Self { address, cut, calls }
     }
 }
 
-fn carry(mut from: TcpStream, mut to: TcpStream, is_cut: &AtomicBool) {
+fn carry(mut from: TcpStream, mut to: TcpStream, is_cut: &AtomicBool, delay: Duration) {
     from.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
-    let mut bytes = [0; 4096];
+    let mut bytes = vec![0; 1 << 20];
     while !is_cut.load(Ordering::Relaxed) {
-        match from.read(&mut bytes) {
+        let read = from.read(&mut bytes);
+        if read.is_ok() {
+            thread::sleep(delay);
+        }
+        match read {
             Ok(0) => break,
             Ok(count) if to.write_all(&bytes[..count]).is_err() => break,
             Err(error) if !matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
@@ -1352,12 +1361,35 @@ fn carry(mut from: TcpStream, mut to: TcpStream, is_cut: &AtomicBool) {
     let _ = (from.shutdown(Shutdown::Both), to.shutdown(Shutdown::Both));
 }
 
+/// One connection alone would not use the road of a machine that is far.
+#[test]
+fn a_large_file_comes_by_several_connections_from_far() {
+    let mut pool = Pool::with(&[]);
+    let road = Road::to(&pool.address, Duration::from_millis(5));
+    pool.address = road.address.clone();
+    pool.join("a", &[]);
+    pool.wait_for(1, "asks to join");
+    let key = pool.machines()[0][..8].to_owned();
+    assert!(pool.owner(&["approve", &key]).status.success());
+    pool.wait_for(1, "idle");
+    let large: Vec<u8> = (0..8_000_001u32).flat_map(|at| (at ^ (at >> 7)).to_le_bytes()).collect();
+    fs::write(pool.folder.join("here/large.bin"), &large).unwrap();
+    let before = road.calls.load(Ordering::Relaxed);
+    let script = if cfg!(windows) { "copy /b large.bin back >nul" } else { "cp large.bin back" };
+    let run = ["run", "--input", "large.bin", "--to", "out", "--"];
+    let output = pool.owner(&[&run[..], &shell(script)].concat());
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(fs::read(pool.folder.join("here/out/back")).unwrap() == large);
+    let calls = road.calls.load(Ordering::Relaxed) - before;
+    assert!(calls >= 4, "{calls} connections");
+}
+
 /// The machine that works and the one that asked are the same, and it loses the network for
 /// longer than it takes to be given up for lost.
 #[test]
 fn a_cut_of_the_network_does_not_throw_work_away() {
     let mut pool = Pool::with(&[]);
-    let road = Road::to(&pool.address);
+    let road = Road::to(&pool.address, Duration::ZERO);
     pool.address = road.address.clone();
     pool.join("a", &[]);
     pool.wait_for(1, "asks to join");

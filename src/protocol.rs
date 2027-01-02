@@ -51,6 +51,8 @@ pub struct Job {
     /// Numbers to do in place of the items, cut in pieces while they are done.
     /// `{from}` and `{to}` stand for the first and the last one of a piece.
     pub split: Option<Span>,
+    /// The parts of it that are done already, in order.
+    pub done: Vec<Span>,
     pub inputs: Vec<Named>,
     /// Threads of a machine that each piece takes, or all of them.
     pub threads: Option<usize>,

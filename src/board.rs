@@ -283,7 +283,7 @@ impl Work {
 
     /// Numbers of the range that are in no piece yet.
     fn rest(&self) -> u64 {
-        self.slicer.as_ref().map_or(0, |slicer| slicer.rest.count())
+        self.slicer.as_ref().map_or(0, |slicer| slicer.rest())
     }
 
     /// The pieces it will have, or one more than now if nobody knows.
@@ -534,7 +534,7 @@ impl Board {
             pieces: vec![Progress { queued: true, ..Default::default() }; count],
             spans: Vec::new(),
             void: 0,
-            slicer: job.split.map(Slicer::new),
+            slicer: job.split.map(|split| Slicer::new(split, &job.done)),
             finished: VecDeque::new(),
             seen: 0,
             made: Vec::new(),
@@ -798,7 +798,7 @@ impl Board {
             (*other, work.at_once(number, other, seat), seat.active(number) > 0)
         });
         let returned: u64 = work.queue.iter().map(|&index| work.spans[index].count()).sum();
-        slicer.count(key, slicer.rest.count() + returned, all).map(Some)
+        slicer.count(key, slicer.rest() + returned, all).map(Some)
     }
 
     /// Whether those already in a job would end all that is left before this
@@ -956,7 +956,7 @@ impl Board {
                 }
                 (Some(position), _) => work.take(position)?,
                 (None, count) => {
-                    let span = work.slicer.as_mut()?.take(count?);
+                    let span = work.slicer.as_mut()?.take(count?)?;
                     work.add(span, Progress::default())
                 }
             };
@@ -1179,9 +1179,8 @@ impl Board {
                     .collect();
                 reasons.sort();
                 let reason = format!("no machine can do it ({})", reasons.join("; "));
-                if let Some(slicer) = work.slicer.as_mut().filter(|slicer| slicer.rest.count() > 0)
+                while let Some(rest) = work.slicer.as_mut().and_then(|slicer| slicer.take(u64::MAX))
                 {
-                    let rest = slicer.take(u64::MAX);
                     let index = work.add(rest, Progress::default());
                     work.enqueue(index, false);
                 }
@@ -1363,6 +1362,7 @@ mod tests {
             command: vec!["work".into(), "--on={}".into()],
             items: (1..=items).map(|item| item.to_string()).collect(),
             split: None,
+            done: Vec::new(),
             inputs: Vec::new(),
             threads,
             measured: false,
@@ -2062,7 +2062,7 @@ mod tests {
         let held = load(&mut board, A);
         held[1..].iter().for_each(|piece| board.done(A, piece.id, took(0.001)));
         let work = board.jobs.get_mut(&number).unwrap();
-        work.slicer.as_mut().unwrap().rest.from = 1000;
+        work.slicer.as_mut().unwrap().take(u64::MAX);
         work.spans[held[0].id.index] = Span { from: 0, to: 993 };
         board.leave(B);
         board.hear(A, &[], now);

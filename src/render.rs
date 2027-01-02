@@ -32,6 +32,7 @@ pub struct Shot {
     pub version: Option<String>,
     pub incomplete: bool,
     pub retries: u32,
+    pub keep: Option<PathBuf>,
     pub hosts: Vec<String>,
 }
 
@@ -196,6 +197,7 @@ pub fn run(line: Arc<Line>, shot: Shot) -> Result<bool> {
         warm: false,
         pairs: false,
         retries: shot.retries,
+        keep: shot.keep.clone(),
         check: 0.0,
         env: Vec::new(),
         skip: Vec::new(),

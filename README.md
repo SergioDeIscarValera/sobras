@@ -141,6 +141,22 @@ command, in the files and folders that the command names, in what it left in `--
 `> file`, and in what the steps before it made. So name there all that it reads, and give
 each step a folder of its own. What is known is in `distil.steps.done`.
 
+### If a work is cut
+
+With `--keep FOLDER`, what each piece makes is kept there as soon as it ends, until all of
+them are done. If the order is cut, or a piece fails, the same order does only what was
+missing, and prints all of it:
+
+```bash
+sobras run --each @runs.txt --input train.py --keep kept --to runs -- train.py {words}
+```
+
+It is the same order if the command, its inputs, its variables and `--skip` are the same.
+The list may change: a run that is added is the only one that is done. `compute`, `ask` and
+`render` have it too, and the steps of a file always do it, in `distil.steps.cut`. A piece
+that was in the middle starts again. Where the disk allows, a file that is in both places
+takes the room of one.
+
 ### Ask a language model many things
 
 Each machine needs the server of [llama.cpp](https://github.com/ggml-org/llama.cpp/releases),

@@ -3,7 +3,7 @@
 //! then gets what it can do in a few seconds, and less near the end, so that
 //! all of them end together.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -109,15 +109,28 @@ struct Pace {
     longest: f64,
 }
 
-/// The part of the range that nobody has yet, and how fast each machine goes.
+/// The parts of the range that nobody has yet, and how fast each machine goes.
 pub struct Slicer {
-    pub rest: Span,
+    gaps: VecDeque<Span>,
     paces: HashMap<Key, Pace>,
 }
 
 impl Slicer {
-    pub fn new(rest: Span) -> Self {
-        Self { rest, paces: HashMap::new() }
+    /// Those that are `done` have to be in order.
+    pub fn new(mut rest: Span, done: &[Span]) -> Self {
+        let mut gaps = VecDeque::new();
+        for done in done {
+            gaps.push_back(rest.take(done.from.saturating_sub(rest.from)));
+            rest.take(done.to.saturating_sub(rest.from));
+        }
+        gaps.push_back(rest);
+        gaps.retain(|gap| gap.count() > 0);
+        Self { gaps, paces: HashMap::new() }
+    }
+
+    /// How many numbers nobody has.
+    pub fn rest(&self) -> u64 {
+        self.gaps.iter().map(Span::count).sum()
     }
 
     /// Notes what a machine took to do a piece.
@@ -204,8 +217,14 @@ impl Slicer {
         Some(((pace.speed * (seconds - pace.start).max(0.0)) as u64).max(1))
     }
 
-    pub fn take(&mut self, count: u64) -> Span {
-        self.rest.take(count)
+    /// Takes as many as that, or those up to the next that is done. None if there are none.
+    pub fn take(&mut self, count: u64) -> Option<Span> {
+        let first = self.gaps.front_mut()?;
+        let taken = first.take(count);
+        if first.count() == 0 {
+            self.gaps.pop_front();
+        }
+        Some(taken)
     }
 }
 
@@ -218,8 +237,20 @@ mod tests {
     const SLOW: Key = Id([2; 32]);
 
     #[test]
+    fn what_is_done_of_a_range_is_not_given() {
+        let span = |from, to| Span { from, to };
+        let mut slicer = Slicer::new(span(0, 100), &[span(0, 10), span(10, 20), span(50, 60)]);
+        assert_eq!(slicer.rest(), 70);
+        assert_eq!(slicer.take(25), Some(span(20, 45)));
+        assert_eq!(slicer.take(25), Some(span(45, 50)));
+        assert_eq!(slicer.take(u64::MAX), Some(span(60, 100)));
+        assert_eq!((slicer.take(1), slicer.rest()), (None, 0));
+        assert_eq!(Slicer::new(span(5, 9), &[span(5, 9)]).rest(), 0);
+    }
+
+    #[test]
     fn nobody_takes_much_until_the_others_are_known() {
-        let mut slicer = Slicer::new(Span { from: 0, to: 1 << 30 });
+        let mut slicer = Slicer::new(Span { from: 0, to: 1 << 30 }, &[]);
         for count in [1, 64, 4096, 1 << 18] {
             slicer.note(SLOW, count, count as f64 / 1e8);
         }
@@ -248,7 +279,7 @@ mod tests {
     /// Two machines do a range, each with its speed and what it takes to start.
     /// Returns the seconds, those that each one worked, and the pieces.
     fn race(count: u64, machines: [(Key, f64, f64); 2]) -> (f64, [f64; 2], usize) {
-        let mut slicer = Slicer::new(Span { from: 0, to: count });
+        let mut slicer = Slicer::new(Span { from: 0, to: count }, &[]);
         let (mut clock, mut worked, mut pieces) = ([0.0f64; 2], [0.0f64; 2], 0);
         let mut hand: [Option<(u64, f64)>; 2] = [None; 2];
         let mut done = 0;
@@ -261,8 +292,7 @@ mod tests {
             }
             let busy = |other: usize| hand[other].is_some();
             let all = machines.iter().enumerate().map(|(other, one)| (one.0, 1, busy(other)));
-            let given =
-                slicer.count(&key, slicer.rest.count(), all).filter(|_| slicer.rest.count() > 0);
+            let given = slicer.count(&key, slicer.rest(), all).filter(|_| slicer.rest() > 0);
             let Some(given) = given else {
                 if clock[1 - at].is_infinite() {
                     assert_eq!(done, count);
@@ -272,7 +302,7 @@ mod tests {
                 clock[at] = f64::INFINITY;
                 continue;
             };
-            let given = slicer.take(given).count();
+            let given = slicer.take(given).map_or(0, |span| span.count());
             let seconds = start + given as f64 / speed;
             (hand[at], pieces) = (Some((given, seconds)), pieces + 1);
             clock[at] += seconds;
@@ -302,7 +332,7 @@ mod tests {
 
     #[test]
     fn two_that_are_slow_to_start_do_not_wait_for_each_other() {
-        let mut slicer = Slicer::new(Span { from: 0, to: 1000 });
+        let mut slicer = Slicer::new(Span { from: 0, to: 1000 }, &[]);
         for key in [FAST, SLOW] {
             slicer.note(key, 1, 0.5);
             slicer.note(key, 100_000, 1.5);

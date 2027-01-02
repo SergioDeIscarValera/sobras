@@ -1,7 +1,7 @@
 //! Sends a job to the pool, and brings back what it makes.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
 use std::io::{Error, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,6 +14,7 @@ use crate::items::Items;
 use crate::join::{Join, Total};
 use crate::line::{Line, surprise};
 use crate::protocol::{Finished, Job, Outcome, Part, Printed, Program, Reply, Request, Said};
+use crate::record::{self, Record};
 use crate::span::Span;
 use crate::store::{Blob, Named, blob_of, inside, receive, walk};
 
@@ -33,6 +34,8 @@ pub struct Order {
     /// One more file, with its name and what is in it.
     pub script: Option<(&'static str, &'static str)>,
     pub to: PathBuf,
+    /// Where to keep what is done until all of it is.
+    pub keep: Option<PathBuf>,
     pub threads: Option<usize>,
     /// Whether to see what the pieces use, and do as many at once as fit.
     pub measured: bool,
@@ -192,6 +195,9 @@ struct Desk<'a> {
     line: &'a Line,
     to: PathBuf,
     items: Items,
+    record: Option<Record>,
+    /// The places of the pieces that were done before.
+    before: HashSet<u64>,
     total: Option<Total>,
     names: HashSet<String>,
     taken: usize,
@@ -224,14 +230,30 @@ impl Desk<'_> {
                 targets.push(inside(&self.to, &name)?);
             }
         }
-        let bring = || {
-            self.line.get(&blobs, |position, bytes| {
-                let target = &targets[position];
-                if let Some(folder) = target.parent() {
-                    fs::create_dir_all(folder)?;
+        for folder in targets.iter().filter_map(|target| target.parent()) {
+            fs::create_dir_all(folder)?;
+        }
+        let (mut far, mut places) = (Vec::new(), Vec::new());
+        for (blob, target) in blobs.into_iter().zip(&targets) {
+            let part = target.with_added_extension("part");
+            match self.record.as_ref().and_then(|record| record.has(blob)) {
+                Some(here) => {
+                    let _ = fs::remove_file(&part);
+                    record::put(&here, &part)?;
+                    fs::rename(&part, target)?;
+                    // If it was there already, both names were the same file, and stay.
+                    let _ = fs::remove_file(part);
                 }
-                let part = target.with_added_extension("part");
-                receive(&part, blobs[position], |to| bytes(to))?;
+                None => {
+                    far.push(blob);
+                    places.push((part, target));
+                }
+            }
+        }
+        let bring = || {
+            self.line.get(&far, |position, bytes| {
+                let (part, target) = &places[position];
+                receive(part, far[position], |to| bytes(to))?;
                 Ok(fs::rename(part, target)?)
             })
         };
@@ -241,9 +263,17 @@ impl Desk<'_> {
     fn print(&self, printed: &Printed, to: &mut dyn Write) -> Result<()> {
         match printed {
             Printed::Text(text) => to.write_all(text.as_bytes())?,
-            Printed::Stored(blob) => copy(self.line, blob, to)?,
+            Printed::Stored(blob) => self.copy(blob, to)?,
         }
         Ok(to.flush()?)
+    }
+
+    fn copy(&self, blob: &Blob, to: &mut dyn Write) -> Result<()> {
+        match self.record.as_ref().and_then(|record| record.has(blob)) {
+            Some(here) => std::io::copy(&mut File::open(here)?, to).map(drop)?,
+            None => copy(self.line, blob, to)?,
+        }
+        Ok(())
     }
 
     fn take(&mut self, finished: &Finished) -> Result<()> {
@@ -257,7 +287,8 @@ impl Desk<'_> {
             None => item,
         };
         let name = if item.is_empty() { "it".into() } else { format!("piece {item}") };
-        self.taken += 1;
+        let before = self.before.contains(&finished.place().from);
+        self.taken += usize::from(!before);
         self.again += finished.tries.saturating_sub(1);
         if let Some(checked) = &finished.checked {
             let count = if checked.by.is_some() { &mut self.checked } else { &mut self.unchecked };
@@ -270,24 +301,22 @@ impl Desk<'_> {
         match &finished.result {
             Ok(Outcome::Ended { code, output, errors, seconds, .. }) => {
                 let host = finished.host.clone().unwrap_or_default();
-                let share = self.hosts.entry(host.clone()).or_default();
-                *share = (share.0 + 1, share.1 + seconds);
-                if *code == 0
-                    && let Some(total) = &mut self.total
-                {
-                    let text = match output {
-                        Printed::Text(text) => text.clone(),
-                        Printed::Stored(blob) => {
-                            let mut bytes = Vec::new();
-                            copy(self.line, blob, &mut bytes)?;
-                            String::from_utf8(bytes)?
-                        }
-                    };
-                    total.add(&text).map_err(|error| format!("{name}, on {host}: {error}"))?;
+                if !before {
+                    let share = self.hosts.entry(host.clone()).or_default();
+                    *share = (share.0 + 1, share.1 + seconds);
+                }
+                if *code == 0 && self.total.is_some() {
+                    let mut bytes = Vec::new();
+                    self.print(output, &mut bytes)?;
+                    let text = String::from_utf8(bytes)?;
+                    let added = self.total.as_mut().map_or(Ok(()), |total| total.add(&text));
+                    added.map_err(|error| format!("{name}, on {host}: {error}"))?;
                 } else {
                     self.print(output, &mut std::io::stdout().lock())?;
                 }
-                self.print(errors, &mut std::io::stderr().lock())?;
+                if !before {
+                    self.print(errors, &mut std::io::stderr().lock())?;
+                }
                 if *code != 0 {
                     self.failed += 1;
                     let tries = finished.tries;
@@ -306,18 +335,28 @@ impl Desk<'_> {
 
 /// Sends the files of a job and then the job. Returns its number and its items.
 pub fn send(line: &Line, order: Order) -> Result<(u64, Items)> {
-    let inputs = gather(&order.inputs)?;
-    line.put_missing(inputs.iter().map(|(file, path)| (&file.blob, path.as_path())))?;
-    let mut inputs: Vec<Named> = inputs.into_iter().map(|(file, _)| file).collect();
+    let (job, files) = prepare(order)?;
+    submit(line, job, &files)
+}
+
+/// What an order needs here to become a job.
+struct Files {
+    /// As many as the first inputs of the job.
+    paths: Vec<PathBuf>,
+    script: Option<&'static str>,
+}
+
+fn prepare(order: Order) -> Result<(Job, Files)> {
+    let (mut inputs, paths): (Vec<Named>, _) = gather(&order.inputs)?.into_iter().unzip();
     if let Some((name, text)) = order.script {
-        let blob = Blob::of(text.as_bytes());
-        line.put_text(&blob, text)?;
-        inputs.push(Named { name: name.into(), blob });
+        inputs.push(Named { name: name.into(), blob: Blob::of(text.as_bytes()) });
     }
+    let files = Files { paths, script: order.script.map(|(_, text)| text) };
     let job = Job {
         command: order.command,
         items: order.items,
         split: order.split,
+        done: Vec::new(),
         inputs,
         threads: order.threads,
         measured: order.measured,
@@ -334,6 +373,15 @@ pub fn send(line: &Line, order: Order) -> Result<(u64, Items)> {
         lanes: order.lanes,
         open: order.open,
     };
+    Ok((job, files))
+}
+
+fn submit(line: &Line, job: Job, files: &Files) -> Result<(u64, Items)> {
+    let inputs = job.inputs.iter().map(|file| &file.blob);
+    line.put_missing(inputs.zip(files.paths.iter().map(PathBuf::as_path)))?;
+    if let (Some(text), Some(file)) = (files.script, job.inputs.last()) {
+        line.put_text(&file.blob, text)?;
+    }
     let request = Request::Submit(Box::new(job));
     let Reply::Job(number) = line.ask(&request)? else { return Err(surprise()) };
     let Request::Submit(job) = request else { unreachable!("it was made above") };
@@ -360,21 +408,50 @@ pub fn run(line: Arc<Line>, order: Order) -> Result<bool> {
     let (split, join) = (order.split, order.join);
     // Of a range it is told how many numbers are done, because nobody knows the pieces.
     let total = split.map_or(order.items.len() as u64, |split| split.count());
-    let (number, items) = send(&line, order)?;
+    let keep = order.keep.clone();
+    let (mut job, files) = prepare(order)?;
+    let (record, done) = match keep {
+        Some(folder) => {
+            let (record, done) = Record::open(&folder, &mut job)?;
+            (Some(record), done)
+        }
+        None => (None, Vec::new()),
+    };
+    let before: HashSet<u64> = done.iter().map(|finished| finished.place().from).collect();
+    let known: u64 = done.iter().map(|finished| finished.place().count()).sum();
+    if known > 0 {
+        eprintln!("{known} of {total} were done before");
+    }
+    // The place among all the items of each one that is missing.
+    let places = 0..if split.is_some() { 0 } else { job.items.len() };
+    let places: Vec<usize> = places.filter(|index| !before.contains(&(*index as u64))).collect();
+    let missing = places.iter().map(|index| job.items.get(*index)).collect();
+    let items = std::mem::replace(&mut job.items, missing);
 
     let (sender, news) = channel();
-    let follower = line.clone();
-    thread::spawn(move || {
-        if let Err(error) = follow(&follower, number, &sender) {
-            // If nobody listens any more, there is nobody to tell.
-            let _ = sender.send(News::Broken(error));
-        }
-    });
+    sender.send(News::Finished(done))?;
+    let number = if known < total {
+        let (number, _) = submit(&line, job, &files)?;
+        let follower = line.clone();
+        thread::spawn(move || {
+            if let Err(error) = follow(&follower, number, &sender) {
+                // If nobody listens any more, there is nobody to tell.
+                let _ = sender.send(News::Broken(error));
+            }
+        });
+        Some(number)
+    } else {
+        drop(sender);
+        None
+    };
+    let cancel = || number.map_or(Ok(Reply::Ok), |number| line.ask(&Request::Cancel(number)));
 
     let mut desk = Desk {
         line: &line,
         to,
         items,
+        record,
+        before,
         total: join.map(Total::new),
         names: HashSet::new(),
         taken: 0,
@@ -389,9 +466,20 @@ pub fn run(line: Arc<Line>, order: Order) -> Result<bool> {
     // What is printed comes in the order of the items, not in that of the machines.
     let first = split.map_or(0, |split| split.from);
     let (mut early, mut next, mut idle) = (BTreeMap::new(), first, false);
+    let mut started = false;
     for news in news {
         match news {
-            News::Finished(finished) => {
+            News::Finished(mut finished) => {
+                // Those of before are first, and have their place.
+                if std::mem::replace(&mut started, true) {
+                    for finished in &mut finished {
+                        let place = places.get(finished.index);
+                        finished.index = place.copied().unwrap_or(finished.index);
+                    }
+                    if let Some(record) = &mut desk.record {
+                        record.note(&line, &desk.items, &finished)?;
+                    }
+                }
                 early
                     .extend(finished.into_iter().map(|finished| (finished.place().from, finished)));
                 loop {
@@ -411,7 +499,7 @@ pub fn run(line: Arc<Line>, order: Order) -> Result<bool> {
                     }
                     batch.iter().try_for_each(|finished| desk.take(finished))?;
                     if split.is_some() && desk.failed > 0 {
-                        line.ask(&Request::Cancel(number))?;
+                        cancel()?;
                         return Err("a piece of the range failed, so there is no result".into());
                     }
                 }
@@ -420,6 +508,7 @@ pub fn run(line: Arc<Line>, order: Order) -> Result<bool> {
             News::Lines(lines) => {
                 for Said { index, host, line } in lines {
                     let clean = if terminal { "\r\x1b[K" } else { "" };
+                    let index = places.get(index).copied().unwrap_or(index);
                     eprintln!("{clean}{host}, piece {}: {line}", index + 1);
                 }
             }
@@ -440,12 +529,17 @@ pub fn run(line: Arc<Line>, order: Order) -> Result<bool> {
             News::Broken(error) => return Err(error),
         }
     }
-    line.ask(&Request::Cancel(number))?;
+    cancel()?;
     if let Some(total) = &desk.total {
         print!("{total}");
     }
+    if desk.failed == 0
+        && let Some(record) = desk.record.take()
+    {
+        record.end()?;
+    }
     if total > 1 {
-        summary(&desk, split, start.elapsed().as_secs_f64());
+        summary(&desk, split.map(|_| total - known), start.elapsed().as_secs_f64());
     }
     for (host, count) in &desk.wrong {
         eprintln!("{host} was wrong in {count} of the pieces that another machine did too.");
@@ -454,10 +548,10 @@ pub fn run(line: Arc<Line>, order: Order) -> Result<bool> {
     Ok(desk.failed == 0 && desk.wrong.is_empty())
 }
 
-fn summary(desk: &Desk, split: Option<Span>, seconds: f64) {
+fn summary(desk: &Desk, numbers: Option<u64>, seconds: f64) {
     let total = desk.taken;
-    if let Some(split) = split {
-        let count = split.count() as f64;
+    if let Some(numbers) = numbers {
+        let count = numbers as f64;
         eprintln!("{count:.4e} numbers, {:.3e} a second", count / seconds);
     }
     let work: f64 = desk.hosts.values().map(|(_, seconds)| seconds).sum();

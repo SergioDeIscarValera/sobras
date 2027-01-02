@@ -44,6 +44,7 @@ pub struct Search {
     pub join: Join,
     pub hosts: Vec<String>,
     pub retries: u32,
+    pub keep: Option<PathBuf>,
     pub check: f64,
 }
 
@@ -75,6 +76,7 @@ pub fn run(line: Arc<Line>, search: Search) -> Result<bool> {
         warm: true,
         pairs: false,
         retries: search.retries,
+        keep: search.keep,
         check: search.check,
         env: Vec::new(),
         skip: Vec::new(),

@@ -9,7 +9,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/) and the versi
 - Each machine sees the threads and the memory that the pieces of a job use, and does as many at once as fit. If memory runs out it stops some, and they are done again later. `--threads` says it by hand, and `--alone` asks for one at a time.
 - What travels between machines is packed with zstd, chunk by chunk, if that makes it smaller.
 - Machines give each other the parts of a large file, instead of all asking the coordinator for all of it.
-- A large file reaches a machine that is far by several connections at once.
+- A large file reaches a machine that is far by several connections at once. If its job ends half way, the next one that wants it goes on from there.
+- Each machine keeps files of past jobs in a fourth of its free disk, from 10 to 200 GB, and `sobras join --room` says another limit.
 - `sobras render` renders the frames of a Blender scene on every machine that has the same version, each with its graphics card if it has one. Blender opens the scene once on each. It stops if a file is missing or a simulation is not baked. `--video` puts the images together at the end. A machine with a graphics card does two frames at once if it measures that it is faster.
 - `sobras run --split 1..1e12` shares out a range of numbers in pieces that fit what each machine does in a few seconds, and `--join sum`, `min` or `max` puts together what they print.
 - `--on` runs or renders only on the machines that it names.
@@ -24,7 +25,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/) and the versi
 - `sobras run --checkpoint 'checkpoint-*'` sends what a long piece leaves while it works, and if its machine goes away another one goes on from there. If the checkpoints say how much is done, the last pieces move between machines so that all end together.
 - `sobras run` and `sobras machines` tell what slows a graphics card of NVIDIA down without an error: little power, heat or a driver that does not answer. On Windows, the commands of the pool ask for the full speed of the processor.
 - `sobras run --team` runs each piece on another machine, all at once, and lets their programs call each other through the encrypted channel, without opening a port.
-- `sobras ask model.gguf questions.txt` answers many questions with a language model on every machine that has the llama.cpp server.
+- `sobras ask model.gguf questions.txt` answers many questions with a language model on every machine that has the llama.cpp server. One that has nothing left takes what a slower one would end later.
 - `sobras answer model.gguf` answers as the OpenAI API does, at one address, with the model open on every machine. The words come as the model gives them, for who asks for a stream, and the model stops with an answer if who asked for it leaves. With several models, each request says which one it wants, and a machine keeps open those that fit in its card together. A conversation goes back to the machine that has read it.
 - `sobras answer` opens a model that fits in no card with its layers over several machines, if that is faster than the best one alone, and says how fast it will be. If one goes away it looks for another, and a machine without room for it is left out.
 - A model for `sobras answer` may be a folder, with what lets it see or hear and its own options. The address takes images in the questions, writes what a sound says at `/v1/audio/transcriptions`, and says a text at `/v1/audio/speech`. Long sounds and long texts are shared out by parts.

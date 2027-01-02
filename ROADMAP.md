@@ -242,12 +242,18 @@ In its round to spend less, three cards, an RTX 4060, an RTX 3050 Ti and a GTX 1
 server burnt 10 cores to wait for the card, and now 1.5; and it filled the memory of a machine
 with what it had read, until it was stopped, and now it does not grow.
 
+With Qwen3 4B in 4 bits the three answered 2400 questions in 70.6 s, 34.0 a second, and 32.7 adding
+what each one does alone. Of a card of 4 GB the server left 1 GB free, and part of the model stayed
+out of it: with half of that it went from 3.5 to 12.5 answers a second. And a model that did not
+finish arriving before its job ended was brought from the beginning in the next one, so the
+fastest card answered nothing in two jobs. Now the next job goes on from where it was.
+
 What is left is to know it better. A GTX 1660 Ti gives 1124 tokens a second in the
 benchmark of llama.cpp, and from 590 to 700 in its server. The benchmark does not count the
 questions that come in, which cost as much as what is written. And this card works by blocks of
 64: to write 16 words at once takes 58 ms, and 64 take 57. The options of the server that were
 tried changed nothing: the ways to choose a word, the size of the batch and the cache.
-It also has to be measured with a larger model, long questions, and a burst over the network.
+It also has to be measured with long questions, and a burst over the network.
 Each other kind is measured on its own, against what each machine does alone, and then all of
 them at once: a card that makes an image must not leave without an answer whoever chats.
 
@@ -274,8 +280,8 @@ its builds for Linux.
       model fits in any card: the two were told that theirs was smaller and their memory slower.
       With one of 10.5 GB that fits in none, over cards of 8 and 4 GB at 3 ms, the two wrote
       10.3 tokens a second and the best alone 8.3: 24 % more, when it expected 22 %. With eight
-      questions at once they were even, 18.6 and 20.1. It pays more when the cards hold all of
-      it, which is not measured yet. A small model that guesses ahead made it slower, 5.5: it
+      questions at once they were even, 18.6 and 20.1. With less of each card left free they wrote
+      14.8, when it expected 12.4, and 32.6 with eight at once. A small model that guesses ahead made it slower, 5.5: it
       was right one time of five
 - [x] The same address as milestone 5. When what lent a card was killed it was seen in 3 s,
       and the model opened again by itself

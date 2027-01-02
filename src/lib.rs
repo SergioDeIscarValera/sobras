@@ -24,6 +24,7 @@ pub mod protocol;
 pub mod render;
 pub mod report;
 pub mod share;
+mod sound;
 pub mod span;
 pub mod store;
 pub mod submit;

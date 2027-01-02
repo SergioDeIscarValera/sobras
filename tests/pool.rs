@@ -408,6 +408,26 @@ fn join_with_a_model(pool: &mut Pool, machine: &str) -> (Arc<AtomicU32>, PathBuf
                 }
                 let mut body = vec![0; size];
                 from.read_exact(&mut body).unwrap();
+                let said: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                if said["voice"] == "both" {
+                    // Each byte of the text is a sample.
+                    let samples: Vec<u8> = said["input"]
+                        .as_str()
+                        .unwrap()
+                        .bytes()
+                        .flat_map(|byte| [byte, 1])
+                        .collect();
+                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\n\r\n").unwrap();
+                    return socket.write_all(&wav(&samples)).unwrap();
+                }
+                if body.windows(8).any(|name| name == b"part.wav") {
+                    // The first samples of the part say which one it is.
+                    let data = body.windows(4).position(|name| name == b"WAVE").unwrap();
+                    let answer =
+                        serde_json::json!({ "text": format!(" part {}", body[data + 36]) });
+                    write!(socket, "HTTP/1.1 200 OK\r\n\r\n{answer}").unwrap();
+                    return;
+                }
                 if heads.starts_with("POST /v1/audio/") {
                     // Bytes that are not a text, and then the ones that came.
                     write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\n\r\n").unwrap();
@@ -627,6 +647,23 @@ fn answers_as_the_openai_api_at_one_address() {
     nothing_is_left(&work);
 }
 
+/// A sound of 1000 samples a second.
+#[cfg(unix)]
+fn wav(samples: &[u8]) -> Vec<u8> {
+    let numbers = |all: &[u32]| all.iter().flat_map(|one| one.to_le_bytes()).collect::<Vec<_>>();
+    let size = samples.len() as u32;
+    [
+        &b"RIFF"[..],
+        &numbers(&[36 + size]),
+        b"WAVEfmt ",
+        &numbers(&[16, 1 | 1 << 16, 1000, 2000, 2 | 16 << 16]),
+        b"data",
+        &numbers(&[size]),
+        samples,
+    ]
+    .concat()
+}
+
 /// The model is a folder, and speech and sound go as they are, without being a text.
 #[cfg(unix)]
 #[test]
@@ -687,6 +724,19 @@ fn speaks_hears_and_paints_at_one_address() {
     };
     assert_eq!(code(form, &asked), "400");
     assert_eq!(code(&format!("{form}\r\nOrigin: http://elsewhere"), &whole), "403");
+    // A long sound goes by parts, and so does a long text.
+    let moment = |second: usize| if second % 30 == 29 { [0, 0] } else { [second as u8 + 1, 50] };
+    let long: Vec<u8> = (0..90_000).flat_map(|at| moment(at / 1000)).collect();
+    let model = field("model", b"voice-1.5");
+    let long = [&model[..], &field("file", &wav(&long)), b"--XX--\r\n"].concat();
+    let (heads, heard) = ask("/v1/audio/transcriptions", form, &long);
+    assert!(heads.starts_with("HTTP/1.1 200"), "{heads}");
+    assert_eq!(text(&heard), r#"{"text":"part 1 part 0 part 0"}"#);
+    let long = "Nobody waits for the slow one. ".repeat(30);
+    let say = serde_json::json!({ "model": "voice-1.5", "voice": "both", "input": long });
+    let (_, sound) = ask("/v1/audio/speech", json, say.to_string().as_bytes());
+    let samples: Vec<u8> = long.trim_end().bytes().flat_map(|byte| [byte, 1]).collect();
+    assert!(sound.starts_with(&wav(&samples)[..4]) && sound[44..].starts_with(&samples));
     let streamed = [field("stream", b"true"), whole].concat();
     assert_eq!(code(form, &streamed), "400");
 }

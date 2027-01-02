@@ -26,7 +26,7 @@ done without the machines of the pool, so that their time goes to measure.
 
 | | Without them | With them |
 |---|---|---|
-| 5. Many requests | Images and sound, in and out | The round to spend less, a burst over the network, and every kind at once |
+| 5. Many requests | Done | The round to spend less, a burst over the network, and every kind at once |
 | 4. Training | Steps, checkpoints, care of the card | A whole distillation through the pool |
 | 6. Large models | The encrypted channel, the plan of layers, two agents on one machine | Tokens per second, by cable and by wifi, and a large model of each kind |
 | **v0.1.0** | The first release, with all of the above | Installed from nothing on each system |
@@ -213,9 +213,10 @@ One address, compatible with the OpenAI API, in front of every machine.
 - [ ] Every kind of model at the same address, each asked as in the OpenAI API and tested with
       real ones. llama.cpp already does all but the last:
   - [x] Questions about an image
-  - [ ] Sound into text. Done for what fits in one question. A long one is cut where there is silence, and shared out: an hour of
-        sound is small and takes long
-  - [ ] Text into speech. Done, and a long one is still to be shared out by sentences
+  - [x] Sound into text. A long one is cut where there is silence, and shared out. In one
+        machine, 9 and a half minutes took 25 s, with 1 % of the words wrong. The engine alone
+        had not ended in 60 s with the whole of it
+  - [x] Text into speech. A long one is shared out by sentences
   - [x] Text into images, and changes to an image, with stable-diffusion.cpp. In one machine,
         94 % of the images a second that its server makes when it is asked by hand
 

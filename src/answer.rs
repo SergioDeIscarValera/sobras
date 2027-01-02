@@ -17,6 +17,7 @@ use crate::form::{self, Field};
 use crate::line::{Line, surprise};
 use crate::model::{self, Asked, CHAT, Engine, HELLO, IMAGE, Questions, SPEECH, WORDS};
 use crate::protocol::{Outcome, Part, Printed, Reply, Request};
+use crate::sound::{self, Sound};
 use crate::submit::{self, News};
 use crate::trail::Trail;
 
@@ -26,6 +27,10 @@ const QUIET: Duration = Duration::from_secs(60);
 const LOOK: Duration = Duration::from_millis(250);
 const LARGEST_HEAD: u64 = 64 * 1024;
 const LARGEST_BODY: usize = 16 << 20;
+/// The same for a sound, which is cut before it goes to a machine.
+const LARGEST_SOUND: usize = 256 << 20;
+/// A sound that is not WAV and is under this is short, whatever it is.
+const SHORT: usize = 256 << 10;
 /// Of what was asked at once, the most that travels in a message. The one that passes it
 /// goes too, and both fit in what a message may be.
 const LARGEST_LOAD: usize = 16 << 20;
@@ -352,7 +357,11 @@ impl Desk {
         socket.set_write_timeout(Some(QUIET))?;
         socket.set_nodelay(true)?;
         let (mut from, mut to) = (BufReader::new(socket.try_clone()?), socket);
-        while let Some(call) = hear(&mut from, &mut to)? {
+        while let Some(call) = hear(&mut from, &mut to, &|path, heads| {
+            // Only who may ask can fill the memory.
+            let sound = path == HEARD && self.knows(heads);
+            if sound { LARGEST_SOUND } else { LARGEST_BODY }
+        })? {
             let stays = call.heads.get("connection").is_none_or(|how| *how != "close");
             let Reached { code, body, file, host } = match self.reply(&call, &to)? {
                 Said::All(reached) => reached,
@@ -380,11 +389,16 @@ impl Desk {
         Ok(())
     }
 
+    /// Whether a request has the key, if one is needed.
+    fn knows(&self, heads: &HashMap<String, String>) -> bool {
+        let given = heads.get("authorization").and_then(|text| text.strip_prefix("Bearer "));
+        self.key.as_ref().is_none_or(|key| given.is_some_and(|given| is_same(key, given)))
+    }
+
     fn reply(&self, call: &Call, caller: &TcpStream) -> Result<Said> {
         let refuse = |code, why| Ok(Said::All(Reached::failed(code, why)));
         let tell = |body| Ok(Said::All(Reached::here(200, body)));
-        let given = call.heads.get("authorization").and_then(|text| text.strip_prefix("Bearer "));
-        if self.key.as_ref().is_some_and(|key| !given.is_some_and(|given| is_same(key, given))) {
+        if !self.knows(&call.heads) {
             return refuse(401, "the key is not the one of this address");
         }
         let path = call.path.split('?').next().unwrap_or_default();
@@ -407,6 +421,11 @@ impl Desk {
                 let Some(model) = self.model(body["model"].as_str()) else {
                     return refuse(404, NO_MODEL);
                 };
+                if path == SPEECH
+                    && let Some(reached) = model.speak(&body, caller)?
+                {
+                    return Ok(Said::All(reached));
+                }
                 let (trail, stream) = (Trail::of(&body), body["stream"] == true);
                 let usage = body["stream_options"]["include_usage"] == true;
                 let asked = Asked { path: path.into(), body, file: None };
@@ -434,6 +453,14 @@ impl Desk {
                 let Some(model) = self.model(field("model")) else {
                     return refuse(404, NO_MODEL);
                 };
+                if path == HEARD
+                    && let Some(reached) = model.listen(&fields, caller)?
+                {
+                    return Ok(Said::All(reached));
+                }
+                if call.body.len() > LARGEST_BODY {
+                    return refuse(413, "it is too large, and could not be cut: send a WAV");
+                }
                 let file = Some((kind.to_owned(), form::pack(&call.body)));
                 let asked = Asked { path: path.into(), body: Value::Null, file };
                 let heard = model.ask(&asked, Trail::default(), caller.try_clone()?)?;
@@ -463,6 +490,98 @@ impl Model {
         let place = Place::default();
         let _ = self.asks.send(Ask::Item { item, trail, to, place: place.clone() });
         Ok(Hearing { heard, place, asks: self.asks.clone(), caller, whole: false })
+    }
+
+    /// Asks all the parts of something, and waits for them. Returns one that failed, if any.
+    fn ask_all(
+        &self,
+        parts: Vec<Asked>,
+        caller: &TcpStream,
+    ) -> Result<std::result::Result<Vec<Reached>, Reached>> {
+        let ask = |asked| self.ask(&asked, Trail::default(), caller.try_clone()?);
+        let heard = parts.into_iter().map(ask).collect::<Result<Vec<_>>>()?;
+        let good = |reached: Reached| if reached.code == 200 { Ok(reached) } else { Err(reached) };
+        // The others are left if one fails, or if the caller is gone.
+        Ok(heard.into_iter().map(|heard| good(whole(heard))).collect())
+    }
+
+    /// Writes what a long sound says, by parts. None if it has to go as it is.
+    fn listen(&self, fields: &[Field], caller: &TcpStream) -> Result<Option<Reached>> {
+        let field = |name| fields.iter().find(|field| field.name == name).map(|field| field.value);
+        let (Some(file), form) = (field("file"), field("response_format")) else {
+            return Ok(None);
+        };
+        // The others say when each thing was said, from the start of its part.
+        let plain = form == Some(b"text");
+        if !plain && form.is_some_and(|form| form != b"json") {
+            return Ok(None);
+        }
+        let made = if Sound::read(file).is_none() && file.len() > SHORT {
+            // If it cannot be read here, maybe the model knows how.
+            sound::convert(file).ok()
+        } else {
+            None
+        };
+        let Some(sound) = Sound::read(made.as_deref().unwrap_or(file)) else { return Ok(None) };
+        let parts = sound.cut();
+        if parts.len() == 1 && file.len() <= LARGEST_BODY {
+            return Ok(None);
+        }
+        let others =
+            fields.iter().filter(|field| !["file", "response_format"].contains(&&*field.name));
+        let others: Vec<_> = others.map(|field| (field.name.clone(), field.value)).collect();
+        let asked = parts.iter().filter(|part| !part.is_silent()).map(|part| {
+            let wav = part.write();
+            let all = others.iter().cloned().chain([("file".into(), &wav[..])]);
+            let all: Vec<_> = all.map(|(name, value)| Field { name, value }).collect();
+            let (kind, body) = form::write(&all);
+            Asked { path: HEARD.into(), body: Value::Null, file: Some((kind, form::pack(&body))) }
+        });
+        let all = match self.ask_all(asked.collect(), caller)? {
+            Ok(all) => all,
+            Err(failed) => return Ok(Some(failed)),
+        };
+        let texts = all.iter().filter_map(|one| one.body["text"].as_str()).map(str::trim);
+        let text = texts.filter(|text| !text.is_empty()).collect::<Vec<_>>().join(" ");
+        let host = all.into_iter().find_map(|one| one.host);
+        let (body, file) = match plain {
+            true => (Value::Null, Some(("text/plain; charset=utf-8".into(), text.into_bytes()))),
+            false => (json!({ "text": text }), None),
+        };
+        Ok(Some(Reached { code: 200, body, file, host }))
+    }
+
+    /// Says a long text, by parts. None if it has to go as it is.
+    fn speak(&self, body: &Value, caller: &TcpStream) -> Result<Option<Reached>> {
+        // If nobody says which voice, each part could have another one.
+        let voice = !body["voice"].is_null() || !body["speaker_ref_b64"].is_null();
+        let wav = body["response_format"].as_str().is_none_or(|form| form == "wav");
+        let parts = body["input"].as_str().map_or(Vec::new(), sound::sentences);
+        if !voice || !wav || parts.len() < 2 {
+            return Ok(None);
+        }
+        let asked = parts.iter().map(|part| {
+            let mut body = body.clone();
+            body["input"] = (*part).into();
+            // It is put together once it has ended.
+            body.as_object_mut().map(|body| body.remove("stream_format"));
+            Asked { path: SPEECH.into(), body, file: None }
+        });
+        let all = match self.ask_all(asked.collect(), caller)? {
+            Ok(all) => all,
+            Err(failed) => return Ok(Some(failed)),
+        };
+        let host = all.iter().find_map(|one| one.host.clone());
+        let files: Vec<_> = all.into_iter().filter_map(|one| Some(one.file?.1)).collect();
+        let Some(whole) = sound::join(&files) else {
+            return Ok(Some(Reached::failed(502, "the parts of the speech are not alike")));
+        };
+        Ok(Some(Reached {
+            code: 200,
+            body: Value::Null,
+            file: Some(("audio/wav".into(), whole)),
+            host,
+        }))
     }
 }
 
@@ -568,7 +687,11 @@ fn is_same(one: &str, other: &str) -> bool {
 }
 
 /// Reads a request, or None if there are no more.
-fn hear(from: &mut impl BufRead, to: &mut impl Write) -> Result<Option<Call>> {
+fn hear(
+    from: &mut impl BufRead,
+    to: &mut impl Write,
+    largest: &dyn Fn(&str, &HashMap<String, String>) -> usize,
+) -> Result<Option<Call>> {
     let mut head = from.by_ref().take(LARGEST_HEAD);
     let (mut line, mut heads) = (String::new(), HashMap::new());
     if head.read_line(&mut line)? == 0 {
@@ -591,7 +714,7 @@ fn hear(from: &mut impl BufRead, to: &mut impl Write) -> Result<Option<Call>> {
         return Err("it does not say how long it is".into());
     }
     let size = heads.get("content-length").map_or(Ok(0), |size| size.parse::<usize>())?;
-    if size > LARGEST_BODY {
+    if size > largest(&path, &heads) {
         write!(to, "HTTP/1.1 413 Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
         return Err("the request is too large".into());
     }

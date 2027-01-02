@@ -19,6 +19,20 @@ After each milestone comes a round only to spend less: time, processor, memory
 and messages, measured before and after with `tools/measure_pool.py`. The next
 milestone waits for it.
 
+## What comes next
+
+In this order. The numbers of the milestones are only their names. Much of each one can be
+done without the machines of the pool, so that their time goes to measure.
+
+| | Without them | With them |
+|---|---|---|
+| 5. Many requests | Several models at one address, conversations that go back to their machine | The round to spend less, and a burst over the network |
+| 4. Training | Steps, checkpoints, care of the card | A whole distillation through the pool |
+| 6. Large models | The encrypted channel, the plan of layers, two agents on one machine | Tokens per second, by cable and by wifi |
+| **v0.1.0** | The first release, with all of the above | Installed from nothing on each system |
+| 7. Agents | Jobs that go on alone, the MCP server | An agent that uses the pool for a real job |
+| 8. For other people | Installers, the panel | Somebody else's machines |
+
 ## Design
 
 - **One binary, `sobras`.** The same file is agent, coordinator and command line.
@@ -147,7 +161,15 @@ same one with several seeds. Their weights never cross the network while they le
 - [x] Each machine says where its own Python is, and jobs ask for it by name
 - [x] Each run with its own options, and only the files that are wanted come back
 - [x] See how a long run goes before it ends
-- [ ] A run that is cut goes on from its last checkpoint, on any machine
+- [ ] Jobs made of steps that depend on each other, written in one file: make the data, label
+      it, train, join, judge. A step that is done is not done again
+- [ ] A run that is cut goes on from its last checkpoint, on any machine. By hand, a cut lost
+      up to 145 minutes. With that, the last runs also move to the machines that end first,
+      and none waits for the slowest
+- [ ] What slows a machine and gives no error is seen and said. By hand these cost the most:
+      a small charger, that left a card at a third of its speed; Windows, that put the work
+      on a slow core or the laptop to sleep; and a driver that was updated on its own, and
+      stopped a card for 2 hours and 40 minutes. A card that is too hot rests
 - [ ] Warn when runs to be compared go to cards that calculate in a different precision
 - [x] The rows of a dataset labelled by a large model on every machine. Two cards of
       different age and precision labelled 77.0 rows a second together, and 76.0 adding
@@ -159,8 +181,13 @@ same one with several seeds. Their weights never cross the network while they le
       loss of 0.710 against 0.675. It would take half the time and is worse, so it is
       not promised. Tried once, and with one setting
 
-**Closes when** the trainings of a real project, shared out, give the same quality as on
-the machine that did them alone, at 85 % efficiency.
+**Closes when** a real distillation goes from its data to the judged model with one order,
+with the quality it had by hand, at 90 % efficiency in its trainings, and nobody copies a
+file or watches a queue. By hand, on four laptops, seven trainings took 10 hours of card in
+2 hours and 55 minutes: 86 %. While a run cannot move from one machine to another, 87 % is
+the most that those seven allow, so the target needs the checkpoints. The same data and seed
+on two cards were right in 1720 and 1714 questions of 2387, a difference that proves
+nothing, but each variant is compared with a reference of its own machine.
 
 ### 5. AI, many requests
 
@@ -170,31 +197,55 @@ One address, compatible with the OpenAI API, in front of every machine.
 - [x] One address, which gives each request to the fastest machine that has room
 - [x] Batch jobs over thousands of prompts
 - [ ] Several models at one address, each request to a machine that has it in memory
+- [ ] A conversation goes back to the machine that has it in memory, unless another one
+      would end before
 - [x] Answers that come word by word
+- [ ] Sound into text with the same pool, cut where there is silence: an hour of sound is
+      small and takes long
 
 **Closes at** 80 % efficiency on a batch job. Reached: 97 % with three graphics cards, of
 NVIDIA and AMD, on Linux and Windows. They answered 1900 questions in 92.8 s, 20.5 a second,
-and 21.1 adding what each one does alone, with the time to open the model included.
+and 21.1 adding what each one does alone, with the time to open the model included. That was
+Qwen3 1.7B in 8 bits, chosen because it fits a card of 4 GB.
+
+What is left is its round to spend less. An older card gives 1042 tokens a second in the
+benchmark of llama.cpp and 492 in its server, and nobody knows yet where the rest goes.
+It also has to be measured with a larger model, long questions, and a burst over the network.
 
 ### 6. AI, models too large for one machine
 
-Layers of one model spread over several machines.
+Layers of one model spread over several machines, with the RPC of llama.cpp, which comes in
+its builds for Linux.
 
-- [ ] llama.cpp RPC inside the encrypted channel: upstream calls it fragile and
-      insecure, so it is never exposed to the network
+- [ ] That RPC inside the encrypted channel: upstream calls it a proof of concept, fragile
+      and insecure, so it listens only inside each machine
 - [ ] Layers placed by memory, speed and latency
-- [ ] Refuses, with the reason, when the network makes it pointless
+- [ ] The weights travel once. At 2 MB/s, 20 GB take almost three hours
+- [ ] Says before it starts how fast it will go, and refuses, with the reason, when one
+      machine alone would do better with what does not fit in its ordinary memory
+- [ ] The same address as milestone 5
 
-**Closes when** a model that fits on no single machine answers, with its
-tokens per second published. The gain is size, not speed. Wired machines only.
+**Closes when** a model of about 20 GB, that fits on no single card of the pool, answers
+faster than the best machine does alone with part of it in its ordinary memory. If it
+does not, that is published too, and the milestone closes as not worth it. The gain is
+size, not speed: each token crosses the network once for each machine, so 20 ms of distance
+are a ceiling of 50 tokens a second with one other machine, and less with more.
 
-### 7. Anything
+### 7. Agents
 
+After v0.1.0. Whoever sends the work may be a program, and may leave.
+
+- [ ] A job goes on without whoever sent it: see it, read it and stop it later, from any
+      machine that may send. Today it ends with the command that sent it
+- [ ] `sobras mcp`: any agent that speaks MCP sees the machines, sends work, follows it and
+      gets what it made. A long job gives back its number at once
+- [ ] An agent may do only what its owner wrote down: these programs, these folders, this
+      much time. Everything else asks first
+- [ ] What each job took, in time of each machine and in electricity where the card says it
 - [ ] Rust and Python libraries: `pool.map(function, data)`
-- [ ] Jobs made of steps that depend on each other
-- [ ] Containers, where the machine supports them
 
-**Closes when** a job nobody planned for runs without changing Sobras.
+**Closes when** an agent that was only told what it wants finds out what the pool has,
+uses it for a real job, and leaves nothing running.
 
 ### 8. For other people
 
@@ -203,3 +254,9 @@ tokens per second published. The gain is size, not speed. Wired machines only.
 - [ ] Documentation, and published benchmarks
 
 **Closes when** somebody else builds a pool with the documentation alone.
+
+### Not decided
+
+- `sobras search`: many candidates are tried for a little time each, the worst are left, and
+  the rest get more. For the options of a training, or the numbers of a simulation
+- Containers, where the machine supports them

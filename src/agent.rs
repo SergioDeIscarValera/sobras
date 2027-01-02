@@ -22,7 +22,7 @@ use crate::id::Hash;
 use crate::identity::Identity;
 use crate::limits;
 use crate::line::{Line, Pool, accepted, ask, is_network, surprise};
-use crate::link::{Links, Mate, Ring, Way};
+use crate::link::{Links, MOST_WAYS, Mate, NEAR, Reached, Ring, Way};
 use crate::need::{Gauge, Memory, Need, Spent, spare};
 use crate::pair::{self, Pair, Then};
 use crate::process::{self, Group};
@@ -70,11 +70,6 @@ const SMALL: u64 = 64 << 20;
 const PART_BACK: u64 = 4;
 /// How long a command that stays open may wait for its next piece.
 const WARMTH: Duration = Duration::from_secs(10);
-/// A large file comes by one connection for each of these microseconds that an answer takes,
-/// up to some. Each one may have only 64 KiB on its way where nobody tuned the network, and
-/// slows down alone when something is lost.
-const NEAR: u64 = 1_500;
-const MOST_WAYS: u64 = 12;
 /// Machines that may ask for parts of files at once.
 const MOST_CALLS: usize = 64;
 /// How often to ask a machine of a team that has not started, and for how long.
@@ -1208,7 +1203,9 @@ impl Agent {
                 // It says whether it is in time before anybody uses it.
                 let links = self.links(way.job);
                 channel.send(&links.is_some())?;
-                links.map_or(Ok(()), |links| links.receive(way, channel))
+                let Some(links) = links else { return Ok(()) };
+                let trip = Duration::from_micros(channel.receive()?);
+                links.receive(way, (channel, trip))
             }
         }
     }
@@ -1235,11 +1232,11 @@ impl Agent {
 
     /// Opens a way to a machine of a team, which may have not started yet. If a firewall
     /// does not let this one call, the other one does.
-    fn reach(&self, links: &Links, mate: &Mate, way: Way) -> Result<Channel> {
+    fn reach(&self, links: &Links, mate: &Mate, way: Way) -> Result<Reached> {
         let mut why = String::new();
         while !links.is_over() && !links.is_deaf(&mate.key) {
             match self.offer(mate, way) {
-                Ok(Some(channel)) => return Ok(channel),
+                Ok(Some(reached)) => return Ok(reached),
                 Ok(None) => thread::sleep(AGAIN),
                 Err(error) => {
                     why = error.to_string();
@@ -1256,10 +1253,16 @@ impl Agent {
     }
 
     /// Calls a machine of a team for a way. Returns None if it is not ready for it.
-    fn offer(&self, mate: &Mate, way: Way) -> Result<Option<Channel>> {
+    fn offer(&self, mate: &Mate, way: Way) -> Result<Option<Reached>> {
         let mut channel = Channel::call(&mate.address, &self.identity, mate.key)?;
+        let start = Instant::now();
         channel.send(&Guest::Way(way))?;
-        Ok(channel.receive::<bool>()?.then_some(channel))
+        if !channel.receive::<bool>()? {
+            return Ok(None);
+        }
+        let trip = start.elapsed();
+        channel.send(&(trip.as_micros() as u64))?;
+        Ok(Some((channel, trip)))
     }
 
     /// Calls a machine that cannot call this one, once both have the job. Or hears that one
@@ -1277,7 +1280,7 @@ impl Agent {
                 return Ok(());
             }
             match self.offer(&mate, way) {
-                Ok(Some(channel)) => return links.receive(way, channel),
+                Ok(Some(reached)) => return links.receive(way, reached),
                 Ok(None) => thread::sleep(AGAIN),
                 Err(error) => {
                     let failed = Some(error.to_string());

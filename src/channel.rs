@@ -244,7 +244,7 @@ impl Channel {
     }
 
     /// The bytes as they are, for who speaks something else.
-    pub fn raw(&mut self) -> &mut (impl Read + Write + ?Sized) {
+    pub fn raw(&mut self) -> &mut (impl Read + Write + Send) {
         &mut self.stream
     }
 

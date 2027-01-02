@@ -22,6 +22,8 @@ use crate::store::Blob;
 /// Files on their way at once: a slow network does not wait for each one.
 const AHEAD: usize = 64;
 const SMALL: u64 = 64 * 1024;
+/// A connection that nobody has used for this long is closed.
+const UNUSED: Duration = Duration::from_secs(60);
 
 /// Where the coordinator is, and the key it must prove that it has.
 #[derive(Clone, Serialize, Deserialize)]
@@ -52,7 +54,7 @@ impl Pool {
 pub struct Line {
     pool: Pool,
     identity: Arc<Identity>,
-    idle: Mutex<Vec<Channel>>,
+    idle: Mutex<Vec<(Instant, Channel)>>,
 }
 
 type Wanted<'a> = &'a dyn Fn() -> bool;
@@ -92,14 +94,16 @@ impl Line {
     }
 
     fn rest(&self, channel: Channel) {
-        self.idle.lock().expect("a list is never left broken").push(channel);
+        let mut idle = self.idle.lock().expect("a list is never left broken");
+        idle.retain(|(since, _)| since.elapsed() < UNUSED);
+        idle.push((Instant::now(), channel));
     }
 
     fn open<T>(&self, mut ask: impl FnMut(&mut Channel) -> Result<T>) -> Result<(Channel, T)> {
         loop {
             let idle = self.idle.lock().expect("a list is never left broken").pop();
             let fresh = idle.is_none();
-            let mut channel = idle.map_or_else(|| self.call(), Ok)?;
+            let mut channel = idle.map_or_else(|| self.call(), |(_, channel)| Ok(channel))?;
             match ask(&mut channel) {
                 Ok(answer) => return Ok((channel, answer)),
                 Err(error) if fresh => return Err(error),
